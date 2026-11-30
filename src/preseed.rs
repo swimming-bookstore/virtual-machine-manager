@@ -42,7 +42,8 @@ pub const MACHINE: &str = "debian";
 pub const DISK: &str = "disk.img";
 /// The wizard is building this snapshot. It is not a machine yet, so it does not live under machines/.
 pub const SNAPSHOT: &str = "snapshots/debian";
-pub const GUEST: u64 = 16 * 1024 * 1024 * 1024;
+/// New guest disks start here. Settings cannot offer a shorter file.
+pub const GUEST: u64 = 8 * 1024 * 1024 * 1024;
 
 pub const USER: &str = "debian";
 /// Written into the guest so the host can log in without a password.
@@ -111,10 +112,7 @@ pub struct Prepared {
 pub fn write_preseed(support: &Path) -> Result<()> {
     let key = read_key(&support.join("ssh").join(AUTHORIZED))?;
     let example = read_example(support)?;
-    let _ = write_image(
-        &installer_dir(support)?.join(FILE),
-        &image(&key, &example)?,
-    )?;
+    let _ = write_image(&installer_dir(support)?.join(FILE), &image(&key, &example)?)?;
     Ok(())
 }
 
@@ -329,10 +327,17 @@ fn patch_menu(file: &mut File, install: &str) -> Result<()> {
     write_size(file, &hits, hit.extent, hit.size, next.len() as u32, None)
 }
 
-fn named(file: &mut File, extent: u32, size: u32, joliet: bool, want: &str, dir: bool) -> Result<Option<Hit>> {
-    Ok(read_dir(file, extent, size, joliet)?.into_iter().find(|hit| {
-        hit.is_dir == dir && hit.name.eq_ignore_ascii_case(want)
-    }))
+fn named(
+    file: &mut File,
+    extent: u32,
+    size: u32,
+    joliet: bool,
+    want: &str,
+    dir: bool,
+) -> Result<Option<Hit>> {
+    Ok(read_dir(file, extent, size, joliet)?
+        .into_iter()
+        .find(|hit| hit.is_dir == dir && hit.name.eq_ignore_ascii_case(want)))
 }
 
 fn grub_cfgs(file: &mut File) -> Result<Vec<Hit>> {
@@ -763,7 +768,8 @@ fn decode_name(raw: &[u8], joliet: bool) -> String {
 
 fn read_at(file: &mut File, at: u64, buf: &mut [u8]) -> Result<()> {
     file.seek(SeekFrom::Start(at))?;
-    file.read_exact(buf).map_err(|err| anyhow!("installer image is truncated: {err}"))
+    file.read_exact(buf)
+        .map_err(|err| anyhow!("installer image is truncated: {err}"))
 }
 
 fn write_at(file: &mut File, at: u64, buf: &[u8]) -> Result<()> {
@@ -772,9 +778,19 @@ fn write_at(file: &mut File, at: u64, buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn write_size(file: &mut File, hits: &[Hit], extent: u32, old: u32, new_size: u32, name: Option<&str>) -> Result<()> {
+fn write_size(
+    file: &mut File,
+    hits: &[Hit],
+    extent: u32,
+    old: u32,
+    new_size: u32,
+    name: Option<&str>,
+) -> Result<()> {
     for hit in hits {
-        if hit.extent == extent && hit.size == old && name.is_none_or(|want| hit.name.eq_ignore_ascii_case(want)) {
+        if hit.extent == extent
+            && hit.size == old
+            && name.is_none_or(|want| hit.name.eq_ignore_ascii_case(want))
+        {
             write_u32_both(file, hit.at + 10, new_size)?;
         }
     }
@@ -792,7 +808,7 @@ fn u32_at(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
 }
 
-/// A hole-filled file. The installer grows it; the host does not write 16 GiB of zeros.
+/// A hole-filled file. The installer grows it; the host does not write 8 GiB of zeros.
 fn sparse(dest: &Path, bytes: u64) -> Result<()> {
     let tmp = dest.with_extension("partial");
     let file = File::create(&tmp)?;
@@ -808,7 +824,10 @@ fn image(public_key: &str, example: &str) -> Result<Vec<u8>> {
     let _ = public_key;
     let text = preseed_cfg(example)?;
     let local = debian_cfg();
-    let files = [("preseed.cfg", text.as_bytes()), ("debian.cfg", local.as_bytes())];
+    let files = [
+        ("preseed.cfg", text.as_bytes()),
+        ("debian.cfg", local.as_bytes()),
+    ];
     let clusters: usize = files
         .iter()
         .map(|(_, body)| body.len().div_ceil(512).max(1))
@@ -1022,7 +1041,11 @@ mod tests {
         );
         assert!(!disk.windows(b"PRESEED/".len()).any(|w| w == b"PRESEED/"));
         let gzip = preseed_gzip(PUB, &example()).unwrap();
-        assert!(gzip.len() < 16 * 1024, "preseed gzip is {} bytes", gzip.len());
+        assert!(
+            gzip.len() < 16 * 1024,
+            "preseed gzip is {} bytes",
+            gzip.len()
+        );
         let mut plain = Vec::new();
         GzDecoder::new(gzip.as_slice())
             .read_to_end(&mut plain)
@@ -1048,9 +1071,7 @@ mod tests {
         let text = String::from_utf8_lossy(menu);
         assert!(text.contains("set default=1\n"), "{text}");
         assert!(text.contains("set timeout=0\n"), "{text}");
-        assert!(text.contains(
-            "linux /install.a64/vmlinuz auto=true priority=critical --- quiet"
-        ));
+        assert!(text.contains("linux /install.a64/vmlinuz auto=true priority=critical --- quiet"));
         assert!(text.contains("linux /install.a64/vmlinuz --- quiet"));
         let gtk = text.find("gtk/initrd.gz").unwrap();
         assert!(!text[..gtk].contains("auto=true"));
@@ -1063,9 +1084,7 @@ mod tests {
         let mut cpio = Vec::new();
         dec.read_to_end(&mut cpio).unwrap();
         let preseed = preseed_cfg(&example()).unwrap();
-        assert!(cpio
-            .windows(preseed.len())
-            .any(|w| w == preseed.as_bytes()));
+        assert!(cpio.windows(preseed.len()).any(|w| w == preseed.as_bytes()));
         assert!(cpio
             .windows(debian_cfg().len())
             .any(|w| w == debian_cfg().as_bytes()));
@@ -1098,9 +1117,7 @@ submenu 'Advanced options' {
         assert!(patched.starts_with(b"set default=1\nset timeout=0\n"));
         assert!(patched
             .windows(b"vmlinuz vga=788 auto=true priority=critical --- quiet".len())
-            .any(|line| {
-                line == b"vmlinuz vga=788 auto=true priority=critical --- quiet"
-            }));
+            .any(|line| { line == b"vmlinuz vga=788 auto=true priority=critical --- quiet" }));
         let arm64 = b"\
 menuentry 'Install' {
     linux /install.a64/vmlinuz --- quiet

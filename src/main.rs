@@ -1,6 +1,7 @@
 //! Quick start's disk worker. One JSON object per line. The signature is checked
 //! before the ISO is downloaded, and the checksum is checked after.
 
+mod disk;
 mod hardware;
 mod pause;
 mod preseed;
@@ -45,6 +46,12 @@ struct Event<'a> {
     cpu: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "memoryGB")]
     memory_gb: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "diskGB")]
+    disk_gb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "minDiskGB")]
+    min_disk_gb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "maxDiskGB")]
+    max_disk_gb: Option<u64>,
 }
 
 fn emit(event: Event) {
@@ -68,6 +75,9 @@ fn ev<'a>(event: &'a str, step: Option<&'a str>, state: Option<&'a str>) -> Even
         key: None,
         cpu: None,
         memory_gb: None,
+        disk_gb: None,
+        min_disk_gb: None,
+        max_disk_gb: None,
     }
 }
 
@@ -105,7 +115,11 @@ fn check_order(order: &mut [&'static str], id: &str, state: &str) -> Result<()> 
         "wait" if order[index] != "now" => bail!("{id} went back to waiting without running"),
         "wait" => {
             if let Some(later) = later {
-                bail!("cannot reset {id} while {} is {}", STEPS[later], order[later]);
+                bail!(
+                    "cannot reset {id} while {} is {}",
+                    STEPS[later],
+                    order[later]
+                );
             }
             order[index] = "wait";
             Ok(())
@@ -181,7 +195,9 @@ fn support_dir() -> PathBuf {
             (cfg!(target_os = "macos"))
                 .then(|| env::var_os("HOME"))
                 .flatten()
-                .map(|home| PathBuf::from(home).join("Library/Application Support/virtual-machine-manager"))
+                .map(|home| {
+                    PathBuf::from(home).join("Library/Application Support/virtual-machine-manager")
+                })
         })
         .or_else(|| {
             env::var_os("XDG_DATA_HOME")
@@ -248,7 +264,13 @@ fn total_size(resp: &ureq::Response, status: u16, already: u64) -> u64 {
         .unwrap_or_else(|| {
             resp.header("content-length")
                 .and_then(|s| s.parse().ok())
-                .map(|len: u64| if status == 206 { already.saturating_add(len) } else { len })
+                .map(|len: u64| {
+                    if status == 206 {
+                        already.saturating_add(len)
+                    } else {
+                        len
+                    }
+                })
                 .unwrap_or(0)
         })
 }
@@ -285,11 +307,14 @@ fn download(agent: &ureq::Agent, url: &str, partial: &Path) -> Result<u64> {
     let mut buf = vec![0u8; 256 * 1024];
     progress.tick(received, total, true);
     loop {
-        let n = reader.read(&mut buf).map_err(|err| anyhow!("download read: {err}"))?;
+        let n = reader
+            .read(&mut buf)
+            .map_err(|err| anyhow!("download read: {err}"))?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|err| anyhow!("download write: {err}"))?;
+        file.write_all(&buf[..n])
+            .map_err(|err| anyhow!("download write: {err}"))?;
         received += n as u64;
         progress.tick(received, total, false);
     }
@@ -324,8 +349,12 @@ fn read_cached(path: &Path) -> Result<Vec<u8>> {
 fn cached_iso(cache: &Path, arch: &str) -> Result<PathBuf> {
     let suffix = format!("-{arch}-netinst.iso");
     let mut found = Vec::new();
-    for entry in fs::read_dir(cache).map_err(|err| anyhow!("cannot read {}: {err}", cache.display()))? {
-        let path = entry.map_err(|err| anyhow!("cannot read {}: {err}", cache.display()))?.path();
+    for entry in
+        fs::read_dir(cache).map_err(|err| anyhow!("cannot read {}: {err}", cache.display()))?
+    {
+        let path = entry
+            .map_err(|err| anyhow!("cannot read {}: {err}", cache.display()))?
+            .path();
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
@@ -341,7 +370,9 @@ fn cached_iso(cache: &Path, arch: &str) -> Result<PathBuf> {
 }
 
 fn write_manifest(url: &str, published: &verify::Published, dest: &Path) -> Result<()> {
-    let cache = dest.parent().ok_or_else(|| anyhow!("image path has no directory"))?;
+    let cache = dest
+        .parent()
+        .ok_or_else(|| anyhow!("image path has no directory"))?;
     let manifest = serde_json::json!({
         "url": url,
         "sha512": published.sha512,
@@ -364,13 +395,15 @@ fn clear_for_rebuild(dir: &Path) -> Result<()> {
     let prev = dir.join(format!("{}.prev", preseed::SNAPSHOT));
     if snapshot::is_ready(&snap) {
         if prev.exists() {
-            fs::remove_dir_all(&prev).map_err(|err| anyhow!("cannot remove {}: {err}", prev.display()))?;
+            fs::remove_dir_all(&prev)
+                .map_err(|err| anyhow!("cannot remove {}: {err}", prev.display()))?;
         }
         fs::rename(&snap, &prev).map_err(|err| anyhow!("cannot move {}: {err}", snap.display()))?;
     }
     for path in [dir.join(preseed::DIR), dir.join("ssh"), snap] {
         if path.exists() {
-            fs::remove_dir_all(&path).map_err(|err| anyhow!("cannot remove {}: {err}", path.display()))?;
+            fs::remove_dir_all(&path)
+                .map_err(|err| anyhow!("cannot remove {}: {err}", path.display()))?;
         }
     }
     Ok(())
@@ -406,7 +439,8 @@ fn fetch_example(agent: &ureq::Agent, cache: &Path) -> Result<()> {
         }
     }
     let body = verify::fetch(agent, preseed::EXAMPLE_URL)?;
-    let text = std::str::from_utf8(&body).map_err(|_| anyhow!("example-preseed.txt is not text"))?;
+    let text =
+        std::str::from_utf8(&body).map_err(|_| anyhow!("example-preseed.txt is not text"))?;
     preseed::preseed_cfg(text)?;
     let partial = cache.join(format!("{}.partial", preseed::EXAMPLE));
     fs::write(&partial, &body)?;
@@ -417,7 +451,8 @@ fn fetch_example(agent: &ureq::Agent, cache: &Path) -> Result<()> {
 fn run(dir: &Path, order: &mut Order) -> Result<()> {
     let arch = guest_arch()?;
     let cache = dir.join("cache");
-    fs::create_dir_all(&cache).map_err(|err| anyhow!("cannot create {}: {err}", cache.display()))?;
+    fs::create_dir_all(&cache)
+        .map_err(|err| anyhow!("cannot create {}: {err}", cache.display()))?;
     let _lock = hold_lock(&cache)?;
     // A file already in the cache is not fetched again.
     let agent = verify::agent();
@@ -433,7 +468,10 @@ fn run(dir: &Path, order: &mut Order) -> Result<()> {
     })?;
     let sums = cache_step(order, dir, &cache, "sums", || {
         if !wrote(dir, &cache, "sums") {
-            fs::write(cache.join("SHA512SUMS"), verify::fetch(&agent, &format!("{base}/SHA512SUMS"))?)?;
+            fs::write(
+                cache.join("SHA512SUMS"),
+                verify::fetch(&agent, &format!("{base}/SHA512SUMS"))?,
+            )?;
         }
         Ok(())
     })?;
@@ -472,10 +510,15 @@ fn run(dir: &Path, order: &mut Order) -> Result<()> {
     progress.tick(size, size, true);
     if got != published.sha512 {
         let _ = fs::remove_file(&dest);
-        bail!("the download did not match SHA512SUMS for {}", published.name);
+        bail!(
+            "the download did not match SHA512SUMS for {}",
+            published.name
+        );
     }
     if !wrote(dir, &cache, "verify") {
-        keep(dir, &cache, "verify", || write_manifest(&url, &published, &dest))?;
+        keep(dir, &cache, "verify", || {
+            write_manifest(&url, &published, &dest)
+        })?;
     }
     order.step("verify", "done")?;
 
@@ -598,6 +641,15 @@ enum Command {
         #[arg(long)]
         memory_gb: Option<u32>,
     },
+    /// Read or resize the guest disk image. This does not change the filesystem inside.
+    Disk {
+        /// Guest disk of the machine.
+        #[arg(long, value_name = "PATH")]
+        disk: PathBuf,
+        /// New size in GB. Omit to read. Shrink must still cover every partition.
+        #[arg(long)]
+        gb: Option<u64>,
+    },
 }
 
 fn main() {
@@ -615,21 +667,26 @@ fn main() {
                 fail(err, order.current());
             }
         }
-        Command::Snapshot { dir } => finish("snapshot", snapshot::save(&dir.unwrap_or_else(support_dir))),
-        Command::Clone { dir, name } => {
-            finish("clone", snapshot::clone_machine(&dir.unwrap_or_else(support_dir), name.as_deref()))
+        Command::Snapshot { dir } => {
+            finish("snapshot", snapshot::save(&dir.unwrap_or_else(support_dir)))
         }
+        Command::Clone { dir, name } => finish(
+            "clone",
+            snapshot::clone_machine(&dir.unwrap_or_else(support_dir), name.as_deref()),
+        ),
         Command::Name => {
             let mut event = ev("name", None, Some("done"));
             event.detail = Some(snapshot::suggest_name());
             emit(event);
         }
-        Command::Rename { dir, disk, name } => {
-            finish("rename", snapshot::rename_machine(&dir.unwrap_or_else(support_dir), &disk, &name))
-        }
-        Command::Delete { dir, disk } => {
-            finish("delete", snapshot::delete_machine(&dir.unwrap_or_else(support_dir), &disk))
-        }
+        Command::Rename { dir, disk, name } => finish(
+            "rename",
+            snapshot::rename_machine(&dir.unwrap_or_else(support_dir), &disk, &name),
+        ),
+        Command::Delete { dir, disk } => finish(
+            "delete",
+            snapshot::delete_machine(&dir.unwrap_or_else(support_dir), &disk),
+        ),
         Command::Ssh { disk } => {
             ssh::own_group();
             match ssh::probe_disk(&disk) {
@@ -657,7 +714,11 @@ fn main() {
             }
             Err(err) => die(err),
         },
-        Command::Hardware { disk, cpu, memory_gb } => {
+        Command::Hardware {
+            disk,
+            cpu,
+            memory_gb,
+        } => {
             let result = match (cpu, memory_gb) {
                 (None, None) => Ok(hardware::load(&disk)),
                 (Some(cpu), Some(memory_gb)) => hardware::save(&disk, cpu, memory_gb),
@@ -669,6 +730,23 @@ fn main() {
                     event.disk = Some(disk.display().to_string());
                     event.cpu = Some(saved.cpu);
                     event.memory_gb = Some(saved.memory_gb);
+                    emit(event);
+                }
+                Err(err) => die(err),
+            }
+        }
+        Command::Disk { disk, gb } => {
+            let result = match gb {
+                None => disk::load(&disk),
+                Some(gb) => disk::resize(&disk, gb),
+            };
+            match result {
+                Ok(saved) => {
+                    let mut event = ev("disk", None, Some("done"));
+                    event.disk = Some(disk.display().to_string());
+                    event.disk_gb = Some(saved.gib);
+                    event.min_disk_gb = Some(saved.min_gib);
+                    event.max_disk_gb = Some(saved.max_gib);
                     emit(event);
                 }
                 Err(err) => die(err),
@@ -709,14 +787,23 @@ mod tests {
     }
 
     fn full() -> Vec<(&'static str, &'static str)> {
-        STEPS.into_iter().flat_map(|id| [(id, "now"), (id, "done")]).collect()
+        STEPS
+            .into_iter()
+            .flat_map(|id| [(id, "now"), (id, "done")])
+            .collect()
     }
 
     #[test]
     fn checks_run_only_after_the_previous_step() {
         run_seq(&full()).unwrap();
         assert!(run_seq(&[("key", "wait")]).is_err());
-        assert!(run_seq(&[("key", "now"), ("key", "done"), ("sums", "now"), ("sign", "now")]).is_err());
+        assert!(run_seq(&[
+            ("key", "now"),
+            ("key", "done"),
+            ("sums", "now"),
+            ("sign", "now")
+        ])
+        .is_err());
         assert!(run_seq(&[("key", "done")]).is_err());
         assert!(run_seq(&[("key", "now"), ("key", "done"), ("sums", "done")]).is_err());
     }

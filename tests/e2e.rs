@@ -375,14 +375,26 @@ fn clap_parses_download_and_rejects_unknown_args() {
     );
     assert!(String::from_utf8_lossy(&clone.stdout).contains("--name"));
     let name = cli(&["name", "--help"]);
-    assert!(name.status.success(), "{}", String::from_utf8_lossy(&name.stderr));
+    assert!(
+        name.status.success(),
+        "{}",
+        String::from_utf8_lossy(&name.stderr)
+    );
     let rename = cli(&["rename", "--help"]);
-    assert!(rename.status.success(), "{}", String::from_utf8_lossy(&rename.stderr));
+    assert!(
+        rename.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rename.stderr)
+    );
     let rename_help = String::from_utf8_lossy(&rename.stdout);
     assert!(rename_help.contains("--disk"));
     assert!(rename_help.contains("--name"));
     let delete = cli(&["delete", "--help"]);
-    assert!(delete.status.success(), "{}", String::from_utf8_lossy(&delete.stderr));
+    assert!(
+        delete.status.success(),
+        "{}",
+        String::from_utf8_lossy(&delete.stderr)
+    );
     assert!(String::from_utf8_lossy(&delete.stdout).contains("--disk"));
     let pause = cli(&["pause", "--help"]);
     assert!(
@@ -484,11 +496,7 @@ fn run(base: &str) -> (i32, Vec<Value>, PathBuf) {
 fn names(events: &[Value]) -> Vec<String> {
     events
         .iter()
-        .filter(|e| {
-            e["event"] == "step"
-                || e["event"] == "ready"
-                || e["event"] == "error"
-        })
+        .filter(|e| e["event"] == "step" || e["event"] == "ready" || e["event"] == "error")
         .map(|e| {
             format!(
                 "{} {} {}",
@@ -657,7 +665,14 @@ fn quick_start_checks_the_signature_before_the_iso() {
             assert!(
                 matches!(
                     word,
-                    "Waiting" | "Downloading" | "Downloaded" | "Failed" | "Installing" | "Installed" | "Saving" | "Saved"
+                    "Waiting"
+                        | "Downloading"
+                        | "Downloaded"
+                        | "Failed"
+                        | "Installing"
+                        | "Installed"
+                        | "Saving"
+                        | "Saved"
                 ),
                 "{id} {word}"
             );
@@ -754,7 +769,7 @@ fn quick_start_checks_the_signature_before_the_iso() {
         std::fs::metadata(dir.join("snapshots/debian/disk.img"))
             .unwrap()
             .len(),
-        16 * 1024 * 1024 * 1024
+        8 * 1024 * 1024 * 1024
     );
     let key = dir.join("ssh/authorized_keys");
     assert!(key.is_file(), "host key was not generated");
@@ -834,11 +849,7 @@ fn a_bad_signature_stops_before_the_iso() {
     assert_eq!(screen.row("key").state, "done");
     assert_eq!(screen.row("download").state, "wait");
     let cache = dir.join("cache");
-    let frozen: Vec<_> = screen
-        .steps
-        .iter()
-        .map(|step| step.state.clone())
-        .collect();
+    let frozen: Vec<_> = screen.steps.iter().map(|step| step.state.clone()).collect();
     std::fs::remove_dir_all(&cache).unwrap();
     assert_eq!(
         screen
@@ -1341,7 +1352,13 @@ impl Screen {
 
     /// The installer sits on Install guest, not in a slot above the list.
     /// The download bar sits on Download ISO. A saved snapshot has nothing to install.
-    fn shows_thumbnail(&self, id: &str, dir: &Path, snapshot_saved: bool, window_open: bool) -> bool {
+    fn shows_thumbnail(
+        &self,
+        id: &str,
+        dir: &Path,
+        snapshot_saved: bool,
+        window_open: bool,
+    ) -> bool {
         let _ = dir;
         id == "partition" && !snapshot_saved && !window_open && self.error.is_none()
     }
@@ -1550,7 +1567,7 @@ fn snapshot_waits_for_ssh_then_clones() {
         .create(true)
         .open(&disk)
         .unwrap();
-    restored.set_len(16 * 1024 * 1024 * 1024).unwrap();
+    restored.set_len(8 * 1024 * 1024 * 1024).unwrap();
     restored.seek(SeekFrom::Start(510)).unwrap();
     restored.write_all(&[0x55, 0xaa]).unwrap();
     drop(restored);
@@ -1561,10 +1578,7 @@ fn snapshot_waits_for_ssh_then_clones() {
         installed.headline.as_deref(),
         Some("Debian is installed and shut down. A snapshot is saved for new machines.")
     );
-    assert_eq!(
-        installed.buttons(),
-        ["New virtual machine"]
-    );
+    assert_eq!(installed.buttons(), ["New virtual machine"]);
     assert!(
         !installed.shows_installer,
         "a saved snapshot hides the thumbnail"
@@ -1615,7 +1629,13 @@ fn snapshot_waits_for_ssh_then_clones() {
     let installer = cli(&["clone", "--dir", dir.to_str().unwrap(), "--name", "debian"]);
     assert!(!installer.status.success());
     assert!(String::from_utf8_lossy(&installer.stdout).contains("snapshot name"));
-    let pretty = cli(&["clone", "--dir", dir.to_str().unwrap(), "--name", "My Debian"]);
+    let pretty = cli(&[
+        "clone",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--name",
+        "My Debian",
+    ]);
     assert!(
         pretty.status.success(),
         "{}",
@@ -1623,14 +1643,29 @@ fn snapshot_waits_for_ssh_then_clones() {
     );
     assert_eq!(
         one_event(&pretty.stdout)["disk"],
-        dir.join("machines/My Debian/disk.img").display().to_string()
+        dir.join("machines/My Debian/disk.img")
+            .display()
+            .to_string()
     );
     let suggested = cli(&["name"]);
-    assert!(suggested.status.success(), "{}", String::from_utf8_lossy(&suggested.stdout));
-    let offered = one_event(&suggested.stdout)["detail"].as_str().unwrap().to_string();
+    assert!(
+        suggested.status.success(),
+        "{}",
+        String::from_utf8_lossy(&suggested.stdout)
+    );
+    let offered = one_event(&suggested.stdout)["detail"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(offered.starts_with("My Debian "));
     assert_eq!(offered.trim_start_matches("My Debian ").len(), 4);
-    let taken = cli(&["clone", "--dir", dir.to_str().unwrap(), "--name", "My Debian"]);
+    let taken = cli(&[
+        "clone",
+        "--dir",
+        dir.to_str().unwrap(),
+        "--name",
+        "My Debian",
+    ]);
     assert!(!taken.status.success());
     assert!(String::from_utf8_lossy(&taken.stdout).contains("already exists"));
     let renamed = cli(&[
@@ -1649,7 +1684,9 @@ fn snapshot_waits_for_ssh_then_clones() {
     );
     assert_eq!(
         one_event(&renamed.stdout)["disk"],
-        dir.join("machines/Other Debian/disk.img").display().to_string()
+        dir.join("machines/Other Debian/disk.img")
+            .display()
+            .to_string()
     );
     assert!(!dir.join("machines/My Debian").exists());
     assert_eq!(
@@ -1692,7 +1729,9 @@ fn snapshot_waits_for_ssh_then_clones() {
     );
     assert_eq!(
         one_event(&deleted.stdout)["disk"],
-        dir.join("machines/Other Debian/disk.img").display().to_string()
+        dir.join("machines/Other Debian/disk.img")
+            .display()
+            .to_string()
     );
     assert!(!dir.join("machines/Other Debian").exists());
     let gone = cli(&[
@@ -1732,7 +1771,7 @@ fn snapshot_waits_for_ssh_then_clones() {
         std::fs::metadata(dir.join("machines/debian-2/disk.img"))
             .unwrap()
             .len(),
-        16 * 1024 * 1024 * 1024
+        8 * 1024 * 1024 * 1024
     );
     let mut cloned_buf = [0u8; 12];
     let mut cloned_disk = std::fs::File::open(dir.join("machines/debian-2/disk.img")).unwrap();
@@ -1754,7 +1793,9 @@ fn snapshot_waits_for_ssh_then_clones() {
         sessions: HashMap::new(),
     };
     library.show();
-    library.session(event["disk"].as_str().unwrap()).boot_disk(event["disk"].as_str().unwrap(), true);
+    library
+        .session(event["disk"].as_str().unwrap())
+        .boot_disk(event["disk"].as_str().unwrap(), true);
     let next_disk = dir.join("machines/debian-3/disk.img").display().to_string();
     library.hide();
     library.clone_new(next_disk.clone());
@@ -1767,7 +1808,11 @@ fn snapshot_waits_for_ssh_then_clones() {
     assert_eq!(machine.title, "Debian");
     assert!(!machine.captures_pointer());
     assert!(!machine.shows_installer());
-    assert_eq!(machine.thumbnail_row(), None, "a clone is a machine, not the install thumbnail");
+    assert_eq!(
+        machine.thumbnail_row(),
+        None,
+        "a clone is a machine, not the install thumbnail"
+    );
     assert_eq!(
         machine.headline.as_deref(),
         Some("Debian is stopped. The guest disk is the installed system.")
@@ -2098,22 +2143,14 @@ fn cancel_stops_the_window_and_ignores_later_events() {
     while let Ok(event) = events.try_recv() {
         after.push(event);
     }
-    let frozen: Vec<_> = screen
-        .steps
-        .iter()
-        .map(|step| step.state.clone())
-        .collect();
+    let frozen: Vec<_> = screen.steps.iter().map(|step| step.state.clone()).collect();
     let headline = screen.headline.clone();
     let received = screen.received;
     for event in after.iter().skip(before.len()) {
         screen.apply(event);
     }
     screen.worker_exited(status);
-    let now: Vec<_> = screen
-        .steps
-        .iter()
-        .map(|step| step.state.clone())
-        .collect();
+    let now: Vec<_> = screen.steps.iter().map(|step| step.state.clone()).collect();
     assert_eq!(now, frozen, "events after cancel must not paint");
     assert_eq!(screen.headline, headline);
     assert_eq!(screen.received, received);
@@ -2172,11 +2209,19 @@ fn deleting_a_file_does_not_start_again() {
     let (status, first, dir) = run(&base);
     assert_eq!(status, 0, "{first:?}");
     let screen = finish(&first, status);
-    let before = screen.steps.iter().map(|step| step.state.clone()).collect::<Vec<_>>();
+    let before = screen
+        .steps
+        .iter()
+        .map(|step| step.state.clone())
+        .collect::<Vec<_>>();
     std::fs::remove_file(dir.join("cache").join(iso_name())).unwrap();
     std::fs::remove_file(dir.join("snapshots/debian/disk.img")).unwrap();
     assert_eq!(
-        screen.steps.iter().map(|step| step.state.clone()).collect::<Vec<_>>(),
+        screen
+            .steps
+            .iter()
+            .map(|step| step.state.clone())
+            .collect::<Vec<_>>(),
         before,
         "deleting a file does not rewind the wizard"
     );
@@ -2202,10 +2247,17 @@ fn a_second_run_reuses_the_cache_and_rewrites_a_missing_disk() {
         log_of(&world).is_empty(),
         "a missing guest disk does not download the ISO again"
     );
-    assert!(events.iter().any(|event| event["step"] == "key" && event["state"] == "now"));
-    assert!(events.iter().any(|event| event["step"] == "disk" && event["state"] == "now"));
+    assert!(events
+        .iter()
+        .any(|event| event["step"] == "key" && event["state"] == "now"));
+    assert!(events
+        .iter()
+        .any(|event| event["step"] == "disk" && event["state"] == "now"));
     let screen = finish(&events, status);
-    assert!(disk.is_file(), "prepare the guest disk must write disk.img again");
+    assert!(
+        disk.is_file(),
+        "prepare the guest disk must write disk.img again"
+    );
     assert_eq!(screen.disk_path.as_deref(), Some(disk.to_str().unwrap()));
     assert!(screen.installing());
     assert_eq!(screen.row("disk").state, "done");
@@ -2234,12 +2286,19 @@ fn a_full_run_reuses_cached_files_and_rewrites_missing_ones() {
     assert_eq!(status, 0, "{events:?}");
     let log = log_of(&world);
     assert!(
-        log.iter().any(|line| line.contains("SHA512SUMS")) && log.iter().all(|line| !line.contains(".iso")),
+        log.iter().any(|line| line.contains("SHA512SUMS"))
+            && log.iter().all(|line| !line.contains(".iso")),
         "a missing checksum is fetched again, the ISO is not: {log:?}"
     );
-    assert!(events.iter().any(|event| event["step"] == "key" && event["state"] == "now"));
-    assert!(events.iter().any(|event| event["step"] == "preseed" && event["state"] == "now"));
-    assert!(events.iter().any(|event| event["step"] == "patch" && event["state"] == "now"));
+    assert!(events
+        .iter()
+        .any(|event| event["step"] == "key" && event["state"] == "now"));
+    assert!(events
+        .iter()
+        .any(|event| event["step"] == "preseed" && event["state"] == "now"));
+    assert!(events
+        .iter()
+        .any(|event| event["step"] == "patch" && event["state"] == "now"));
     let screen = finish(&events, status);
     assert!(dir.join("installer/preseed.img").is_file());
     assert!(dir.join("installer/boot.iso").is_file());
@@ -2264,30 +2323,64 @@ fn reset_keeps_the_download_cache_and_rebuilds_the_image() {
     std::fs::write(dir.join("ssh/ssh-ok"), b"debian ok\n").unwrap();
     let finished = finish(&events, status);
     assert!(finished.installing());
-    assert!(snapshot_ready(&disk), "a saved snapshot skips Install guest");
+    assert!(
+        snapshot_ready(&disk),
+        "a saved snapshot skips Install guest"
+    );
     assert!(!reopen_boot(disk.to_str().unwrap()).starts_vm);
 
     let _ = log_of(&world);
     let (status, again) = wait(rebuild(&base, &dir));
     assert_eq!(status, 0, "{again:?}");
-    assert!(log_of(&world).is_empty(), "reset must not download the ISO again");
-    assert_eq!(std::fs::read(dir.join("cache").join(iso_name())).unwrap(), iso);
+    assert!(
+        log_of(&world).is_empty(),
+        "reset must not download the ISO again"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("cache").join(iso_name())).unwrap(),
+        iso
+    );
     assert!(dir.join("cache/SHA512SUMS").is_file());
     assert!(dir.join("cache/SHA512SUMS.sign").is_file());
     assert!(dir.join("cache/key-DA87E80D6294BE9B.txt").is_file());
-    assert_eq!(std::fs::metadata(&disk).unwrap().len(), 16 * 1024 * 1024 * 1024);
-    assert_ne!(std::fs::read(dir.join("installer/preseed.img")).unwrap(), b"old preseed");
-    assert_ne!(std::fs::read(dir.join("installer/boot.iso")).unwrap(), b"old boot");
+    assert_eq!(
+        std::fs::metadata(&disk).unwrap().len(),
+        8 * 1024 * 1024 * 1024
+    );
+    assert_ne!(
+        std::fs::read(dir.join("installer/preseed.img")).unwrap(),
+        b"old preseed"
+    );
+    assert_ne!(
+        std::fs::read(dir.join("installer/boot.iso")).unwrap(),
+        b"old boot"
+    );
     assert!(!dir.join("snapshots/debian/ready").exists());
-    assert!(!dir.join("ssh/ssh-ok").exists(), "the old login does not belong to the new disk");
-    for step in ["key", "sums", "sign", "check", "download", "verify", "sshkey", "preseed", "disk", "patch"] {
-        assert!(again.iter().any(|event| event["step"] == step && event["state"] == "now"), "{step}");
+    assert!(
+        !dir.join("ssh/ssh-ok").exists(),
+        "the old login does not belong to the new disk"
+    );
+    for step in [
+        "key", "sums", "sign", "check", "download", "verify", "sshkey", "preseed", "disk", "patch",
+    ] {
+        assert!(
+            again
+                .iter()
+                .any(|event| event["step"] == step && event["state"] == "now"),
+            "{step}"
+        );
     }
     let mut screen = finished;
     screen.reset_wizard();
     assert_eq!(screen.run_id, 1);
-    assert!(screen.passed_rebuild, "Reset passes --rebuild; opening the window does not");
-    assert!(!screen.rebuild, "the flag is consumed, so a later open reuses the disk");
+    assert!(
+        screen.passed_rebuild,
+        "Reset passes --rebuild; opening the window does not"
+    );
+    assert!(
+        !screen.rebuild,
+        "the flag is consumed, so a later open reuses the disk"
+    );
     assert!(screen.steps.iter().all(|step| step.state == "wait"));
     for event in &again {
         screen.apply(event);
@@ -2297,7 +2390,10 @@ fn reset_keeps_the_download_cache_and_rebuilds_the_image() {
     assert_eq!(screen.disk_path.as_deref(), Some(disk.to_str().unwrap()));
     assert!(!snapshot_ready(&disk));
     let boot = reopen_boot(disk.to_str().unwrap());
-    assert!(boot.starts_vm, "the rebuilt image starts the installer again");
+    assert!(
+        boot.starts_vm,
+        "the rebuilt image starts the installer again"
+    );
     assert!(!boot.snapshot_saved);
 
     // A plain second run still reuses the disk, the preseed, and the installer copy.
@@ -2309,9 +2405,17 @@ fn reset_keeps_the_download_cache_and_rebuilds_the_image() {
     assert_eq!(status, 0, "{reused:?}");
     assert!(log_of(&world).is_empty());
     assert_eq!(std::fs::read(&disk).unwrap(), b"kept");
-    assert_eq!(std::fs::read(dir.join("installer/preseed.img")).unwrap(), b"kept preseed");
-    assert_eq!(std::fs::read(dir.join("installer/boot.iso")).unwrap(), b"kept boot");
-    assert!(reused.iter().any(|event| event["step"] == "preseed" && event["state"] == "done"));
+    assert_eq!(
+        std::fs::read(dir.join("installer/preseed.img")).unwrap(),
+        b"kept preseed"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("installer/boot.iso")).unwrap(),
+        b"kept boot"
+    );
+    assert!(reused
+        .iter()
+        .any(|event| event["step"] == "preseed" && event["state"] == "done"));
     let mut plain = Screen::new();
     plain.start();
     assert!(!plain.rebuild);
@@ -2410,7 +2514,9 @@ fn a_worker_path_does_not_become_the_status_word() {
         assert_ne!(word, "Waiting");
     }
     assert_eq!(screen.status("download"), "Downloading");
-    screen.apply(&serde_json::json!({"event": "error", "step": "verify", "detail": "/tmp/cache/SHA512SUMS"}));
+    screen.apply(
+        &serde_json::json!({"event": "error", "step": "verify", "detail": "/tmp/cache/SHA512SUMS"}),
+    );
     assert_eq!(screen.row("verify").state, "fail");
     assert_eq!(screen.row("verify").title, "Verify checksum");
     assert_eq!(screen.status("download"), "Failed");
@@ -2930,7 +3036,12 @@ impl Setup {
         self.installed = true;
         self.checking = false;
         self.paused = pause_ready(Path::new(disk));
-        self.pause_preview = self.paused && Path::new(disk).parent().unwrap().join("paused.png").is_file();
+        self.pause_preview = self.paused
+            && Path::new(disk)
+                .parent()
+                .unwrap()
+                .join("paused.png")
+                .is_file();
         self.headline = Some(if self.paused {
             "Debian is paused.".into()
         } else {
@@ -3060,7 +3171,6 @@ impl Setup {
         self.stop();
     }
 }
-
 
 fn open_setup(screen: &Screen, dir: &Path) -> Setup {
     assert!(screen.installing());
@@ -3241,7 +3351,10 @@ fn a_clone_view_does_not_stop_on_disappear() {
     let mut again = open_clone(disk);
     again.boot_disk(disk, true);
     again.disappear();
-    assert!(!again.stopped, "a started clone stays running after the view disappears");
+    assert!(
+        !again.stopped,
+        "a started clone stays running after the view disappears"
+    );
 }
 
 #[test]
@@ -3264,7 +3377,10 @@ fn the_setup_page_hides_the_installer_once_the_snapshot_is_saved() {
     assert_eq!(setup.row_buttons("snapshot", &dir), [] as [&str; 0]);
     assert_eq!(setup.row_buttons("ssh", &dir), [] as [&str; 0]);
     setup.show_window = true;
-    assert!(!setup.shows_installer(), "the open window holds the only guest view");
+    assert!(
+        !setup.shows_installer(),
+        "the open window holds the only guest view"
+    );
     assert_eq!(setup.thumbnail_row(), None);
     assert_eq!(setup.buttons(), [] as [&str; 0]);
 
@@ -3278,7 +3394,10 @@ fn the_setup_page_hides_the_installer_once_the_snapshot_is_saved() {
     assert_eq!(written.headline.as_deref(), Some("Starting the installer."));
     assert!(written.shows_installer());
     assert_eq!(written.thumbnail_row(), Some("partition"));
-    assert!(!written.checking, "a partition table does not skip Install guest");
+    assert!(
+        !written.checking,
+        "a partition table does not skip Install guest"
+    );
     assert!(!written.stopped);
     assert_eq!(written.buttons(), [] as [&str; 0]);
     assert!(
@@ -3295,10 +3414,7 @@ fn the_setup_page_hides_the_installer_once_the_snapshot_is_saved() {
     );
     let done = finish_install(&saved.stdout);
     assert!(!done.shows_installer);
-    assert_eq!(
-        done.buttons(),
-        ["New virtual machine"]
-    );
+    assert_eq!(done.buttons(), ["New virtual machine"]);
     assert_eq!(done.row("partition").state, "done");
     assert_eq!(done.row("snapshot").state, "done");
     let reopened = open_setup(&screen, &dir);
@@ -3307,10 +3423,7 @@ fn the_setup_page_hides_the_installer_once_the_snapshot_is_saved() {
     assert_eq!(reopened.thumbnail_row(), None);
     assert!(!reopened.checking);
     assert!(reopened.stopped);
-    assert_eq!(
-        reopened.buttons(),
-        ["New virtual machine"]
-    );
+    assert_eq!(reopened.buttons(), ["New virtual machine"]);
     assert_eq!(
         reopened.headline.as_deref(),
         Some("Debian is installed and shut down. A snapshot is saved for new machines.")
@@ -3519,7 +3632,11 @@ fn deleting_a_setup_file_does_not_rerun_that_step() {
     setup.mark("snapshot", "done");
     assert_eq!(setup.row("partition").state, "done");
     assert!(!setup.shows_installer());
-    let before = setup.steps.iter().map(|step| step.state.clone()).collect::<Vec<_>>();
+    let before = setup
+        .steps
+        .iter()
+        .map(|step| step.state.clone())
+        .collect::<Vec<_>>();
     std::fs::remove_file(dir.join("snapshots/debian/disk.img")).unwrap();
     std::fs::remove_file(dir.join("ssh/ssh-ok")).unwrap();
     std::fs::remove_file(disk.parent().unwrap().join("ssh-ok")).unwrap();
@@ -3527,7 +3644,11 @@ fn deleting_a_setup_file_does_not_rerun_that_step() {
     std::fs::remove_file(dir.join("installer/preseed.img")).unwrap();
     std::fs::remove_file(dir.join("installer/boot.iso")).unwrap();
     assert_eq!(
-        setup.steps.iter().map(|step| step.state.clone()).collect::<Vec<_>>(),
+        setup
+            .steps
+            .iter()
+            .map(|step| step.state.clone())
+            .collect::<Vec<_>>(),
         before,
         "deleting a setup file does not rerun that step"
     );
@@ -3560,10 +3681,18 @@ fn removing_the_snapshot_does_not_start_again() {
     setup.mark("snapshot", "done");
     assert!(!setup.shows_installer());
     assert_eq!(setup.thumbnail_row(), None);
-    let before = setup.steps.iter().map(|step| step.state.clone()).collect::<Vec<_>>();
+    let before = setup
+        .steps
+        .iter()
+        .map(|step| step.state.clone())
+        .collect::<Vec<_>>();
     std::fs::remove_dir_all(dir.join("snapshots/debian")).unwrap();
     assert_eq!(
-        setup.steps.iter().map(|step| step.state.clone()).collect::<Vec<_>>(),
+        setup
+            .steps
+            .iter()
+            .map(|step| step.state.clone())
+            .collect::<Vec<_>>(),
         before,
         "deleting the snapshot does not rerun Create snapshot"
     );
@@ -3590,9 +3719,17 @@ fn removing_the_snapshot_does_not_start_again() {
     assert!(!screen.shows_thumbnail("partition", &dir, false, true));
     assert_eq!(screen.top_slot(false, true), "empty");
     screen.downloading = true;
-    assert_eq!(screen.top_slot(false, false), "empty", "the download bar is on Download ISO, not above the list");
+    assert_eq!(
+        screen.top_slot(false, false),
+        "empty",
+        "the download bar is on Download ISO, not above the list"
+    );
     screen.downloading = false;
-    assert_eq!(screen.top_slot(true, false), "empty", "nothing sits above the steps");
+    assert_eq!(
+        screen.top_slot(true, false),
+        "empty",
+        "nothing sits above the steps"
+    );
 }
 
 #[test]
@@ -3608,13 +3745,16 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(!src.contains("WrappingPath(text: rowLabel"));
     assert!(src.contains("static func status"));
     assert!(src.contains("Text(WizardStep.status(step.id, state: step.state))"));
-    assert!(include_str!("../Sources/Install.swift").contains("Text(WizardStep.status(step.id, state: step.state))"));
+    assert!(include_str!("../Sources/Install.swift")
+        .contains("Text(WizardStep.status(step.id, state: step.state))"));
     assert!(!include_str!("../Sources/Install.swift").contains("WrappingPath(text: rowLabel"));
     assert!(src.contains("frame(minWidth: WindowMetrics.quickStartWidth, idealWidth: WindowMetrics.quickStartWidth, maxWidth: .infinity, minHeight: WindowMetrics.quickStartMinHeight, idealHeight: WindowMetrics.quickStart.height, maxHeight: .infinity, alignment: .topLeading)"));
     assert!(!src.contains("minHeight: 420"));
-    assert!(include_str!("../Sources/App.swift").contains("Window(\"Quick start\", id: \"quick-start\")"));
+    assert!(include_str!("../Sources/App.swift")
+        .contains("Window(\"Quick start\", id: \"quick-start\")"));
     assert!(include_str!("../Sources/App.swift").contains("final class QuickStartModel"));
-    assert!(include_str!("../Sources/App.swift").contains("QuickStart(wizard: quickStart.wizard, installSlot: quickStart.installSlot)"));
+    assert!(include_str!("../Sources/App.swift")
+        .contains("QuickStart(wizard: quickStart.wizard, installSlot: quickStart.installSlot)"));
     assert!(include_str!("../Sources/Install.swift").contains("func pauseHostKey"));
     assert!(include_str!("../Sources/Install.swift").contains("func resumeHostKey"));
     assert!(include_str!("../Sources/Install.swift").contains("Checking SSH again."));
@@ -3644,7 +3784,8 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(!src.contains("enum StepPath"));
     assert!(!src.contains("func rowLabel"));
     assert!(src.contains("if step.id == \"download\", step.state == \"now\""));
-    assert!(include_str!("../src/preseed.rs").contains("pub const SNAPSHOT: &str = \"snapshots/debian\""));
+    assert!(include_str!("../src/preseed.rs")
+        .contains("pub const SNAPSHOT: &str = \"snapshots/debian\""));
     assert!(src.contains("struct FitWindowHeight"));
     assert!(src.contains("A closed wizard proposes nothing"));
     assert!(include_str!("../Sources/Install.swift").contains("func sizeThatFits(_ proposal: ProposedViewSize, nsView: InstallScreen, context: Context) -> CGSize?"));
@@ -3660,14 +3801,20 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(!src.contains("@StateObject private var wizard = Wizard()"));
     assert!(!src.contains("Button(\"Open"));
     assert!(src.contains("if step.id == \"partition\", showsInstaller"));
-    assert!(!include_str!("../Sources/Install.swift").contains("detail: \"snapshots/debian/ssh-ok\""));
+    assert!(
+        !include_str!("../Sources/Install.swift").contains("detail: \"snapshots/debian/ssh-ok\"")
+    );
     assert!(!include_str!("../Sources/Install.swift").contains("detail: \"debian\""));
     assert!(src.contains("appendingPathComponent(\"snapshots/debian\", isDirectory: true)"));
-    assert!(include_str!("../Sources/Install.swift").contains("appendingPathComponent(\"preseed.img\")"));
-    assert!(include_str!("../Sources/Install.swift").contains("appendingPathComponent(\"boot.iso\")"));
+    assert!(include_str!("../Sources/Install.swift")
+        .contains("appendingPathComponent(\"preseed.img\")"));
+    assert!(
+        include_str!("../Sources/Install.swift").contains("appendingPathComponent(\"boot.iso\")")
+    );
     assert!(!src.contains("preseedSteps"));
     assert!(!include_str!("../Sources/Install.swift").contains("preseedSteps"));
-    assert!(include_str!("../Sources/Install.swift").contains("let shown = WizardStep.visible(guest.setupSteps)"));
+    assert!(include_str!("../Sources/Install.swift")
+        .contains("let shown = WizardStep.visible(guest.setupSteps)"));
     assert!(src.contains("static let shownIDs = [\"download\", \"partition\", \"snapshot\"]"));
     assert!(src.contains("Button(\"Reset\")"));
     assert!(src.contains("func resetWizard"));
@@ -3680,12 +3827,12 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(!include_str!("../Sources/Install.swift").contains("missingFile"));
     assert!(include_str!("../Sources/Install.swift")
         .contains("appendingPathComponent(\"installer\", isDirectory: true)"));
-    assert!(
-        include_str!("../Sources/Install.swift").contains("SupportDir.snapshotReady")
-    );
+    assert!(include_str!("../Sources/Install.swift").contains("SupportDir.snapshotReady"));
     assert!(include_str!("../Sources/Install.swift")
         .contains("GuestSession(fromSnapshot: fromSnapshot, diskWritten: false, snapshotSaved: snapshotSaved, loggedIn: loggedIn, paused: paused)"));
-    assert!(!include_str!("../Sources/Install.swift").contains("GuestSession(fromSnapshot: loggedIn"));
+    assert!(
+        !include_str!("../Sources/Install.swift").contains("GuestSession(fromSnapshot: loggedIn")
+    );
     assert!(!src.contains("Button(\"Open"));
     assert!(!include_str!("../Sources/Install.swift").contains("SupportDir.open()"));
     assert!(!src.contains("Button(\"Back\""));
@@ -3693,7 +3840,8 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(src.contains("static let preseed"));
     assert!(include_str!("../Sources/Install.swift").contains("Debian setup"));
     assert!(src.contains("private var showsInstaller: Bool"));
-    assert!(include_str!("../Sources/Install.swift").contains("if !fromSnapshot && !guest.snapshotReady {"));
+    assert!(include_str!("../Sources/Install.swift")
+        .contains("if !fromSnapshot && !guest.snapshotReady {"));
     assert!(include_str!("../Sources/Install.swift").contains("GuestMirror"));
     assert!(
         include_str!("../Sources/Install.swift").contains("func attach(_ screen: InstallScreen)")
@@ -3712,32 +3860,42 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(include_str!("../Sources/Install.swift").contains(".resizable"));
     assert!(include_str!("../Sources/Install.swift").contains("panel.contentMinSize"));
     assert!(include_str!("../Sources/Install.swift").contains("minWidth: Guest.installerMin.width"));
-    assert!(!include_str!("../Sources/Install.swift").contains("frame(width: Guest.scanoutSize.width, height: Guest.scanoutSize.height)"));
-    assert!(!include_str!("../Sources/QuickStart.swift").contains("frame(width: Guest.scanoutSize.width, height: Guest.scanoutSize.height)"));
-    assert!(!include_str!("../Sources/Install.swift").contains("min(1280, max(640, screen.width - 32))"));
-    assert!(include_str!("../Sources/Guest.swift").contains("static let scanout = (width: 1280, height: 800)"));
+    assert!(!include_str!("../Sources/Install.swift")
+        .contains("frame(width: Guest.scanoutSize.width, height: Guest.scanoutSize.height)"));
+    assert!(!include_str!("../Sources/QuickStart.swift")
+        .contains("frame(width: Guest.scanoutSize.width, height: Guest.scanoutSize.height)"));
+    assert!(!include_str!("../Sources/Install.swift")
+        .contains("min(1280, max(640, screen.width - 32))"));
+    assert!(include_str!("../Sources/Guest.swift")
+        .contains("static let scanout = (width: 1280, height: 800)"));
     assert!(include_str!("../Sources/Guest.swift").contains("static let scanoutSize = CGSize(width: CGFloat(scanout.width), height: CGFloat(scanout.height))"));
     assert!(include_str!("../Sources/Guest.swift").contains("static let thumbnail = CGSize(width: CGFloat(scanout.width) / 8, height: CGFloat(scanout.height) / 8)"));
     assert!(include_str!("../Sources/Guest.swift").contains("static let installerMin = CGSize(width: CGFloat(scanout.width) / 2, height: CGFloat(scanout.height) / 2)"));
-    assert!(!include_str!("../Sources/Guest.swift").contains("static let scanoutSize = CGSize(width: 1280, height: 800)"));
+    assert!(!include_str!("../Sources/Guest.swift")
+        .contains("static let scanoutSize = CGSize(width: 1280, height: 800)"));
     assert!(!include_str!("../Sources/Install.swift").contains("frame(height: 96)"));
     assert!(include_str!("../Sources/Install.swift")
         .contains("private var capturePointer: Bool { fromSnapshot && !guest.stopped }"));
-    assert!(include_str!("../Sources/Install.swift").contains("private var captureKeyboard: Bool { fromSnapshot && !guest.stopped }"));
+    assert!(include_str!("../Sources/Install.swift")
+        .contains("private var captureKeyboard: Bool { fromSnapshot && !guest.stopped }"));
     assert!(include_str!("../Sources/Install.swift").contains("keyboard: captureKeyboard"));
     assert!(include_str!("../Sources/Install.swift").contains("pointer: false"));
     assert!(include_str!("../Sources/Guest.swift").contains("pointer: Bool = false"));
     assert!(!include_str!("../debian.cfg").contains("keyboard-configuration"));
-    assert!(include_str!("../debian.cfg").contains("tasksel tasksel/first multiselect xfce-desktop"));
+    assert!(
+        include_str!("../debian.cfg").contains("tasksel tasksel/first multiselect xfce-desktop")
+    );
     assert!(!include_str!("../debian.cfg").contains("partman-auto/method"));
     assert!(!include_str!("../debian.cfg").contains("partman-auto/method string regular"));
     assert!(!include_str!("../debian.cfg").contains("tmp.mount"));
     assert!(!include_str!("../debian.cfg").contains("size=8G"));
-    assert!(include_str!("../debian.cfg").contains("d-i pkgsel/include string openssh-server spice-vdagent"));
+    assert!(include_str!("../debian.cfg")
+        .contains("d-i pkgsel/include string openssh-server spice-vdagent"));
     assert!(!include_str!("../debian.cfg").contains("apt-install"));
     assert!(!include_str!("../debian.cfg").contains("expert_recipe"));
     assert!(!include_str!("../debian.cfg").contains("preseed/early_command"));
-    assert!(include_str!("../Sources/Guest.swift").contains("config.keyboards = extra.isEmpty && keyboard"));
+    assert!(include_str!("../Sources/Guest.swift")
+        .contains("config.keyboards = extra.isEmpty && keyboard"));
     assert!(!include_str!("../Sources/Install.swift").contains("InstalledDisk.looksInstalled"));
     assert!(include_str!("../Sources/Guest.swift").contains("func looksInstalled"));
     assert!(include_str!("../Sources/Install.swift").contains("guest.setupSteps"));
@@ -3754,7 +3912,9 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(include_str!("../src/ssh.rs").contains("% 253"));
     assert!(include_str!("../src/ssh.rs").contains("ConnectTimeout=1"));
     assert!(include_str!("../Sources/QuickStart.swift").contains("terminationHandler"));
-    assert!(include_str!("../Sources/QuickStart.swift").contains("[\"ssh\", \"--disk\", disk.path]"));
+    assert!(
+        include_str!("../Sources/QuickStart.swift").contains("[\"ssh\", \"--disk\", disk.path]")
+    );
     assert!(include_str!("../Sources/Install.swift").contains("watchSSH()"));
     assert!(include_str!("../Sources/Install.swift").contains("A saved snapshot is the artifact"));
     assert!(!include_str!("../Sources/Install.swift").contains("login file was removed"));
@@ -3800,21 +3960,28 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(include_str!("../Sources/Welcome.swift").contains("func askRename"));
     assert!(include_str!("../Sources/Welcome.swift").contains("Button(\"Rename\")"));
     assert!(include_str!("../Sources/Welcome.swift").contains("Rename this virtual machine"));
-    assert!(include_str!("../Sources/QuickStart.swift").contains("[\"rename\", \"--dir\", dir.path, \"--disk\", disk, \"--name\", name]"));
+    assert!(include_str!("../Sources/QuickStart.swift")
+        .contains("[\"rename\", \"--dir\", dir.path, \"--disk\", disk, \"--name\", name]"));
     assert!(include_str!("../Sources/Welcome.swift").contains("Button(\"Delete\")"));
-    assert!(include_str!("../Sources/Install.swift").contains("Text(\"Delete\").foregroundStyle(.red)"));
+    assert!(
+        include_str!("../Sources/Install.swift").contains("Text(\"Delete\").foregroundStyle(.red)")
+    );
     assert!(include_str!("../Sources/Install.swift").contains("placement: .confirmationAction"));
     assert!(include_str!("../Sources/Welcome.swift").contains("Delete this virtual machine?"));
     assert!(include_str!("../Sources/Welcome.swift").contains("func confirmDelete()"));
-    assert!(include_str!("../Sources/QuickStart.swift").contains("[\"delete\", \"--dir\", dir.path, \"--disk\", disk]"));
+    assert!(include_str!("../Sources/QuickStart.swift")
+        .contains("[\"delete\", \"--dir\", dir.path, \"--disk\", disk]"));
     assert!(include_str!("../Sources/Install.swift").contains("func retarget"));
     assert!(!include_str!("../Sources/Welcome.swift").contains("func checkDraft()"));
-    assert!(!include_str!("../Sources/QuickStart.swift").contains("[\"name\", \"--dir\", dir.path, \"--name\", name]"));
+    assert!(!include_str!("../Sources/QuickStart.swift")
+        .contains("[\"name\", \"--dir\", dir.path, \"--name\", name]"));
     assert!(include_str!("../Sources/Install.swift").contains("showLibrary(select: \"name\")"));
     assert!(include_str!("../Sources/QuickStart.swift").contains("[\"--name\", name]"));
     assert!(include_str!("../Sources/Welcome.swift").contains("New virtual machine"));
     assert!(include_str!("../Sources/Welcome.swift").contains("func session(for"));
-    assert!(include_str!("../Sources/Welcome.swift").contains("session: library.session(for: disk)"));
+    assert!(
+        include_str!("../Sources/Welcome.swift").contains("session: library.session(for: disk)")
+    );
     assert!(include_str!("../Sources/Welcome.swift").contains("willEnterFullScreenNotification"));
     assert!(include_str!("../Sources/Welcome.swift").contains("window.toolbar?.isVisible = false"));
     assert!(include_str!("../Sources/Welcome.swift").contains("didExitFullScreenNotification"));
@@ -3824,12 +3991,14 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(include_str!("../Sources/Install.swift").contains("var fill = false"));
     assert!(include_str!("../Sources/Install.swift").contains("private var filled"));
     assert!(include_str!("../Sources/Install.swift").contains("guest.pausePreview"));
-    assert!(include_str!("../Sources/Install.swift").contains("GuestView stays mounted under that frame"));
+    assert!(include_str!("../Sources/Install.swift")
+        .contains("GuestView stays mounted under that frame"));
     assert!(include_str!("../Sources/Install.swift").contains("func snapshot()"));
     assert!(include_str!("../Sources/Install.swift").contains("cacheDisplay"));
     assert!(!include_str!("../Sources/Install.swift").contains("Text(\"Paused\")"));
     assert!(include_str!("../Sources/Install.swift").contains("Button(\"Stop\") { guest.halt() }"));
-    assert!(include_str!("../Sources/Install.swift").contains("Button(\"Pause\") { guest.pauseGuest() }"));
+    assert!(include_str!("../Sources/Install.swift")
+        .contains("Button(\"Pause\") { guest.pauseGuest() }"));
     assert!(include_str!("../Sources/Install.swift").contains("func publishLibrary"));
     assert!(include_str!("../Sources/Install.swift").contains("self.publishLibrary()"));
     assert!(include_str!("../Sources/Install.swift").contains("func halt()"));
@@ -3844,8 +4013,11 @@ fn quick_start_swift_gates_the_bar_on_a_real_download() {
     assert!(include_str!("../src/pause.rs").contains("preview(disk)"));
     assert!(include_str!("../Sources/Guest.swift").contains("VZGenericMachineIdentifier"));
     assert!(include_str!("../Sources/Guest.swift").contains("machine-id"));
-    assert!(include_str!("../Sources/QuickStart.swift").contains("[\"pause\", \"--disk\", disk.path]"));
-    assert!(include_str!("../Sources/QuickStart.swift").contains("[\"unpause\", \"--disk\", disk.path]"));
+    assert!(
+        include_str!("../Sources/QuickStart.swift").contains("[\"pause\", \"--disk\", disk.path]")
+    );
+    assert!(include_str!("../Sources/QuickStart.swift")
+        .contains("[\"unpause\", \"--disk\", disk.path]"));
     assert!(!src.contains("wizard.downloading && wizard.total > 0"));
     assert!(src.contains("Connecting..."));
     assert!(src.contains("scaleEffect(x: wizard.fraction"));
@@ -3877,7 +4049,8 @@ fn an_empty_machine_window_does_not_ask_to_create_one() {
         .unwrap()
         .contains("askName"));
     assert!(include_str!("../Sources/App.swift").contains("EmptyMachineWindow(library: library)"));
-    assert!(include_str!("../Sources/App.swift").contains("A nil value is an empty window, not a request to create a machine"));
+    assert!(include_str!("../Sources/App.swift")
+        .contains("A nil value is an empty window, not a request to create a machine"));
 }
 
 #[test]
@@ -3938,18 +4111,91 @@ fn hardware_is_stored_beside_the_disk() {
     let disk = dir.join("machines/lab/disk.img");
     std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
     let missing = cli(&["hardware", "--disk", disk.to_str().unwrap()]);
-    assert!(missing.status.success(), "{}", String::from_utf8_lossy(&missing.stdout));
+    assert!(
+        missing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&missing.stdout)
+    );
     let event = one_event(&missing.stdout);
     assert_eq!(event["cpu"], 2);
     assert_eq!(event["memoryGB"], 2);
 
     std::fs::write(&disk, b"disk").unwrap();
-    let saved = cli(&["hardware", "--disk", disk.to_str().unwrap(), "--cpu", "4", "--memory-gb", "8"]);
-    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stdout));
+    let saved = cli(&[
+        "hardware",
+        "--disk",
+        disk.to_str().unwrap(),
+        "--cpu",
+        "4",
+        "--memory-gb",
+        "8",
+    ]);
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stdout)
+    );
     assert_eq!(one_event(&saved.stdout)["cpu"], 4);
     assert_eq!(one_event(&saved.stdout)["memoryGB"], 8);
     let again = cli(&["hardware", "--disk", disk.to_str().unwrap()]);
     assert_eq!(one_event(&again.stdout)["memoryGB"], 8);
     assert!(include_str!("../Sources/Guest.swift").contains("Worker.hardware"));
     assert!(!include_str!("../Sources/Guest.swift").contains("hardware.json"));
+}
+
+/// The bar reads the partition end while the guest is up. Growing a partition does not resize the image.
+#[test]
+fn disk_read_follows_a_partition_grown_in_the_guest() {
+    let dir = dir();
+    let disk = dir.join("machines/lab/disk.img");
+    std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    let gib = 1024 * 1024 * 1024u64;
+    let file = std::fs::File::create(&disk).unwrap();
+    file.set_len(32 * gib).unwrap();
+    drop(file);
+    write_guest_mbr(&disk, 8 * gib);
+    let first = cli(&["disk", "--disk", disk.to_str().unwrap()]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    assert_eq!(one_event(&first.stdout)["diskGB"], 32);
+    assert_eq!(one_event(&first.stdout)["minDiskGB"], 8);
+    write_guest_mbr(&disk, 20 * gib);
+    let second = cli(&["disk", "--disk", disk.to_str().unwrap()]);
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stdout)
+    );
+    let event = one_event(&second.stdout);
+    assert_eq!(event["diskGB"], 32);
+    assert_eq!(event["minDiskGB"], 20);
+    assert_eq!(std::fs::metadata(&disk).unwrap().len(), 32 * gib);
+    let install = include_str!("../Sources/Install.swift");
+    assert!(install.contains("func refreshEnds("));
+    assert!(install.contains("The left end follows the partition table while the guest is running"));
+    assert!(install.contains("Timer.publish(every: 2, on: .main, in: .common).autoconnect()"));
+    assert!(install.contains("paused: guest.paused"));
+    assert!(install.contains("private var locked: Bool { running || paused }"));
+    assert!(
+        !install.contains("onHardware"),
+        "a paused virtual machine keeps its CPU, memory, and disk"
+    );
+    assert!(include_str!("../src/disk.rs").contains("a paused virtual machine cannot change disk size"));
+    assert!(include_str!("../src/hardware.rs").contains("a paused virtual machine cannot change CPU or memory"));
+}
+
+fn write_guest_mbr(disk: &std::path::Path, end: u64) {
+    let mut sector = [0u8; 512];
+    sector[446 + 4] = 0x83;
+    let start = 2048u32;
+    let sectors = ((end / 512) - u64::from(start)) as u32;
+    sector[446 + 8..446 + 12].copy_from_slice(&start.to_le_bytes());
+    sector[446 + 12..446 + 16].copy_from_slice(&sectors.to_le_bytes());
+    sector[510] = 0x55;
+    sector[511] = 0xaa;
+    let mut file = std::fs::OpenOptions::new().write(true).open(disk).unwrap();
+    file.write_all(&sector).unwrap();
 }
