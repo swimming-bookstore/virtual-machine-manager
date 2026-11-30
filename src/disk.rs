@@ -79,7 +79,7 @@ pub fn resize(disk: &Path, gib: u64) -> Result<DiskSize> {
     Ok(DiskSize {
         bytes,
         gib,
-        min_gib: current.min_gib,
+        min_gib: floor(disk, bytes)?,
         max_gib: MAX_GIB,
     })
 }
@@ -123,34 +123,28 @@ fn floor(disk: &Path, bytes: u64) -> Result<u64> {
 
 /// First byte the file must still contain. Partitions, plus the GPT backup when there is one.
 fn minimum_bytes(disk: &Path) -> Result<u64> {
-    let end = partition_end(disk)?;
-    Ok(end.saturating_add(gpt_tail(disk)?).max(GUEST))
-}
-
-fn partition_end(disk: &Path) -> Result<u64> {
     let table = read_table(disk)?;
     let mut end = 0u64;
+    let mut tail = 0u64;
     if table.is_gpt() {
-        end = end.max(gpt_partition_end(disk)?);
+        let header = read_gpt_header(disk)?;
+        let entries = read_entries(disk, &header)?;
+        end = gpt_last_lba(&entries, &header)?
+            .saturating_add(1)
+            .saturating_mul(SECTOR);
+        tail = header
+            .entry_sectors()
+            .saturating_add(1)
+            .saturating_mul(SECTOR);
     }
     for entry in table.mbr_entries() {
         end = end.max(entry.end_byte()?);
     }
-    Ok(end)
-}
-
-/// Sectors the backup header and its entry array need past the last partition.
-fn gpt_tail(disk: &Path) -> Result<u64> {
-    let table = read_table(disk)?;
-    if !table.is_gpt() {
-        return Ok(0);
-    }
-    let header = read_gpt_header(disk)?;
-    Ok(header.entry_sectors().saturating_add(1) * SECTOR)
+    Ok(end.saturating_add(tail).max(GUEST))
 }
 
 fn fit_gpt(disk: &Path, bytes: u64) -> Result<()> {
-    let table = read_table(disk)?;
+    let mut table = read_table(disk)?;
     if !table.is_gpt() {
         return Ok(());
     }
@@ -184,6 +178,10 @@ fn fit_gpt(disk: &Path, bytes: u64) -> Result<()> {
         entry_crc,
     )?;
     write_primary(disk, &header, last_lba, last_usable, entry_crc)?;
+    if table.update_protective_mbr(last_lba) {
+        let mut file = OpenOptions::new().write(true).open(disk)?;
+        file.write_all(&table.sector)?;
+    }
     Ok(())
 }
 
@@ -263,19 +261,20 @@ fn read_gpt_header(disk: &Path) -> Result<GptHeader> {
     if &sector[0..8] != b"EFI PART" {
         bail!("the guest disk has no partition table");
     }
-    let header_size = u32::from_le_bytes(sector[12..16].try_into().unwrap()) as usize;
+    let invalid = || anyhow!("partition table is invalid");
+    let header_size = crate::le_u32(&sector, 12).ok_or_else(invalid)? as usize;
     if !(92..=512).contains(&header_size) {
         bail!("partition table is invalid");
     }
-    let count = u32::from_le_bytes(sector[80..84].try_into().unwrap()) as u64;
-    let entry_size = u32::from_le_bytes(sector[84..88].try_into().unwrap()) as u64;
-    if count == 0 || count > 128 || entry_size < 128 || entry_size > 4096 {
+    let count = u64::from(crate::le_u32(&sector, 80).ok_or_else(invalid)?);
+    let entry_size = u64::from(crate::le_u32(&sector, 84).ok_or_else(invalid)?);
+    if !(1..=128).contains(&count) || !(128..=4096).contains(&entry_size) {
         bail!("partition table is invalid");
     }
     Ok(GptHeader {
-        my_lba: u64::from_le_bytes(sector[24..32].try_into().unwrap()),
-        first_usable: u64::from_le_bytes(sector[40..48].try_into().unwrap()),
-        entry_lba: u64::from_le_bytes(sector[72..80].try_into().unwrap()),
+        my_lba: crate::le_u64(&sector, 24).ok_or_else(invalid)?,
+        first_usable: crate::le_u64(&sector, 40).ok_or_else(invalid)?,
+        entry_lba: crate::le_u64(&sector, 72).ok_or_else(invalid)?,
         count,
         entry_size,
         header_size,
@@ -299,13 +298,6 @@ fn read_entries(disk: &Path, header: &GptHeader) -> Result<Vec<u8>> {
     Ok(entries)
 }
 
-fn gpt_partition_end(disk: &Path) -> Result<u64> {
-    let header = read_gpt_header(disk)?;
-    let entries = read_entries(disk, &header)?;
-    let last = gpt_last_lba(&entries, &header)?;
-    Ok(last.saturating_add(1).saturating_mul(SECTOR))
-}
-
 fn gpt_last_lba(entries: &[u8], header: &GptHeader) -> Result<u64> {
     let size = header.entry_size as usize;
     let mut last = 0u64;
@@ -317,7 +309,7 @@ fn gpt_last_lba(entries: &[u8], header: &GptHeader) -> Result<u64> {
         if entry[..16].iter().all(|byte| *byte == 0) {
             continue;
         }
-        let end = u64::from_le_bytes(entry[40..48].try_into().unwrap());
+        let end = crate::le_u64(entry, 40).ok_or_else(|| anyhow!("partition table is invalid"))?;
         last = last.max(end);
     }
     Ok(last)
@@ -332,13 +324,26 @@ impl Table {
         self.mbr_entries().any(|entry| entry.kind == 0xee)
     }
 
+    fn update_protective_mbr(&mut self, last_lba: u64) -> bool {
+        let mut changed = false;
+        let capped = last_lba.min(u64::from(u32::MAX)) as u32;
+        for index in 0..4 {
+            let at = 446 + index * 16;
+            if self.sector[at + 4] == 0xee && crate::le_u32(&self.sector, at + 8) == Some(1) {
+                put_u32(&mut self.sector[at + 12..], capped);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn mbr_entries(&self) -> impl Iterator<Item = MbrEntry> + '_ {
         (0..4).map(|index| {
             let at = 446 + index * 16;
             MbrEntry {
                 kind: self.sector[at + 4],
-                start: u32::from_le_bytes(self.sector[at + 8..at + 12].try_into().unwrap()),
-                sectors: u32::from_le_bytes(self.sector[at + 12..at + 16].try_into().unwrap()),
+                start: crate::le_u32(&self.sector, at + 8).unwrap_or(0),
+                sectors: crate::le_u32(&self.sector, at + 12).unwrap_or(0),
             }
         })
     }
@@ -372,8 +377,12 @@ fn read_table(disk: &Path) -> Result<Table> {
     Ok(Table { sector })
 }
 
+pub fn is_installed(disk: &Path) -> bool {
+    read_table(disk).is_ok()
+}
+
 fn looks_installed(disk: &Path) -> Result<bool> {
-    Ok(read_table(disk).is_ok())
+    Ok(is_installed(disk))
 }
 
 fn put_u32(buf: &mut [u8], value: u32) {
@@ -405,132 +414,138 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     #[test]
-    fn resize_lengthens_and_shrinks_a_sparse_image() {
+    fn resize_lengthens_and_shrinks_a_sparse_image() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-disk-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let disk = dir.join(DISK);
         assert!(load(&disk).is_err());
-        let file = File::create(&disk).unwrap();
-        file.set_len(GUEST).unwrap();
+        let file = File::create(&disk)?;
+        file.set_len(GUEST)?;
         drop(file);
-        assert!(resize(&disk, 32)
-            .unwrap_err()
-            .to_string()
-            .contains("partition"));
-        mark_installed(&disk);
-        let grown = resize(&disk, 32).unwrap();
+        let Err(err) = resize(&disk, 32) else {
+            bail!("expected missing partition table error");
+        };
+        assert!(err.to_string().contains("partition"));
+        mark_installed(&disk)?;
+        let grown = resize(&disk, 32)?;
         assert_eq!(grown.gib, 32);
         assert_eq!(grown.min_gib, MIN_GIB);
         assert_eq!(grown.max_gib, MAX_GIB);
-        assert_eq!(disk.metadata().unwrap().len(), 32 * GIB);
-        assert!(disk.metadata().unwrap().blocks() < 256);
-        let shrunk = resize(&disk, MIN_GIB).unwrap();
+        assert_eq!(disk.metadata()?.len(), 32 * GIB);
+        assert!(disk.metadata()?.blocks() < 256);
+        let shrunk = resize(&disk, MIN_GIB)?;
         assert_eq!(shrunk.gib, MIN_GIB);
-        assert_eq!(disk.metadata().unwrap().len(), MIN_GIB * GIB);
+        assert_eq!(disk.metadata()?.len(), MIN_GIB * GIB);
         assert!(resize(&disk, MIN_GIB - 1).is_err());
-        assert_eq!(resize(&disk, MIN_GIB).unwrap().bytes, MIN_GIB * GIB);
+        assert_eq!(resize(&disk, MIN_GIB)?.bytes, MIN_GIB * GIB);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn resize_refuses_to_cut_a_partition() {
+    fn resize_refuses_to_cut_a_partition() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-disk-cut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let disk = dir.join(DISK);
-        let file = File::create(&disk).unwrap();
-        file.set_len(32 * GIB).unwrap();
+        let file = File::create(&disk)?;
+        file.set_len(32 * GIB)?;
         drop(file);
-        mark_mbr_partition(&disk, 20 * GIB);
-        assert!(resize(&disk, 16)
-            .unwrap_err()
-            .to_string()
-            .contains("partitions use"));
-        assert_eq!(disk.metadata().unwrap().len(), 32 * GIB);
-        assert_eq!(load(&disk).unwrap().min_gib, 20);
-        assert_eq!(resize(&disk, 20).unwrap().gib, 20);
+        mark_mbr_partition(&disk, 20 * GIB)?;
+        let Err(err) = resize(&disk, 16) else {
+            bail!("expected shrink past partition error");
+        };
+        assert!(err.to_string().contains("partitions use"));
+        assert_eq!(disk.metadata()?.len(), 32 * GIB);
+        assert_eq!(load(&disk)?.min_gib, 20);
+        assert_eq!(resize(&disk, 20)?.gib, 20);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn resize_moves_the_gpt_backup_to_the_new_end() {
+    fn resize_moves_the_gpt_backup_to_the_new_end() -> Result<()> {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
         let dir = std::env::temp_dir().join(format!("vmm-disk-gpt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let disk = dir.join(DISK);
-        let file = File::create(&disk).unwrap();
-        file.set_len(16 * GIB).unwrap();
+        let file = File::create(&disk)?;
+        file.set_len(16 * GIB)?;
         drop(file);
-        write_gpt(&disk, 16 * GIB, 8 * GIB);
-        let grown = resize(&disk, 32).unwrap();
+        write_gpt(&disk, 16 * GIB, 8 * GIB)?;
+        let grown = resize(&disk, 32)?;
         assert_eq!(grown.gib, 32);
         // The partition ends at 8 GiB, and the GPT backup sits past that.
         assert_eq!(grown.min_gib, 9);
-        assert_gpt(&disk, 32 * GIB, 8 * GIB);
-        assert!(disk.metadata().unwrap().blocks() < 256);
-        let shrunk = resize(&disk, 16).unwrap();
+        assert_gpt(&disk, 32 * GIB, 8 * GIB)?;
+        assert!(disk.metadata()?.blocks() < 256);
+        let shrunk = resize(&disk, 16)?;
         assert_eq!(shrunk.gib, 16);
-        assert_gpt(&disk, 16 * GIB, 8 * GIB);
+        assert_gpt(&disk, 16 * GIB, 8 * GIB)?;
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// The guest can rewrite the partition table while the image stays the same length.
     /// The bar reads that end; it does not resize the file.
     #[test]
-    fn load_follows_a_partition_grown_while_the_image_stays() {
+    fn load_follows_a_partition_grown_while_the_image_stays() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-disk-live-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let disk = dir.join(DISK);
-        let file = File::create(&disk).unwrap();
-        file.set_len(32 * GIB).unwrap();
+        let file = File::create(&disk)?;
+        file.set_len(32 * GIB)?;
         drop(file);
-        write_gpt(&disk, 32 * GIB, 8 * GIB);
-        let before = load(&disk).unwrap();
+        write_gpt(&disk, 32 * GIB, 8 * GIB)?;
+        let before = load(&disk)?;
         assert_eq!(before.gib, 32);
         assert_eq!(before.min_gib, 9);
-        write_gpt(&disk, 32 * GIB, 20 * GIB);
-        let after = load(&disk).unwrap();
+        write_gpt(&disk, 32 * GIB, 20 * GIB)?;
+        let after = load(&disk)?;
         assert_eq!(after.bytes, before.bytes);
         assert_eq!(after.gib, 32);
         assert_eq!(after.min_gib, 21);
-        assert_eq!(disk.metadata().unwrap().len(), 32 * GIB);
-        write_gpt(&disk, 32 * GIB, 8 * GIB);
-        assert_eq!(load(&disk).unwrap().min_gib, 9);
+        assert_eq!(disk.metadata()?.len(), 32 * GIB);
+        write_gpt(&disk, 32 * GIB, 8 * GIB)?;
+        assert_eq!(load(&disk)?.min_gib, 9);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// A pause save matches the image, CPU, and memory it was written with. Changing any of those is refused.
     #[test]
-    fn resize_refuses_a_paused_virtual_machine() {
+    fn resize_refuses_a_paused_virtual_machine() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-disk-pause-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let disk = dir.join(DISK);
-        let file = File::create(&disk).unwrap();
-        file.set_len(16 * GIB).unwrap();
+        let file = File::create(&disk)?;
+        file.set_len(16 * GIB)?;
         drop(file);
-        mark_installed(&disk);
-        fs::write(dir.join(crate::pause::STATE), b"vz").unwrap();
-        crate::pause::mark(&disk).unwrap();
-        assert!(resize(&disk, 32)
-            .unwrap_err()
-            .to_string()
-            .contains("paused virtual machine"));
-        assert_eq!(disk.metadata().unwrap().len(), 16 * GIB);
-        assert_eq!(load(&disk).unwrap().gib, 16);
+        mark_installed(&disk)?;
+        fs::write(dir.join(crate::pause::STATE), b"vz")?;
+        crate::pause::mark(&disk)?;
+        let Err(err) = resize(&disk, 32) else {
+            bail!("expected paused virtual machine error");
+        };
+        assert!(err.to_string().contains("paused virtual machine"));
+        assert_eq!(disk.metadata()?.len(), 16 * GIB);
+        assert_eq!(load(&disk)?.gib, 16);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
-    fn mark_installed(disk: &Path) {
-        let mut file = OpenOptions::new().write(true).open(disk).unwrap();
-        file.seek(SeekFrom::Start(510)).unwrap();
-        file.write_all(&[0x55, 0xaa]).unwrap();
+    fn mark_installed(disk: &Path) -> Result<()> {
+        let mut file = OpenOptions::new().write(true).open(disk)?;
+        file.seek(SeekFrom::Start(510))?;
+        file.write_all(&[0x55, 0xaa])?;
+        Ok(())
     }
 
-    fn mark_mbr_partition(disk: &Path, end: u64) {
+    fn mark_mbr_partition(disk: &Path, end: u64) -> Result<()> {
         let mut sector = [0u8; 512];
         sector[446 + 4] = 0x83;
         let start = 2048u32;
@@ -539,11 +554,12 @@ mod tests {
         sector[446 + 12..446 + 16].copy_from_slice(&sectors.to_le_bytes());
         sector[510] = 0x55;
         sector[511] = 0xaa;
-        let mut file = OpenOptions::new().write(true).open(disk).unwrap();
-        file.write_all(&sector).unwrap();
+        let mut file = OpenOptions::new().write(true).open(disk)?;
+        file.write_all(&sector)?;
+        Ok(())
     }
 
-    fn write_gpt(disk: &Path, disk_bytes: u64, part_end: u64) {
+    fn write_gpt(disk: &Path, disk_bytes: u64, part_end: u64) -> Result<()> {
         let last_lba = disk_bytes / SECTOR - 1;
         let mut entries = vec![0u8; 128 * 128];
         entries[0] = 1;
@@ -562,25 +578,36 @@ mod tests {
         put_u32(&mut header[80..], 128);
         put_u32(&mut header[84..], 128);
         put_u32(&mut header[88..], entry_crc);
-        seal_header(&mut header, 92).unwrap();
+        seal_header(&mut header, 92)?;
         let mut mbr = [0u8; 512];
         mbr[446 + 4] = 0xee;
+        put_u32(&mut mbr[446 + 8..], 1);
+        put_u32(
+            &mut mbr[446 + 12..],
+            last_lba.min(u64::from(u32::MAX)) as u32,
+        );
         mbr[510] = 0x55;
         mbr[511] = 0xaa;
-        let mut file = OpenOptions::new().write(true).open(disk).unwrap();
-        file.write_all(&mbr).unwrap();
-        file.seek(SeekFrom::Start(SECTOR)).unwrap();
-        file.write_all(&header).unwrap();
-        file.seek(SeekFrom::Start(2 * SECTOR)).unwrap();
-        file.write_all(&entries).unwrap();
+        let mut file = OpenOptions::new().write(true).open(disk)?;
+        file.write_all(&mbr)?;
+        file.seek(SeekFrom::Start(SECTOR))?;
+        file.write_all(&header)?;
+        file.seek(SeekFrom::Start(2 * SECTOR))?;
+        file.write_all(&entries)?;
+        Ok(())
     }
 
-    fn assert_gpt(disk: &Path, disk_bytes: u64, part_end: u64) {
+    fn assert_gpt(disk: &Path, disk_bytes: u64, part_end: u64) -> Result<()> {
         let last_lba = disk_bytes / SECTOR - 1;
-        let header = read_gpt_header(disk).unwrap();
+        let table = read_table(disk)?;
+        assert_eq!(
+            crate::le_u32(&table.sector, 446 + 12),
+            Some(last_lba.min(u64::from(u32::MAX)) as u32)
+        );
+        let header = read_gpt_header(disk)?;
         assert_eq!(header.my_lba, 1);
-        let alternate = u64::from_le_bytes(header.sector[32..40].try_into().unwrap());
-        let last_usable = u64::from_le_bytes(header.sector[48..56].try_into().unwrap());
+        let alternate = crate::le_u64(&header.sector, 32).unwrap_or(0);
+        let last_usable = crate::le_u64(&header.sector, 48).unwrap_or(0);
         assert_eq!(alternate, last_lba);
         assert_eq!(last_usable, last_lba - 33);
         assert!(part_end / SECTOR - 1 <= last_usable);
@@ -588,12 +615,13 @@ mod tests {
         check[16..20].fill(0);
         assert_eq!(
             crc32(&check[..header.header_size]),
-            u32::from_le_bytes(header.sector[16..20].try_into().unwrap())
+            crate::le_u32(&header.sector, 16).unwrap_or(0)
         );
         let mut backup = [0u8; 8];
-        let mut file = File::open(disk).unwrap();
-        file.seek(SeekFrom::Start(last_lba * SECTOR)).unwrap();
-        file.read_exact(&mut backup).unwrap();
+        let mut file = File::open(disk)?;
+        file.seek(SeekFrom::Start(last_lba * SECTOR))?;
+        file.read_exact(&mut backup)?;
         assert_eq!(&backup, b"EFI PART");
+        Ok(())
     }
 }

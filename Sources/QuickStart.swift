@@ -1,17 +1,17 @@
 import Foundation
 import SwiftUI
 import AppKit
+import CoreGraphics
+import Virtualization
 import Darwin
 
-struct WizardStep: Identifiable {
+struct WizardStep: Identifiable, Equatable {
     var id: String
     var title: String
     var state: String
 
-    /// The only rows the wizard draws. The other steps still run.
     static let shownIDs = ["download", "partition", "snapshot"]
 
-    /// Signature, checksum, host key, and the installer files belong to one of those three rows.
     static func face(of id: String) -> String {
         switch id {
         case "sshkey", "preseed", "disk", "patch", "partition", "ssh": return "partition"
@@ -20,7 +20,6 @@ struct WizardStep: Identifiable {
         }
     }
 
-    /// One word under the title. Waiting, Downloading, Downloaded. Not a file path.
     static func status(_ id: String, state: String) -> String {
         switch (id, state) {
         case ("download", "now"): return "Downloading"
@@ -36,7 +35,6 @@ struct WizardStep: Identifiable {
         }
     }
 
-    /// Download ISO, Install guest, and Create snapshot, with the state of the work behind them.
     static func visible(_ steps: [WizardStep], cancelled: Bool = false) -> [WizardStep] {
         shownIDs.compactMap { id in
             guard var step = steps.first(where: { $0.id == id }) else { return nil }
@@ -63,7 +61,6 @@ struct WizardStep: Identifiable {
         WizardStep(id: "verify", title: "Verify checksum", state: "wait"),
     ]
 
-    /// Host key, preseed, guest disk, and the installer copy. Same list as the download steps.
     static let preseed = [
         WizardStep(id: "sshkey", title: "Prepare the host key", state: "wait"),
         WizardStep(id: "preseed", title: "Prepare preseed disk", state: "wait"),
@@ -71,13 +68,19 @@ struct WizardStep: Identifiable {
         WizardStep(id: "patch", title: "Prepare installer", state: "wait"),
     ]
 
-    /// Install guest covers starting the installer. A clone window is not this wizard.
     static let setup = [
         WizardStep(id: "partition", title: "Install guest", state: "wait"),
         WizardStep(id: "ssh", title: "Verify with host key", state: "wait"),
         WizardStep(id: "snapshot", title: "Create snapshot", state: "wait"),
     ]
+}
 
+struct WorkerMachine: Decodable, Equatable {
+    var name: String
+    var disk: String
+    var key: String?
+    var paused: Bool?
+    var preview: String?
 }
 
 struct WorkerEvent: Decodable {
@@ -90,13 +93,54 @@ struct WorkerEvent: Decodable {
     var path: String?
     var disk: String?
     var key: String?
+    var mac: String?
     var cpu: Int?
     var memoryGB: Int?
     var diskGB: Int?
     var minDiskGB: Int?
     var maxDiskGB: Int?
+    var loggedIn: Bool?
+    var installed: Bool?
+    var paused: Bool?
+    var preview: String?
+    var machineID: Bool?
+    var snapshotReady: Bool?
+    var goldenReady: Bool?
+    var machines: [WorkerMachine]?
 }
 
+enum WizardPhase: Equatable {
+    case idle
+    case downloading
+    case installing
+    case verifyingSSH
+    case savingSnapshot
+    case done
+    case cancelled
+    case failed
+}
+
+private final class WizardVMDelegate: NSObject, VZVirtualMachineDelegate {
+    weak var wizard: Wizard?
+    var token = 0
+
+    func guestDidStop(_: VZVirtualMachine) {
+        deliver(token, nil)
+    }
+
+    func virtualMachine(_: VZVirtualMachine, didStopWithError error: Error) {
+        deliver(token, error.localizedDescription)
+    }
+
+    private func deliver(_ token: Int, _ message: String?) {
+        let wizard = wizard
+        DispatchQueue.main.async {
+            wizard?.vmDidStop(token, message: message)
+        }
+    }
+}
+
+/// Self-contained golden-image builder: download -> preseed install VM -> SSH verify VM -> snapshot.
 final class Wizard: ObservableObject {
     @Published var steps = WizardStep.initial + WizardStep.preseed + WizardStep.setup
     @Published var received = 0.0
@@ -107,18 +151,51 @@ final class Wizard: ObservableObject {
     @Published var diskPath: String?
     @Published var cancelled = false
     @Published var downloading = false
-    /// True only for the run Reset just started. Opening the window again does not set this.
-    private var rebuild = false
-    /// Changes on Reset so the mounted install is a new guest, not the one that already finished.
-    @Published var runID = 0
+    @Published var phase: WizardPhase = .idle
+    @Published private(set) var machine: VZVirtualMachine?
+    @Published var showInstallerWindow = false
+    @Published var finishedToLibrary = false
 
-    private var started = false
+    /// Allows non-VM unit tests to feed worker JSON events without booting Virtualization.framework.
+    var autoBootVM = true
+
+    private var rebuild = false
+    private var rebuildingThisRun = false
+    private(set) var passedRebuild = false
     private var process: Process?
     private var output: FileHandle?
     private var buffer = Data()
+    private let vmDelegate = WizardVMDelegate()
+    private var vmGeneration = 0
+    private var sshTimer: Timer?
+    private var probingSSH = false
+    private var sshBoots = 0
+
+    init() {
+        vmDelegate.wizard = self
+    }
+
+    deinit {
+        output?.readabilityHandler = nil
+        sshTimer?.invalidate()
+    }
+
+    var isActive: Bool {
+        switch phase {
+        case .downloading, .installing, .verifyingSSH, .savingSnapshot:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var visibleSteps: [WizardStep] {
+        WizardStep.visible(steps, cancelled: cancelled)
+    }
 
     var fraction: Double { total > 0 ? min(received / total, 1) : 0 }
     var percent: Int { Int((fraction * 100).rounded()) }
+
     var bytesLabel: String {
         if total > 0 { return "\(byteCount(received)) of \(byteCount(total))" }
         if downloading { return received > 0 ? byteCount(received) : "Connecting..." }
@@ -126,111 +203,83 @@ final class Wizard: ObservableObject {
     }
 
     func start() {
-        guard !started else { return }
-        started = true
+        guard phase == .idle else { return }
+        phase = .downloading
         cancelled = false
         error = nil
         readyPath = nil
         diskPath = nil
-        // Reset already set this. A later open calls start() with it false and reuses the disk.
-        let rebuilding = rebuild
+        finishedToLibrary = false
+        rebuildingThisRun = rebuild
+        passedRebuild = rebuild
         rebuild = false
+
         guard let worker = WorkerPath.url() else {
             error = "The worker is not built. Run cargo build --release, then try again."
-            failCurrent()
             headline = "Could not start"
+            phase = .failed
+            failCurrent()
             return
         }
-        let process = Process()
-        process.executableURL = worker
-        var arguments = ["download", "--dir", CacheFolder.url.deletingLastPathComponent().path]
-        // Reset rebuilds the image. Opening the window again still reuses a disk that is already there.
-        if rebuilding {
-            arguments.append("--rebuild")
+        let proc = Process()
+        proc.executableURL = worker
+        var args = ["download", "--dir", SupportDir.url.path]
+        if rebuildingThisRun {
+            args.append("--rebuild")
         }
-        process.arguments = arguments
+        proc.arguments = args
         let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
         output = pipe.fileHandleForReading
         output?.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
+            if data.isEmpty {
+                handle.readabilityHandler = nil
+                return
+            }
             DispatchQueue.main.async { self?.consume(data) }
         }
-        process.terminationHandler = { [weak self] process in
+        proc.terminationHandler = { [weak self] done in
             DispatchQueue.main.async {
-                guard let self else { return }
-                let current = self.process === process
-                self.reap(process)
-                guard current, !self.cancelled, self.readyPath == nil, self.error == nil, process.terminationStatus != 0 else { return }
-                self.error = "The download stopped before the image was ready."
-                self.headline = "Download failed"
-                self.failCurrent()
+                self?.workerExited(done)
             }
         }
         do {
-            try process.run()
-            self.process = process
+            try proc.run()
+            process = proc
         } catch {
             self.error = "Could not start the worker. \(error.localizedDescription)"
             headline = "Could not start"
+            phase = .failed
             failCurrent()
         }
     }
 
     func retry() {
-        process?.terminate()
-        reap(process)
-        reset()
+        if phase == .failed,
+           let disk = diskPath,
+           GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+            error = nil
+            saveSnapshot(disk: disk)
+            return
+        }
+        stopAll()
+        resetState()
         start()
     }
 
-    /// Start this wizard over from the first step. Deleting a file does not do this.
-    /// Only the download cache is kept. Preseed, the guest disk, and the snapshot are done again, the way Packer rebuilds an image.
-    /// The guest from the previous run is stopped first, so Reset does not leave Verify with host key scanning.
-    func resetWizard(session: GuestSession?) {
-        session?.stop()
-        process?.terminate()
-        reap(process)
-        // reset() clears the screen, including rebuild. Set it after that, or start() reuses the stuck disk.
-        reset()
+    func resetWizard() {
+        stopAll()
+        resetState()
         rebuild = true
-        runID += 1
         start()
-    }
-
-    deinit {
-        output?.readabilityHandler = nil
-    }
-
-    private func reset() {
-        buffer.removeAll()
-        steps = WizardStep.initial + WizardStep.preseed + WizardStep.setup
-        received = 0
-        total = 0
-        downloading = false
-        error = nil
-        readyPath = nil
-        diskPath = nil
-        cancelled = false
-        headline = nil
-        started = false
-        // The caller sets rebuild after this. Clearing it here made Reset reuse the stuck disk.
-    }
-
-    private func reap(_ done: Process?) {
-        guard done == nil || process === done else { return }
-        output?.readabilityHandler = nil
-        _ = try? output?.close()
-        output = nil
-        process = nil
     }
 
     func cancel() {
         cancelled = true
-        process?.terminate()
-        reap(process)
+        phase = .cancelled
+        stopAll()
         error = nil
         headline = "Cancelled. The download was not saved."
         downloading = false
@@ -239,19 +288,32 @@ final class Wizard: ObservableObject {
         }
     }
 
-    private func consume(_ data: Data) {
+    func stopAll() {
+        sshTimer?.invalidate()
+        sshTimer = nil
+        probingSSH = false
+        GuestSSH.stop()
+        process?.terminate()
+        reap(process)
+        showInstallerWindow = false
+        let running = machine
+        dropMachine()
+        running?.stop { _ in }
+    }
+
+    func consume(_ data: Data) {
         buffer.append(data)
         while let newline = buffer.firstIndex(of: 10) {
             let line = buffer.prefix(upTo: newline)
             buffer.removeSubrange(...newline)
-            guard !line.isEmpty, let event = try? JSONDecoder().decode(WorkerEvent.self, from: Data(line)) else { continue }
+            guard !line.isEmpty,
+                  let event = try? JSONDecoder().decode(WorkerEvent.self, from: Data(line)) else { continue }
             apply(event)
         }
     }
 
-    private func apply(_ event: WorkerEvent) {
+    func apply(_ event: WorkerEvent) {
         if cancelled { return }
-        // The bar is only for bytes coming off the network. A cached ISO still emits checksum progress.
         if event.event == "progress", event.step == "download" {
             downloading = true
             if let received = event.received { self.received = received }
@@ -261,8 +323,6 @@ final class Wizard: ObservableObject {
         case "step", "ready":
             if let step = event.step, let state = event.state {
                 applyState(step, state: state)
-                // The bar belongs to Download ISO while that step is running. The next step takes it away.
-                if step == "download", state != "now" { downloading = false }
             }
             if event.event == "ready" {
                 readyPath = event.path
@@ -271,10 +331,14 @@ final class Wizard: ObservableObject {
                     total = max(total, 1)
                     received = total
                 }
+                if autoBootVM, let iso = event.path, let disk = event.disk {
+                    beginInstall(iso: iso, disk: disk)
+                }
             }
         case "error":
             error = event.detail ?? "Download failed."
             headline = "Download failed"
+            phase = .failed
             if let step = event.step, steps.contains(where: { $0.id == step }) {
                 applyState(step, state: "fail")
             } else {
@@ -285,12 +349,263 @@ final class Wizard: ObservableObject {
         }
     }
 
-    /// Download ISO, Install guest, and Create snapshot. The other steps still run.
-    var visibleSteps: [WizardStep] { WizardStep.visible(steps, cancelled: cancelled) }
+    func handleWorkerExitCode(_ status: Int32) {
+        guard !cancelled, readyPath == nil, error == nil, status != 0 else { return }
+        error = "The download stopped before the image was ready."
+        headline = "Download failed"
+        phase = .failed
+        failCurrent()
+    }
+
+    private func workerExited(_ done: Process) {
+        let current = process === done
+        reap(done)
+        guard current else { return }
+        handleWorkerExitCode(done.terminationStatus)
+    }
+
+    private func beginInstall(iso: String, disk: String) {
+        if !rebuildingThisRun && SupportDir.snapshotReady {
+            markInstallComplete()
+            return
+        }
+        bootInstaller(iso: iso, disk: disk)
+    }
+
+    private func markInstallComplete() {
+        applyState("partition", state: "done")
+        applyState("ssh", state: "done")
+        applyState("snapshot", state: "done")
+        showInstallerWindow = false
+        phase = .done
+        error = nil
+        headline = "Debian is installed and shut down. A snapshot is saved for new machines."
+        finishedToLibrary = true
+    }
+
+    private func bootInstaller(iso: String, disk: String) {
+        phase = .installing
+        sshBoots = 0
+        error = nil
+        applyState("partition", state: "now")
+        headline = "Installing Debian. This takes a few minutes."
+        let support = URL(fileURLWithPath: iso).deletingLastPathComponent().deletingLastPathComponent()
+        let installer = support.appendingPathComponent("installer", isDirectory: true)
+        let target = URL(fileURLWithPath: disk)
+        bootVM(step: "partition") {
+            try Guest.boot(
+                iso: installer.appendingPathComponent("boot.iso"),
+                preseed: installer.appendingPathComponent("preseed.img"),
+                disk: target
+            )
+        }
+    }
+
+    private func bootForSSH(disk: String) {
+        phase = .verifyingSSH
+        sshBoots += 1
+        error = nil
+        applyState("partition", state: "done")
+        applyState("ssh", state: "now")
+        headline = "Starting Debian and verifying SSH login."
+        let target = URL(fileURLWithPath: disk)
+        bootVM(step: "ssh") {
+            try Guest.boot(disk: target, pointer: false)
+        } onStarted: { [weak self] in
+            self?.startSSHPolling()
+        }
+    }
+
+    private func bootVM(
+        step: String,
+        make: () throws -> VZVirtualMachine,
+        onStarted: (() -> Void)? = nil
+    ) {
+        do {
+            let vm = try make()
+            vmGeneration += 1
+            let token = vmGeneration
+            vmDelegate.token = token
+            vm.delegate = vmDelegate
+            machine = vm
+            vm.start { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, token == self.vmGeneration else { return }
+                    if case .failure(let err) = result {
+                        self.dropMachine()
+                        self.failStep(step, err.localizedDescription, headline: "Could not start the virtual machine")
+                        return
+                    }
+                    onStarted?()
+                }
+            }
+        } catch {
+            dropMachine()
+            failStep(step, error.localizedDescription, headline: "Could not start the virtual machine")
+        }
+    }
+
+    fileprivate func vmDidStop(_ token: Int, message: String?) {
+        guard token == vmGeneration else { return }
+        switch phase {
+        case .installing:
+            dropMachine()
+            if let message {
+                failStep("partition", message, headline: "Installer failed")
+                return
+            }
+            guard let disk = diskPath else { return }
+            if !Worker.status(disk: URL(fileURLWithPath: disk)).installed {
+                failStep(
+                    "partition",
+                    "The installer stopped before partitioning the guest disk.",
+                    headline: "Installer failed"
+                )
+                return
+            }
+            bootForSSH(disk: disk)
+        case .verifyingSSH:
+            sshTimer?.invalidate()
+            sshTimer = nil
+            dropMachine()
+            guard let disk = diskPath else { return }
+            if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+                saveSnapshot(disk: disk)
+                return
+            }
+            if sshBoots < 3 {
+                bootForSSH(disk: disk)
+            } else {
+                failStep(
+                    "ssh",
+                    message ?? "Debian stopped before SSH login succeeded.",
+                    headline: "SSH verification failed"
+                )
+            }
+        default:
+            break
+        }
+    }
+
+    private func startSSHPolling() {
+        sshTimer?.invalidate()
+        pollSSH()
+        sshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+            self?.pollSSH()
+        }
+    }
+
+    private func pollSSH() {
+        guard phase == .verifyingSSH, !probingSSH, let disk = diskPath else { return }
+        probingSSH = true
+        let token = vmGeneration
+        GuestSSH.probe(beside: URL(fileURLWithPath: disk)) { [weak self] ok in
+            guard let self else { return }
+            self.probingSSH = false
+            guard self.phase == .verifyingSSH, token == self.vmGeneration else { return }
+            if ok {
+                self.saveSnapshot(disk: disk)
+            }
+        }
+    }
+
+    private func saveSnapshot(disk: String) {
+        sshTimer?.invalidate()
+        sshTimer = nil
+        probingSSH = false
+        GuestSSH.stop()
+        phase = .savingSnapshot
+        showInstallerWindow = false
+        error = nil
+        applyState("partition", state: "done")
+        applyState("ssh", state: "done")
+        applyState("snapshot", state: "now")
+        headline = "SSH login succeeded. Saving snapshot."
+
+        let running = machine
+        dropMachine()
+        if let running {
+            running.stop { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.runSnapshotWorker(disk: disk)
+                }
+            }
+        } else {
+            runSnapshotWorker(disk: disk)
+        }
+    }
+
+    private func runSnapshotWorker(disk: String) {
+        let support = URL(fileURLWithPath: disk)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let err = Worker.snapshot(dir: support)
+            DispatchQueue.main.async {
+                guard let self, self.phase == .savingSnapshot else { return }
+                if let err {
+                    self.failStep(
+                        "snapshot",
+                        err,
+                        headline: "Debian shut down, but the snapshot was not saved."
+                    )
+                } else {
+                    self.markInstallComplete()
+                }
+            }
+        }
+    }
+
+    private func dropMachine() {
+        vmGeneration += 1
+        vmDelegate.token = vmGeneration
+        let running = machine
+        machine = nil
+        running?.delegate = nil
+    }
+
+    private func resetState() {
+        buffer.removeAll()
+        steps = WizardStep.initial + WizardStep.preseed + WizardStep.setup
+        received = 0
+        total = 0
+        downloading = false
+        error = nil
+        readyPath = nil
+        diskPath = nil
+        cancelled = false
+        headline = nil
+        phase = .idle
+        showInstallerWindow = false
+        finishedToLibrary = false
+        rebuildingThisRun = false
+        sshBoots = 0
+    }
+
+    private func reap(_ done: Process?) {
+        guard done == nil || process === done else { return }
+        output?.readabilityHandler = nil
+        _ = try? output?.close()
+        output = nil
+        process = nil
+    }
 
     private func applyState(_ id: String, state: String) {
         guard let index = steps.firstIndex(where: { $0.id == id }) else { return }
         steps[index].state = state
+        if state == "done" || state == "now" {
+            for earlier in steps.indices where earlier < index && steps[earlier].state != "done" && steps[earlier].state != "fail" {
+                steps[earlier].state = "done"
+            }
+        }
+    }
+
+    private func failStep(_ id: String, _ message: String, headline: String) {
+        error = message
+        self.headline = headline
+        phase = .failed
+        applyState(id, state: "fail")
     }
 
     private func failCurrent() {
@@ -319,74 +634,68 @@ enum CacheFolder {
     }
 }
 
-/// The guest is as wide as the window. Height follows the scanout, so a short window does not shrink it.
-/// A closed wizard proposes nothing. That is not a zero-size guest, which is a blank screen.
-/// A clone window names the guest disk. The path wraps instead of truncating to cache/….
-struct WrappingPath: NSViewRepresentable {
-    let text: String
-
-    func makeNSView(context: Context) -> NSTextField {
-        let field = NSTextField(wrappingLabelWithString: text)
-        field.isEditable = false
-        field.isSelectable = true
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.font = NSFont.preferredFont(forTextStyle: .caption1)
-        field.textColor = .secondaryLabelColor
-        field.lineBreakMode = .byCharWrapping
-        field.maximumNumberOfLines = 0
-        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        field.setContentHuggingPriority(.required, for: .vertical)
-        return field
-    }
-
-    func updateNSView(_ nsView: NSTextField, context: Context) {
-        if nsView.stringValue != text { nsView.stringValue = text }
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSTextField, context: Context) -> CGSize? {
-        let width = proposal.width ?? 360
-        guard width.isFinite, width > 1 else { return nil }
-        nsView.preferredMaxLayoutWidth = width
-        let height = nsView.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10_000)).height ?? 14
-        return CGSize(width: width, height: max(14, ceil(height)))
-    }
-}
-
 enum SupportDir {
     static var url: URL { CacheFolder.url.deletingLastPathComponent() }
 
-    /// The worker calls this a snapshot. The directory is snapshots/debian beside the cache.
     static var snapshotLocation: String {
-        url.appendingPathComponent("snapshots", isDirectory: true)
-            .appendingPathComponent("debian", isDirectory: true).path
+        url.appendingPathComponent("snapshots/debian", isDirectory: true).path
     }
 
-    /// The snapshot saved after SSH. A partition table, a hash, or a leftover login file is not that.
-    /// Deleting the snapshot disk is the same as deleting the ready marker.
     static var snapshotReady: Bool {
-        isReady(url.appendingPathComponent("snapshots/debian", isDirectory: true))
+        Worker.status(dir: url).snapshotReady
     }
 
-    /// True when either the current snapshot or the previous one (kept during a rebuild) is ready to clone.
     static var goldenReady: Bool {
-        snapshotReady || isReady(url.appendingPathComponent("snapshots/debian.prev", isDirectory: true))
-    }
-
-    private static func isReady(_ snap: URL) -> Bool {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: snap.appendingPathComponent("disk.img").path),
-              let text = try? String(contentsOf: snap.appendingPathComponent("ready"), encoding: .utf8) else { return false }
-        return text.hasPrefix("ssh-ok")
+        Worker.status(dir: url).goldenReady
     }
 }
 
-enum ClonedDisk {
+enum ClonedDisk: Equatable {
     case success(String)
     case failure(String)
 }
 
+struct DirStatus {
+    var snapshotReady = false
+    var goldenReady = false
+    var machines: [WorkerMachine] = []
+}
+
+struct DiskStatus {
+    var key: String?
+    var mac: String?
+    var loggedIn = false
+    var installed = false
+    var paused = false
+    var preview: String?
+    var machineID = false
+}
+
 enum Worker {
+    static func status(dir: URL) -> DirStatus {
+        let (code, text) = run(["status", "--dir", dir.path])
+        guard code == 0, let event = firstEvent(text) else { return DirStatus() }
+        return DirStatus(
+            snapshotReady: event.snapshotReady ?? false,
+            goldenReady: event.goldenReady ?? false,
+            machines: event.machines ?? []
+        )
+    }
+
+    static func status(disk: URL) -> DiskStatus {
+        let (code, text) = run(["status", "--disk", disk.path])
+        guard code == 0, let event = firstEvent(text) else { return DiskStatus() }
+        return DiskStatus(
+            key: event.key,
+            mac: event.mac,
+            loggedIn: event.loggedIn ?? false,
+            installed: event.installed ?? false,
+            paused: event.paused ?? false,
+            preview: event.preview,
+            machineID: event.machineID ?? false
+        )
+    }
+
     static func snapshot(dir: URL) -> String? {
         let (code, text) = run(["snapshot", "--dir", dir.path])
         return code == 0 ? nil : (message(text) ?? "Could not save the snapshot.")
@@ -402,46 +711,34 @@ enum Worker {
         return code == 0 ? nil : (message(text) ?? "Could not clear the pause.")
     }
 
-    /// CPU and memory beside the disk. A missing file is 2 CPUs and 2 GB.
     static func hardware(disk: URL, cpu: Int? = nil, memoryGB: Int? = nil) -> (Int, Int)? {
         var args = ["hardware", "--disk", disk.path]
         if let cpu, let memoryGB {
             args.append(contentsOf: ["--cpu", "\(cpu)", "--memory-gb", "\(memoryGB)"])
         }
         let (code, text) = run(args)
-        guard code == 0 else { return nil }
-        for line in text.split(separator: "\n") {
-            guard let data = line.data(using: .utf8),
-                  let event = try? JSONDecoder().decode(WorkerEvent.self, from: data),
-                  let cpu = event.cpu, let memory = event.memoryGB else { continue }
-            return (cpu, memory)
-        }
-        return nil
+        guard code == 0, let event = firstEvent(text),
+              let cpu = event.cpu, let memory = event.memoryGB else { return nil }
+        return (cpu, memory)
     }
 
-    /// Size of the guest disk image in GB. The other two numbers are the slider ends from the worker.
-    static func diskSize(disk: URL, gb: Int? = nil) -> (current: Int, min: Int, max: Int)? {
-        var args = ["disk", "--disk", disk.path]
-        if let gb {
-            args.append(contentsOf: ["--gb", "\(gb)"])
-        }
-        let (code, text) = run(args)
-        guard code == 0 else { return nil }
-        for line in text.split(separator: "\n") {
-            guard let data = line.data(using: .utf8),
-                  let event = try? JSONDecoder().decode(WorkerEvent.self, from: data),
-                  let gb = event.diskGB else { continue }
-            return (gb, event.minDiskGB ?? gb, event.maxDiskGB ?? gb)
-        }
-        return nil
+    static func diskSize(disk: URL) -> (current: Int, min: Int, max: Int)? {
+        let (code, text) = run(["disk", "--disk", disk.path])
+        guard code == 0, let event = firstEvent(text), let gb = event.diskGB else { return nil }
+        return (gb, event.minDiskGB ?? gb, event.maxDiskGB ?? gb)
     }
 
-    static func diskSizeError(disk: URL, gb: Int) -> String? {
+    static func resizeDisk(disk: URL, gb: Int) -> ((current: Int, min: Int, max: Int)?, String?) {
         let (code, text) = run(["disk", "--disk", disk.path, "--gb", "\(gb)"])
-        return code == 0 ? nil : (message(text) ?? "Could not resize the disk.")
+        guard code == 0 else {
+            return (nil, message(text) ?? "Could not resize the disk.")
+        }
+        guard let event = firstEvent(text), let size = event.diskGB else {
+            return (nil, "Could not resize the disk.")
+        }
+        return ((size, event.minDiskGB ?? size, event.maxDiskGB ?? size), nil)
     }
 
-    /// "My Debian" plus a short code. Rust picks the code.
     static func suggestName() -> String {
         let (code, text) = run(["name"])
         guard code == 0, let name = message(text), !name.isEmpty else { return "My Debian" }
@@ -463,7 +760,6 @@ enum Worker {
         return .success(disk)
     }
 
-    /// The folder under machines/ is the name. Rename moves that folder.
     static func renameMachine(dir: URL, disk: String, name: String) -> ClonedDisk {
         let (code, text) = run(["rename", "--dir", dir.path, "--disk", disk, "--name", name])
         if code != 0 {
@@ -475,7 +771,6 @@ enum Worker {
         return .success(disk)
     }
 
-    /// The folder under machines/ is the machine. Delete removes that folder, not the snapshot.
     static func deleteMachine(dir: URL, disk: String) -> ClonedDisk {
         let (code, text) = run(["delete", "--dir", dir.path, "--disk", disk])
         if code != 0 {
@@ -487,33 +782,8 @@ enum Worker {
         return .success(disk)
     }
 
-    /// One SSH attempt in the worker. A closed port is not a finished install.
-    /// `cancel` is set when the app closes so a scan cannot keep the next open on "Checking SSH".
-    static func probe(disk: URL, cancel: @escaping () -> Bool) -> Bool {
-        guard let url = WorkerPath.url() else { return false }
-        let process = Process()
-        process.executableURL = url
-        process.arguments = ["ssh", "--disk", disk.path]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let scan = ProbeScan.shared
-        let token = scan.begin(process)
-        defer { scan.end(process) }
-        guard (try? process.run()) != nil else { return false }
-        if cancel() || scan.cancelled(token) {
-            scan.kill(process)
-            return false
-        }
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
-        while finished.wait(timeout: .now() + 0.2) == .timedOut {
-            if cancel() || scan.cancelled(token) {
-                scan.kill(process)
-                _ = finished.wait(timeout: .now() + 1)
-                return false
-            }
-        }
-        return !scan.cancelled(token) && process.terminationStatus == 0
+    static func probe(disk: URL, done: @escaping (Bool) -> Void) {
+        ProbeScan.shared.run(disk: disk, done: done)
     }
 
     static func stopProbe() {
@@ -535,9 +805,20 @@ enum Worker {
         } catch {
             return (1, error.localizedDescription)
         }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
-        let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let text = String(data: data, encoding: .utf8) ?? ""
         return (process.terminationStatus, text)
+    }
+
+    private static func firstEvent(_ text: String) -> WorkerEvent? {
+        for line in text.split(separator: "\n") {
+            if let data = line.data(using: .utf8),
+               let event = try? JSONDecoder().decode(WorkerEvent.self, from: data) {
+                return event
+            }
+        }
+        return nil
     }
 
     private static func message(_ text: String) -> String? {
@@ -553,60 +834,63 @@ enum Worker {
     }
 
     private static func diskPath(_ text: String) -> String? {
-        for line in text.split(separator: "\n") {
-            if let data = line.data(using: .utf8),
-               let event = try? JSONDecoder().decode(WorkerEvent.self, from: data),
-               let disk = event.disk, !disk.isEmpty {
-                return disk
-            }
-        }
-        return nil
+        firstEvent(text)?.disk.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 
-/// The worker Verify with host key is waiting on. Closing the app must kill it, or the next open stays on that row.
-final class ProbeScan: @unchecked Sendable {
+/// Manages SSH probe child processes on the main queue with zero locks or semaphores.
+final class ProbeScan {
     static let shared = ProbeScan()
-    private let lock = NSLock()
     private var running: [Process] = []
     private var epoch = 0
 
-    func begin(_ process: Process) -> Int {
-        lock.lock()
-        let token = epoch
-        running.append(process)
-        lock.unlock()
-        return token
+    func run(disk: URL, done: @escaping (Bool) -> Void) {
+        onMain { [weak self] in
+            guard let self, let url = WorkerPath.url() else {
+                done(false)
+                return
+            }
+            let token = self.epoch
+            let process = Process()
+            process.executableURL = url
+            process.arguments = ["ssh", "--disk", disk.path]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            process.terminationHandler = { [weak self] proc in
+                self?.onMain {
+                    guard let self else { return }
+                    self.running.removeAll { $0 === proc }
+                    done(token == self.epoch && proc.terminationStatus == 0)
+                }
+            }
+            do {
+                try process.run()
+                self.running.append(process)
+            } catch {
+                process.terminationHandler = nil
+                done(false)
+            }
+        }
     }
 
-    func end(_ process: Process) {
-        lock.lock()
-        running.removeAll { $0 === process }
-        lock.unlock()
-    }
-
-    func cancelled(_ token: Int) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return token != epoch
-    }
-
-    func kill(_ process: Process) {
-        let pid = process.processIdentifier
-        if pid > 0 { _ = Darwin.kill(-pid, SIGTERM) }
-        if process.isRunning { process.terminate() }
-    }
-
-    /// Kill the login that is still running. A login that starts a moment later sees the new epoch and exits.
-    /// The next open starts a new check.
     func stop() {
-        lock.lock()
-        epoch += 1
-        let pending = running
-        running = []
-        lock.unlock()
-        for process in pending {
-            kill(process)
+        onMain {
+            self.epoch += 1
+            let pending = self.running
+            self.running.removeAll()
+            for process in pending {
+                let pid = process.processIdentifier
+                if pid > 0 { _ = Darwin.kill(-pid, SIGTERM) }
+                if process.isRunning { process.terminate() }
+            }
+        }
+    }
+
+    private func onMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
         }
     }
 }
@@ -629,14 +913,303 @@ enum WorkerPath {
     }
 }
 
-/// Keeps the Quick start window inside the visible screen, above the Dock and below the menu bar.
-/// The step list scrolls. A tall list must not grow the window past the screen.
+/// Non-capturing `VZVirtualMachineView` for Quick start's inline thumbnail and pop-out preview window.
+final class InstallerVMView: VZVirtualMachineView {
+    private static weak var activeOwner: InstallerVMView?
+
+    weak var targetMachine: VZVirtualMachine? {
+        didSet { attachIfReady() }
+    }
+
+    override var virtualMachine: VZVirtualMachine? {
+        didSet {
+            guard virtualMachine != nil else { return }
+            disarm()
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        clipsToBounds = true
+        capturesSystemKeys = false
+        disarm()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func detach() {
+        targetMachine = nil
+        if Self.activeOwner === self {
+            Self.activeOwner = nil
+        }
+        if virtualMachine != nil {
+            virtualMachine = nil
+        }
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        stripTracking(subview)
+        if window != nil {
+            disarm()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else {
+            if Self.activeOwner === self {
+                Self.activeOwner = nil
+            }
+            if virtualMachine != nil {
+                virtualMachine = nil
+            }
+            return
+        }
+        attachIfReady()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.window != nil else { return }
+            self.attachIfReady()
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if window != nil {
+            disarm()
+        }
+    }
+
+    private func attachIfReady() {
+        capturesSystemKeys = false
+        guard window != nil, let targetMachine else {
+            if Self.activeOwner === self {
+                Self.activeOwner = nil
+            }
+            if virtualMachine != nil {
+                virtualMachine = nil
+            }
+            return
+        }
+        if let other = Self.activeOwner, other !== self {
+            other.Self_clearMachine()
+        }
+        Self.activeOwner = self
+        if virtualMachine !== targetMachine {
+            virtualMachine = targetMachine
+        }
+        disarm()
+    }
+
+    private func Self_clearMachine() {
+        if virtualMachine != nil {
+            virtualMachine = nil
+        }
+    }
+
+    private func disarm() {
+        capturesSystemKeys = false
+        stripTracking(self)
+        guard let window else { return }
+        if window.firstResponder === self {
+            window.makeFirstResponder(nil)
+        }
+        NSCursor.unhide()
+        _ = CGAssociateMouseAndMouseCursorPosition(1)
+        window.invalidateCursorRects(for: self)
+    }
+
+    private func stripTracking(_ view: NSView) {
+        for area in view.trackingAreas {
+            view.removeTrackingArea(area)
+        }
+        if view !== self {
+            view.discardCursorRects()
+        }
+        for child in view.subviews {
+            stripTracking(child)
+        }
+    }
+
+    override func addTrackingArea(_ trackingArea: NSTrackingArea) {}
+    override func updateTrackingAreas() {
+        if window != nil {
+            disarm()
+        }
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        addCursorRect(bounds, cursor: .arrow)
+    }
+
+    override func addCursorRect(_ rect: NSRect, cursor: NSCursor) {
+        super.addCursorRect(rect, cursor: .arrow)
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        NSCursor.arrow.set()
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override var acceptsFirstResponder: Bool { false }
+    override func becomeFirstResponder() -> Bool { false }
+
+    override func mouseEntered(with event: NSEvent) {}
+    override func mouseExited(with event: NSEvent) {}
+    override func mouseMoved(with event: NSEvent) {}
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+    override func rightMouseDragged(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func otherMouseUp(with event: NSEvent) {}
+    override func otherMouseDragged(with event: NSEvent) {}
+    override func keyDown(with event: NSEvent) {}
+    override func keyUp(with event: NSEvent) {}
+    override func flagsChanged(with event: NSEvent) {}
+
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
+    }
+}
+
+struct LiveVMPreview: NSViewRepresentable {
+    let machine: VZVirtualMachine
+
+    func makeNSView(context: Context) -> InstallerVMView {
+        let view = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.thumbnail))
+        view.targetMachine = machine
+        return view
+    }
+
+    func updateNSView(_ nsView: InstallerVMView, context: Context) {
+        nsView.targetMachine = machine
+    }
+
+    static func dismantleNSView(_ nsView: InstallerVMView, coordinator: ()) {
+        nsView.detach()
+    }
+}
+
+/// Resizable floating preview panel opened when clicking the inline installer thumbnail.
+private struct InstallerPreviewPanel: NSViewRepresentable {
+    @ObservedObject var wizard: Wizard
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        context.coordinator.scheduleSync(wizard: wizard, host: view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.scheduleSync(wizard: wizard, host: nsView)
+    }
+
+    static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.close()
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(wizard: wizard) }
+
+    final class Coordinator: NSObject, NSWindowDelegate {
+        let wizard: Wizard
+        var panel: NSPanel?
+        var previewView: InstallerVMView?
+
+        init(wizard: Wizard) {
+            self.wizard = wizard
+        }
+
+        func scheduleSync(wizard: Wizard, host: NSView) {
+            DispatchQueue.main.async { [weak self, weak host] in
+                self?.sync(wizard: wizard, host: host)
+            }
+        }
+
+        private func sync(wizard: Wizard, host: NSView?) {
+            guard wizard.showInstallerWindow, let vm = wizard.machine else {
+                close()
+                return
+            }
+            if let panel, let previewView {
+                previewView.targetMachine = vm
+                panel.orderFrontRegardless()
+                return
+            }
+            let preview = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.scanoutSize))
+            preview.autoresizingMask = [.width, .height]
+            let panel = NSPanel(
+                contentRect: preview.frame,
+                styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            panel.title = "Installer"
+            panel.backgroundColor = .black
+            panel.isMovableByWindowBackground = true
+            panel.isReleasedWhenClosed = false
+            panel.hidesOnDeactivate = false
+            panel.isFloatingPanel = true
+            panel.becomesKeyOnlyIfNeeded = true
+            panel.level = .floating
+            panel.contentMinSize = Guest.installerMin
+            panel.contentView = preview
+            preview.targetMachine = vm
+            panel.delegate = self
+
+            let anchor = host?.window ?? NSApp.windows.first { AppWindow.isQuickStart($0) && $0.isVisible }
+            if let anchor {
+                var origin = anchor.frame.origin
+                origin.x += anchor.frame.width + 16
+                if let visible = (anchor.screen ?? NSScreen.main)?.visibleFrame {
+                    if origin.x + panel.frame.width > visible.maxX {
+                        origin.x = max(visible.minX, visible.maxX - panel.frame.width)
+                    }
+                    if origin.y + panel.frame.height > visible.maxY {
+                        origin.y = visible.maxY - panel.frame.height
+                    }
+                    if origin.y < visible.minY { origin.y = visible.minY }
+                }
+                panel.setFrameOrigin(origin)
+            }
+            panel.makeFirstResponder(nil)
+            panel.orderFrontRegardless()
+            self.previewView = preview
+            self.panel = panel
+        }
+
+        func close() {
+            previewView?.detach()
+            previewView = nil
+            guard let panel else { return }
+            self.panel = nil
+            panel.delegate = nil
+            panel.contentView = nil
+            panel.close()
+        }
+
+        func windowWillClose(_ notification: Notification) {
+            previewView?.detach()
+            previewView = nil
+            panel = nil
+            DispatchQueue.main.async { [weak wizard] in
+                wizard?.showInstallerWindow = false
+            }
+        }
+
+        func windowDidBecomeKey(_ notification: Notification) {
+            guard let window = notification.object as? NSWindow else { return }
+            window.makeFirstResponder(nil)
+        }
+    }
+}
+
 private struct FitWindowHeight: NSViewRepresentable {
     func makeNSView(context: Context) -> FitView { FitView() }
-
-    func updateNSView(_ nsView: FitView, context: Context) {
-        nsView.fitIfNeeded()
-    }
+    func updateNSView(_ nsView: FitView, context: Context) { nsView.fitIfNeeded() }
 
     final class FitView: NSView {
         override func viewDidMoveToWindow() {
@@ -646,9 +1219,7 @@ private struct FitWindowHeight: NSViewRepresentable {
 
         func fitIfNeeded() {
             guard window != nil else { return }
-            DispatchQueue.main.async { [weak self] in
-                self?.apply()
-            }
+            DispatchQueue.main.async { [weak self] in self?.apply() }
         }
 
         private func apply() {
@@ -676,36 +1247,27 @@ private struct FitWindowHeight: NSViewRepresentable {
 
 struct QuickStart: View {
     @ObservedObject var wizard: Wizard
-    @ObservedObject var installSlot: InstallSlotModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        // One page. Install stays mounted so the guest is not stopped to show a step.
-        // A zero-size mount never appears, so the install guest and the screen never start.
-        // The thumbnail is drawn on Install guest while that step is running. This copy only keeps the guest running.
         page
-            .background {
-                if let iso = wizard.readyPath, let disk = wizard.diskPath, wizard.error == nil {
-                    // Reset drops the previous guest. The same disk path must not keep a session that already finished.
-                    Install(iso: iso, disk: disk, embedded: true, freshInstall: wizard.runID > 0 && !SupportDir.snapshotReady, steps: $wizard.steps, slot: installSlot)
-                        .id(wizard.runID)
-                        .opacity(0)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-            }
-            .background { installerPreview }
+            .background { InstallerPreviewPanel(wizard: wizard) }
             .background { FitWindowHeight() }
-        .onAppear { wizard.start() }
+            .onAppear { wizard.start() }
+            .onChange(of: wizard.finishedToLibrary) { _, finished in
+                if finished { showLibrary() }
+            }
     }
 
-    /// Title and the buttons stay on screen. Only the steps scroll, so a tall list cannot hide a button or run under the Dock.
-    /// The running step is brought to the top, so a later row is not left below the fold.
     private var page: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Debian 13").font(.title2.weight(.semibold))
                 if let headline = wizard.headline {
-                    Text(headline).font(.subheadline).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(headline)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             ScrollViewReader { proxy in
@@ -718,35 +1280,43 @@ struct QuickStart: View {
                 .onAppear { scrollToCurrent(proxy, currentStepID) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            if let error = wizard.error ?? installSlot.session?.error {
-                Text(error).font(.callout).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            if let error = wizard.error {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Spacer(minLength: 12)
-                // Reset keeps the download cache and rebuilds the image. Deleting a file does not.
-                Button("Reset") { wizard.resetWizard(session: installSlot.session) }.buttonStyle(.bordered)
+                Button("Reset", action: wizard.resetWizard)
+                    .buttonStyle(.bordered)
                 if wizard.error != nil || wizard.cancelled {
-                    Button("Try again", action: wizard.retry).buttonStyle(.borderedProminent)
-                } else if let session = installSlot.session, session.stopped, session.installed, !session.loggedIn, !session.snapshotReady {
-                    Button("Start Debian") { session.startInstalled() }.buttonStyle(.borderedProminent)
-                } else if let session = installSlot.session, session.error != nil, session.installed, !session.snapshotReady, let disk = wizard.diskPath, GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
-                    Button("Save snapshot") { session.saveAgain() }.buttonStyle(.bordered)
-                } else if wizard.readyPath == nil {
-                    Button("Cancel", role: .cancel, action: wizard.cancel).buttonStyle(.bordered)
+                    Button("Try again", action: wizard.retry)
+                        .buttonStyle(.borderedProminent)
+                } else if wizard.phase == .downloading && wizard.readyPath == nil {
+                    Button("Cancel", role: .cancel, action: wizard.cancel)
+                        .buttonStyle(.bordered)
                 }
             }
         }
         .padding(WindowMetrics.pagePad)
-        .frame(minWidth: WindowMetrics.quickStartWidth, idealWidth: WindowMetrics.quickStartWidth, maxWidth: .infinity, minHeight: WindowMetrics.quickStartMinHeight, idealHeight: WindowMetrics.quickStart.height, maxHeight: .infinity, alignment: .topLeading)
+        .frame(
+            minWidth: WindowMetrics.quickStartWidth,
+            idealWidth: WindowMetrics.quickStartWidth,
+            maxWidth: .infinity,
+            minHeight: WindowMetrics.quickStartMinHeight,
+            idealHeight: WindowMetrics.quickStart.height,
+            maxHeight: .infinity,
+            alignment: .topLeading
+        )
     }
 
-    /// The running row, or the failed one. A hidden step scrolls to the row it belongs to.
     private var currentStepID: String? {
-        let id = wizard.steps.first { $0.state == "now" }?.id ?? wizard.steps.first { $0.state == "fail" }?.id
+        let id = wizard.steps.first { $0.state == "now" }?.id
+            ?? wizard.steps.first { $0.state == "fail" }?.id
         return id.map { WizardStep.face(of: $0) }
     }
 
-    /// Bring that row to the top of the list. A short delay lets the row finish laying out first.
     private func scrollToCurrent(_ proxy: ScrollViewProxy, _ id: String?) {
         guard let id else { return }
         DispatchQueue.main.async {
@@ -758,7 +1328,6 @@ struct QuickStart: View {
         VStack(spacing: 0) {
             let shown = wizard.visibleSteps
             ForEach(shown) { step in
-                // The id is the step, not its state. State changes redraw the row without losing the scroll target.
                 row(step).id(step.id)
                 if step.id != shown.last?.id { Divider().padding(.leading, 42) }
             }
@@ -766,10 +1335,7 @@ struct QuickStart: View {
         .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    /// The download bar lives on Download ISO. It is not a slot above the list.
     @ViewBuilder private var progress: some View {
-        // The bar is up as soon as the ISO fetch starts, including while the size is unknown.
-        // ProgressView eases toward each value, so the fill is drawn at the byte count instead.
         if wizard.downloading {
             VStack(alignment: .leading, spacing: 6) {
                 byteBar
@@ -803,21 +1369,23 @@ struct QuickStart: View {
     private func row(_ step: WizardStep) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: icon(step.state)).foregroundStyle(color(step.state)).frame(width: 18)
+                Image(systemName: icon(step.state))
+                    .foregroundStyle(color(step.state))
+                    .frame(width: 18)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(step.title).font(.body.weight(step.state == "now" ? .semibold : .regular))
+                    Text(step.title)
+                        .font(.body.weight(step.state == "now" ? .semibold : .regular))
                     Text(WizardStep.status(step.id, state: step.state))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
             }
-            // The bar is on Download ISO only while that fetch is running. A finished row does not keep it.
             if step.id == "download", step.state == "now" {
                 progress
             }
-            if step.id == "partition", showsInstaller {
-                installerView
+            if step.id == "partition", showsInstaller, let vm = wizard.machine {
+                installerThumbnail(vm)
             }
         }
         .padding(.horizontal, 12)
@@ -825,24 +1393,22 @@ struct QuickStart: View {
         .background(step.state == "now" ? Color.accentColor.opacity(0.08) : Color.clear)
     }
 
-    /// The thumbnail lives on Install guest, and only while that step is running. A saved snapshot has nothing to show.
     private var showsInstaller: Bool {
-        guard wizard.error == nil, let session = installSlot.session else { return false }
-        guard wizard.steps.first(where: { $0.id == "partition" })?.state == "now" else { return false }
-        return session.needsInstallGuest && !session.showWindow
+        wizard.error == nil
+            && wizard.machine != nil
+            && (wizard.phase == .installing || wizard.phase == .verifyingSSH)
+            && !wizard.showInstallerWindow
     }
 
-    /// A small thumbnail, an eighth of the scanout. One click opens a preview at that scanout.
-    /// The preview window can be resized. The guest view fills it.
-    /// The guest view does not take hits. A button does, including inside the scrolling step list.
-    private var installerView: some View {
-        InstallGuest(session: installSlot.session!)
-            .frame(width: Guest.thumbnail.width, height: Guest.thumbnail.height)
+    private func installerThumbnail(_ vm: VZVirtualMachine) -> some View {
+        LiveVMPreview(machine: vm)
             .allowsHitTesting(false)
-            .accessibilityLabel("Installer")
+            .frame(width: Guest.thumbnail.width, height: Guest.thumbnail.height)
+            .background(.black, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay {
                 Button {
-                    installSlot.session?.showWindow = true
+                    wizard.showInstallerWindow = true
                 } label: {
                     Rectangle().fill(Color.white.opacity(0.001)).contentShape(Rectangle())
                 }
@@ -853,12 +1419,15 @@ struct QuickStart: View {
             }
     }
 
-    /// The embedded install is invisible, so it cannot open this panel. The thumbnail click sets showWindow.
-    @ViewBuilder private var installerPreview: some View {
-        if wizard.error == nil, let session = installSlot.session, session.needsInstallGuest {
-            InstallerPreview(session: session)
-                .id(ObjectIdentifier(session))
+    private func showLibrary() {
+        LibraryModel.noteWizardAsk()
+        NotificationCenter.default.post(name: .libraryDidChange, object: "name")
+        if let window = NSApp.windows.first(where: { AppWindow.isMain($0) }) {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: "main")
         }
+        AppWindow.closeQuickStart()
     }
 
     private func icon(_ state: String) -> String {
@@ -877,19 +1446,5 @@ struct QuickStart: View {
         case "fail": return .red
         default: return Color.secondary.opacity(0.45)
         }
-    }
-}
-
-/// Watches the running installer. Quick start's slot does not publish showWindow, so this view does.
-private struct InstallerPreview: View {
-    @ObservedObject var session: GuestSession
-
-    var body: some View {
-        InstallerWindow(guest: session, presented: $session.showWindow) {
-            GuestMirror(session: session)
-                .installerFloor()
-                .background(.black)
-        }
-        .accessibilityHidden(true)
     }
 }

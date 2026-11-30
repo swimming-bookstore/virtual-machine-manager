@@ -23,7 +23,31 @@ const STEPS: [&str; 10] = [
     "key", "sums", "sign", "check", "download", "verify", "sshkey", "preseed", "disk", "patch",
 ];
 
-#[derive(Serialize)]
+pub(crate) fn partial_path(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".partial");
+    PathBuf::from(os)
+}
+
+pub(crate) fn write_atomic(dest: &Path, body: &[u8]) -> Result<()> {
+    let tmp = partial_path(dest);
+    let mut file = File::create(&tmp)?;
+    file.write_all(body)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+pub(crate) fn le_u32(buf: &[u8], at: usize) -> Option<u32> {
+    buf.get(at..at + 4)?.try_into().ok().map(u32::from_le_bytes)
+}
+
+pub(crate) fn le_u64(buf: &[u8], at: usize) -> Option<u64> {
+    buf.get(at..at + 8)?.try_into().ok().map(u64::from_le_bytes)
+}
+
+#[derive(Default, Serialize)]
 struct Event<'a> {
     event: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,6 +67,8 @@ struct Event<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mac: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cpu: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "memoryGB")]
     memory_gb: Option<u32>,
@@ -52,6 +78,22 @@ struct Event<'a> {
     min_disk_gb: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "maxDiskGB")]
     max_disk_gb: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "loggedIn")]
+    logged_in: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    installed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "machineID")]
+    machine_id: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "snapshotReady")]
+    snapshot_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "goldenReady")]
+    golden_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    machines: Option<Vec<snapshot::MachineEntry>>,
 }
 
 fn emit(event: Event) {
@@ -67,17 +109,7 @@ fn ev<'a>(event: &'a str, step: Option<&'a str>, state: Option<&'a str>) -> Even
         event,
         step,
         state,
-        detail: None,
-        received: None,
-        total: None,
-        path: None,
-        disk: None,
-        key: None,
-        cpu: None,
-        memory_gb: None,
-        disk_gb: None,
-        min_disk_gb: None,
-        max_disk_gb: None,
+        ..Event::default()
     }
 }
 
@@ -165,7 +197,7 @@ fn wrote(dir: &Path, cache: &Path, id: &str) -> bool {
         "sums" => has("SHA512SUMS"),
         "sign" => has("SHA512SUMS.sign"),
         "check" => true,
-        "download" => cached_iso(cache, guest_arch().unwrap_or("amd64")).is_ok(),
+        "download" => guest_arch().is_ok_and(|arch| cached_iso(cache, arch).is_ok()),
         "verify" => has("manifest.json"),
         "sshkey" => ["id_ed25519", "id_ed25519.pub", preseed::AUTHORIZED]
             .iter()
@@ -277,7 +309,7 @@ fn total_size(resp: &ureq::Response, status: u16, already: u64) -> u64 {
 
 fn download(agent: &ureq::Agent, url: &str, partial: &Path) -> Result<u64> {
     let url = verify::locate(url);
-    let have = partial.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut have = partial.metadata().map(|m| m.len()).unwrap_or(0);
     let mut progress = Progress::new("download");
     // DNS, TLS, and mirror redirects can take seconds. Paint the bar before that, not after the headers.
     progress.tick(have, 0, true);
@@ -287,9 +319,18 @@ fn download(agent: &ureq::Agent, url: &str, partial: &Path) -> Result<u64> {
     }
     let resp = match request.call() {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(416, _)) if have > 0 => {
-            progress.tick(have, have, true);
-            return Ok(have);
+        Err(ureq::Error::Status(416, resp)) if have > 0 => {
+            let remote = total_size(&resp, 416, 0);
+            if remote == 0 || remote == have {
+                progress.tick(have, have, true);
+                return Ok(have);
+            }
+            let _ = fs::remove_file(partial);
+            have = 0;
+            agent
+                .get(&url)
+                .call()
+                .map_err(|err| anyhow!("{url}: {err}"))?
         }
         Err(ureq::Error::Status(code, resp)) => bail!("{}", verify::status_msg(&url, code, resp)),
         Err(err) => bail!("{url}: {err}"),
@@ -369,26 +410,26 @@ fn cached_iso(cache: &Path, arch: &str) -> Result<PathBuf> {
     }
 }
 
-fn write_manifest(url: &str, published: &verify::Published, dest: &Path) -> Result<()> {
+fn write_manifest(url: &str, arch: &str, published: &verify::Published, dest: &Path) -> Result<()> {
     let cache = dest
         .parent()
         .ok_or_else(|| anyhow!("image path has no directory"))?;
     let manifest = serde_json::json!({
         "url": url,
         "sha512": published.sha512,
-        "arch": if published.name.contains("-arm64-") { "arm64" } else { "amd64" },
+        "arch": arch,
         "file": published.name,
         "bytes": dest.metadata()?.len(),
         "version": published.version,
         "signature": "verified:SHA512SUMS.sign",
     });
-    let tmp = cache.join("manifest.json.partial");
-    fs::write(&tmp, serde_json::to_string_pretty(&manifest)? + "\n")?;
-    fs::rename(&tmp, cache.join("manifest.json"))?;
-    Ok(())
+    write_atomic(
+        &cache.join("manifest.json"),
+        (serde_json::to_string_pretty(&manifest)? + "\n").as_bytes(),
+    )
 }
 
-/// Reset keeps the download cache and does every later step again, the way Packer rebuilds an image.
+/// Reset keeps the download cache and host SSH keypair, and rebuilds the installer and snapshot.
 /// A finished snapshot is moved aside so cloning can still use it while the new image is building.
 fn clear_for_rebuild(dir: &Path) -> Result<()> {
     let snap = dir.join(preseed::SNAPSHOT);
@@ -400,7 +441,8 @@ fn clear_for_rebuild(dir: &Path) -> Result<()> {
         }
         fs::rename(&snap, &prev).map_err(|err| anyhow!("cannot move {}: {err}", snap.display()))?;
     }
-    for path in [dir.join(preseed::DIR), dir.join("ssh"), snap] {
+    ssh::clear_state(&dir.join("ssh"));
+    for path in [dir.join(preseed::DIR), snap] {
         if path.exists() {
             fs::remove_dir_all(&path)
                 .map_err(|err| anyhow!("cannot remove {}: {err}", path.display()))?;
@@ -442,10 +484,7 @@ fn fetch_example(agent: &ureq::Agent, cache: &Path) -> Result<()> {
     let text =
         std::str::from_utf8(&body).map_err(|_| anyhow!("example-preseed.txt is not text"))?;
     preseed::preseed_cfg(text)?;
-    let partial = cache.join(format!("{}.partial", preseed::EXAMPLE));
-    fs::write(&partial, &body)?;
-    fs::rename(&partial, &dest)?;
-    Ok(())
+    write_atomic(&dest, &body)
 }
 
 fn run(dir: &Path, order: &mut Order) -> Result<()> {
@@ -506,7 +545,7 @@ fn run(dir: &Path, order: &mut Order) -> Result<()> {
     order.step("verify", "now")?;
     let mut progress = Progress::new("verify");
     let got = verify::hash_file(&dest, &mut |done, total| progress.tick(done, total, false))?;
-    let size = dest.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let size = dest.metadata()?.len();
     progress.tick(size, size, true);
     if got != published.sha512 {
         let _ = fs::remove_file(&dest);
@@ -517,7 +556,7 @@ fn run(dir: &Path, order: &mut Order) -> Result<()> {
     }
     if !wrote(dir, &cache, "verify") {
         keep(dir, &cache, "verify", || {
-            write_manifest(&url, &published, &dest)
+            write_manifest(&url, arch, &published, &dest)
         })?;
     }
     order.step("verify", "done")?;
@@ -650,6 +689,15 @@ enum Command {
         #[arg(long)]
         gb: Option<u64>,
     },
+    /// Inspect snapshot readiness and machines, or the state of one guest disk.
+    Status {
+        /// Support directory. Defaults to the app support directory.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Guest disk to inspect instead of the support directory.
+        #[arg(long, value_name = "PATH")]
+        disk: Option<PathBuf>,
+    },
 }
 
 fn main() {
@@ -752,6 +800,30 @@ fn main() {
                 Err(err) => die(err),
             }
         }
+        Command::Status { dir, disk } => {
+            let mut event = ev("status", None, Some("done"));
+            if let Some(disk) = disk {
+                let paused = pause::is_paused(&disk);
+                if !paused && disk.is_file() {
+                    let _ = snapshot::ensure_machine_id(&disk);
+                }
+                event.disk = Some(disk.display().to_string());
+                event.key = snapshot::machine_key_for_disk(&disk);
+                event.mac = Some(ssh::mac_string(&disk));
+                event.logged_in = Some(ssh::logged_in_beside(&disk).unwrap_or(false));
+                event.installed = Some(disk::is_installed(&disk));
+                event.paused = Some(paused);
+                event.preview = pause::preview_path(&disk);
+                event.machine_id = Some(snapshot::has_machine_id(&disk));
+            } else {
+                let support = dir.unwrap_or_else(support_dir);
+                event.path = Some(support.display().to_string());
+                event.snapshot_ready = Some(snapshot::is_ready(&support.join(preseed::SNAPSHOT)));
+                event.golden_ready = Some(snapshot::golden_ready(&support));
+                event.machines = Some(snapshot::list_machines(&support));
+            }
+            emit(event);
+        }
     }
 }
 
@@ -794,8 +866,8 @@ mod tests {
     }
 
     #[test]
-    fn checks_run_only_after_the_previous_step() {
-        run_seq(&full()).unwrap();
+    fn checks_run_only_after_the_previous_step() -> anyhow::Result<()> {
+        run_seq(&full())?;
         assert!(run_seq(&[("key", "wait")]).is_err());
         assert!(run_seq(&[
             ("key", "now"),
@@ -806,6 +878,7 @@ mod tests {
         .is_err());
         assert!(run_seq(&[("key", "done")]).is_err());
         assert!(run_seq(&[("key", "now"), ("key", "done"), ("sums", "done")]).is_err());
+        Ok(())
     }
 
     #[test]

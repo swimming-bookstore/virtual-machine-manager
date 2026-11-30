@@ -15,17 +15,24 @@ struct Machine: Identifiable, Hashable {
 
 final class LibraryModel: ObservableObject {
     @Published var machines: [Machine] = []
-    @Published var selected: String?
+    @Published var selected: String? {
+        didSet {
+            if let disk = selected {
+                detailSlot.select(session(for: disk))
+            }
+        }
+    }
+    let detailSlot = GuestSlot()
+    private var windowSlots: [String: GuestSlot] = [:]
     @Published var error: String?
     @Published var cloning = false
     @Published var naming = false
     @Published var renaming = false
     @Published var deleting = false
     @Published var draftName = "My Debian"
-    /// Disk being renamed. The folder under machines/ moves with the name.
+    /// Disk being renamed or deleted. The folder under machines/ moves or goes away.
     private var renamingDisk: String?
-    /// Row identity for each disk. Rename moves the entry so the open guest stays mounted.
-    private var keys: [String: String] = [:]
+    fileprivate var deletingDisk: String?
     @Published var snapshotReady = SupportDir.goldenReady
     /// The wizard asked to open the main window. That window may not exist yet, so the notification can be missed.
     private static var pendingFirstName = false
@@ -89,6 +96,7 @@ final class LibraryModel: ObservableObject {
 
     func cancelDelete() {
         deleting = false
+        deletingDisk = nil
         error = nil
     }
 
@@ -96,6 +104,7 @@ final class LibraryModel: ObservableObject {
     func askDelete(_ disk: String) {
         guard !cloning, !naming, !renaming, !deleting else { return }
         guard machines.contains(where: { $0.disk == disk }) else { return }
+        deletingDisk = disk
         deleting = true
         error = nil
     }
@@ -133,7 +142,6 @@ final class LibraryModel: ObservableObject {
                 self.cloning = false
                 switch result {
                 case .success(let next):
-                    self.adopt(disk, as: next)
                     self.renaming = false
                     self.renamingDisk = nil
                     self.refresh()
@@ -147,9 +155,10 @@ final class LibraryModel: ObservableObject {
 
     /// Stop the guest first. A running disk cannot be removed out from under Virtualization.
     func confirmDelete() {
-        guard let disk = selected, !cloning, deleting else { return }
+        guard let disk = deletingDisk ?? selected, !cloning, deleting else { return }
         guard machines.contains(where: { $0.disk == disk }) else {
             deleting = false
+            deletingDisk = nil
             return
         }
         cloning = true
@@ -163,6 +172,7 @@ final class LibraryModel: ObservableObject {
                 switch result {
                 case .success:
                     self.deleting = false
+                    self.deletingDisk = nil
                     self.refresh()
                 case .failure(let message):
                     self.error = message
@@ -171,16 +181,24 @@ final class LibraryModel: ObservableObject {
         }
     }
 
+    private func sessionKey(for disk: String) -> String {
+        if let key = machines.first(where: { $0.disk == disk })?.key {
+            return key
+        }
+        return Worker.status(disk: URL(fileURLWithPath: disk)).key ?? disk
+    }
+
     /// Drop the session before the folder goes. refresh also stops a guest whose disk is already gone.
     private func release(_ disk: String) {
-        keys.removeValue(forKey: disk)
-        guard let session = sessions.removeValue(forKey: disk) else { return }
+        let key = sessionKey(for: disk)
+        guard let session = sessions.removeValue(forKey: key) else { return }
         session.stop()
     }
 
     /// The dedicated window sets this. Closing that window clears it. Do not create a session just to clear the flag.
     func setDedicatedWindow(_ disk: String, open: Bool) {
-        sessions[disk]?.inDedicatedWindow = open
+        let key = sessionKey(for: disk)
+        sessions[key]?.inDedicatedWindow = open
     }
 
     private func create(name: String?) {
@@ -211,69 +229,75 @@ final class LibraryModel: ObservableObject {
     }
 
     func refresh() {
-        snapshotReady = SupportDir.goldenReady
-        let root = SupportDir.url.appendingPathComponent("machines", isDirectory: true)
-        let fm = FileManager.default
-        var found: [Machine] = []
-        if let names = try? fm.contentsOfDirectory(atPath: root.path) {
-            for name in names.sorted() where !name.hasPrefix(".") {
-                let disk = root.appendingPathComponent(name).appendingPathComponent("disk.img")
-                if fm.fileExists(atPath: disk.path) {
-                    found.append(Machine(name: name, disk: disk.path, key: disk.path))
-                }
+        let status = Worker.status(dir: SupportDir.url)
+        snapshotReady = status.goldenReady
+        let found = status.machines.map { item in
+            Machine(name: item.name, disk: item.disk, key: item.key ?? item.disk)
+        }
+        let liveKeys = Set(found.map(\.key))
+        if machines != found {
+            machines = found
+        }
+        for key in sessions.keys.filter({ !liveKeys.contains($0) }) {
+            sessions[key]?.stop()
+            sessions.removeValue(forKey: key)
+            windowSlots.removeValue(forKey: key)
+        }
+        for item in status.machines {
+            let key = item.key ?? item.disk
+            if let existing = sessions[key] {
+                existing.retarget(item.disk)
+                existing.syncIdleFromWorker(
+                    disk: item.disk,
+                    paused: item.paused ?? false,
+                    previewPath: item.preview
+                )
+            } else {
+                sessions[key] = GuestSession(
+                    disk: item.disk,
+                    paused: item.paused ?? false,
+                    previewPath: item.preview
+                )
             }
         }
-        let live = Set(found.map(\.disk))
-        keys = keys.filter { live.contains($0.key) }
-        for machine in found.indices {
-            let disk = found[machine].disk
-            if keys[disk] == nil { keys[disk] = disk }
-            found[machine].key = keys[disk] ?? disk
-        }
-        let next = found
-        let same = machines.map(\.disk) == next.map(\.disk) && machines.map(\.name) == next.map(\.name) && machines.map(\.key) == next.map(\.key)
-        if !same {
-            machines = next
-        }
-        for disk in sessions.keys.filter({ !live.contains($0) }) {
-            sessions[disk]?.stop()
-            sessions.removeValue(forKey: disk)
-        }
-        if selected == nil || !next.contains(where: { $0.disk == selected }) {
-            selected = next.first?.disk
-        }
-        // The sidebar binding can keep the deleted path after the last row is gone. That path is not a machine.
-        if let selected, !next.contains(where: { $0.disk == selected }) {
-            self.selected = nil
+        if selected == nil || !found.contains(where: { $0.disk == selected }) {
+            selected = found.first?.disk
+        } else if let disk = selected {
+            detailSlot.select(session(for: disk))
         }
     }
 
-    /// Point the running guest at the new disk before refresh drops the old path.
-    private func adopt(_ disk: String, as next: String) {
-        guard next != disk else { return }
-        keys[next] = keys.removeValue(forKey: disk) ?? disk
-        guard let session = sessions.removeValue(forKey: disk) else { return }
-        session.retarget(next)
-        sessions[next] = session
+    func windowSlot(for machineKey: String, disk: String) -> GuestSlot {
+        let current = session(for: disk)
+        if let slot = windowSlots[machineKey] {
+            slot.select(current)
+            return slot
+        }
+        let slot = GuestSlot(current)
+        windowSlots[machineKey] = slot
+        return slot
     }
 
-    /// Same guest after the sidebar selects another row. Creating a clone must not stop this one.
+    /// Same guest after the sidebar selects another row. Keyed by Rust's persistent machine id so rename never drops or aliases a session.
     func session(for disk: String) -> GuestSession {
-        if sessions[disk] == nil {
-            let paused = GuestPause.isPaused(beside: URL(fileURLWithPath: disk))
-            sessions[disk] = GuestSession(fromSnapshot: true, diskWritten: false, snapshotSaved: false, loggedIn: true, paused: paused)
+        let key = sessionKey(for: disk)
+        if let existing = sessions[key] {
+            existing.retarget(disk)
+            return existing
         }
-        return sessions[disk]!
+        let created = GuestSession(disk: disk)
+        sessions[key] = created
+        return created
     }
 }
 
 enum AppWindow {
     static func closeMain() {
-        for window in NSApp.windows where isMain(window) { window.close() }
+        for window in NSApp.windows where isMain(window) && window.isVisible { window.close() }
     }
 
     static func closeQuickStart() {
-        for window in NSApp.windows where isQuickStart(window) { window.close() }
+        for window in NSApp.windows where isQuickStart(window) && window.isVisible { window.close() }
     }
 
     static func isMain(_ window: NSWindow) -> Bool {
@@ -291,6 +315,12 @@ struct Welcome: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @ObservedObject var library: LibraryModel
+    @ObservedObject var wizard: Wizard
+
+    init(library: LibraryModel, wizard: Wizard = Wizard()) {
+        self.library = library
+        self.wizard = wizard
+    }
 
     private var showsLibrary: Bool { library.snapshotReady || !library.machines.isEmpty }
 
@@ -315,10 +345,14 @@ struct Welcome: View {
         }
         .onAppear {
             library.offerFirstName()
-            AppWindow.closeQuickStart()
+            if !wizard.isActive {
+                AppWindow.closeQuickStart()
+            }
         }
         .onChange(of: showsLibrary) { _, shown in
-            if shown { AppWindow.closeQuickStart() }
+            if shown && !wizard.isActive {
+                AppWindow.closeQuickStart()
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             library.appear()
@@ -333,7 +367,7 @@ struct Welcome: View {
             } else {
                 library.selected = disk
             }
-            if library.snapshotReady || !library.machines.isEmpty {
+            if (library.snapshotReady || !library.machines.isEmpty) && !wizard.isActive {
                 AppWindow.closeQuickStart()
             }
         }
@@ -372,14 +406,17 @@ struct Welcome: View {
 
     private var librarySplit: some View {
         NavigationSplitView {
-            List(library.machines, selection: $library.selected) { machine in
-                Text(machine.name)
-                    .lineLimit(1)
-                    .contextMenu {
-                        Button("Open") { openMachine(machine.key) }
-                        Button("Rename") { library.askRename(machine.disk) }
-                    }
-                    .simultaneousGesture(TapGesture(count: 2).onEnded { openMachine(machine.key) })
+            List(selection: $library.selected) {
+                ForEach(library.machines) { machine in
+                    Text(machine.name)
+                        .lineLimit(1)
+                        .tag(machine.disk)
+                        .contextMenu {
+                            Button("Open") { openMachine(machine.key) }
+                            Button("Rename") { library.askRename(machine.disk) }
+                        }
+                        .simultaneousGesture(TapGesture(count: 2).onEnded { openMachine(machine.key) })
+                }
             }
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 300)
@@ -397,31 +434,8 @@ struct Welcome: View {
                 }
             }
         } detail: {
-            Group {
-                if let disk = library.selected {
-                    Install(
-                        iso: "",
-                        disk: disk,
-                        fromSnapshot: true,
-                        fill: true,
-                        session: library.session(for: disk),
-                        onDelete: { library.askDelete(disk) },
-                        deleteDisabled: library.cloning || library.naming || library.renaming || library.deleting,
-                        onOpen: {
-                            if let key = library.machines.first(where: { $0.disk == disk })?.key {
-                                openMachine(key)
-                            }
-                        }
-                    )
-                        .id(library.machines.first { $0.disk == disk }?.key ?? disk)
-                } else if library.cloning {
-                    // Creating the next machine. An empty library is not this; the last delete already finished.
-                    ProgressView()
-                } else {
-                    Color.clear
-                }
-            }
-            .navigationTitle("Virtual Machine Manager")
+            LibraryDetail(library: library, openMachine: openMachine)
+                .navigationTitle("Virtual Machine Manager")
         }
         .frame(minWidth: WindowMetrics.libraryMin.width, idealWidth: WindowMetrics.library.width, maxWidth: .infinity, minHeight: WindowMetrics.libraryMin.height, idealHeight: WindowMetrics.library.height, maxHeight: .infinity)
     }
@@ -439,6 +453,34 @@ struct Welcome: View {
         DispatchQueue.main.async {
             dismissWindow(id: "main")
             AppWindow.closeMain()
+        }
+    }
+}
+
+private struct LibraryDetail: View {
+    @ObservedObject var library: LibraryModel
+    let openMachine: (String) -> Void
+
+    var body: some View {
+        Group {
+            if let disk = library.selected {
+                Install(
+                    disk: disk,
+                    slot: library.detailSlot,
+                    onDelete: { library.askDelete(disk) },
+                    deleteDisabled: library.cloning || library.naming || library.renaming || library.deleting,
+                    onOpen: {
+                        if let key = library.machines.first(where: { $0.disk == disk })?.key {
+                            openMachine(key)
+                        }
+                    }
+                )
+            } else if library.cloning {
+                // Creating the next machine. An empty library is not this; the last delete already finished.
+                ProgressView()
+            } else {
+                Color.clear
+            }
         }
     }
 }
@@ -478,7 +520,8 @@ private struct DeleteMachine: View {
     @ObservedObject var library: LibraryModel
 
     private var name: String {
-        library.machines.first { $0.disk == library.selected }?.name ?? "this virtual machine"
+        let target = library.deletingDisk ?? library.selected
+        return library.machines.first { $0.disk == target }?.name ?? "this virtual machine"
     }
 
     var body: some View {
@@ -536,14 +579,10 @@ struct MachineWindow: View {
         Group {
             if let machine {
                 Install(
-                    iso: "",
                     disk: machine.disk,
-                    fromSnapshot: true,
-                    fill: true,
                     windowed: true,
-                    session: library.session(for: machine.disk)
+                    slot: library.windowSlot(for: machine.key, disk: machine.disk)
                 )
-                .id(machine.key)
                 .navigationTitle(machine.name)
             } else if looked {
                 Color.black.onAppear { dismiss() }
@@ -563,9 +602,9 @@ struct MachineWindow: View {
         }
         .onDisappear {
             // Closing the window gives the guest view back to the library. Do not clear this later, or a new open loses the flag.
-            // Take the guest view out before the window is destroyed. A view left there draws blank the next time it is shown.
+            // Replace the closed window's view so the library mounts a fresh VZVirtualMachineView.
             if let disk = library.machines.first(where: { $0.key == machineKey })?.disk {
-                library.session(for: disk).releaseScreen()
+                library.session(for: disk).claimScreen()
                 library.setDedicatedWindow(disk, open: false)
             }
         }

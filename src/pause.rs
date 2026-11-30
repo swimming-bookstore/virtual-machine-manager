@@ -27,6 +27,15 @@ pub fn is_paused(disk: &Path) -> bool {
     marker(disk).is_file() && state(disk).is_file()
 }
 
+/// Preview image path beside `disk`, returned only while `disk` has a valid pause save.
+pub fn preview_path(disk: &Path) -> Option<String> {
+    if !is_paused(disk) {
+        return None;
+    }
+    let path = preview(disk);
+    path.is_file().then(|| path.display().to_string())
+}
+
 /// Record that Swift has written the save. Missing state is not paused.
 pub fn mark(disk: &Path) -> Result<()> {
     if !disk.is_file() {
@@ -37,9 +46,7 @@ pub fn mark(disk: &Path) -> Result<()> {
         bail!("pause state file is missing");
     }
     let dest = marker(disk);
-    let tmp = dest.with_extension("partial");
-    fs::write(&tmp, b"paused\n")?;
-    fs::rename(&tmp, dest)?;
+    crate::write_atomic(&dest, b"paused\n")?;
     if !is_paused(disk) {
         bail!("pause files are missing");
     }
@@ -67,27 +74,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mark_needs_the_save_file_and_clear_removes_both() {
+    fn mark_needs_the_save_file_and_clear_removes_both() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-pause-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let disk = dir.join("disk.img");
-        fs::write(&disk, b"disk").unwrap();
+        fs::write(&disk, b"disk")?;
         assert!(!is_paused(&disk));
-        assert!(mark(&disk).unwrap_err().to_string().contains("pause state"));
-        fs::write(state(&disk), b"vz-state").unwrap();
-        mark(&disk).unwrap();
+        let Err(err) = mark(&disk) else {
+            bail!("expected missing pause state error");
+        };
+        assert!(err.to_string().contains("pause state"));
+        fs::write(state(&disk), b"vz-state")?;
+        mark(&disk)?;
         assert!(is_paused(&disk));
-        assert!(fs::read_to_string(marker(&disk))
-            .unwrap()
-            .starts_with("paused"));
-        fs::write(preview(&disk), b"png").unwrap();
-        clear(&disk).unwrap();
+        assert!(fs::read_to_string(marker(&disk))?.starts_with("paused"));
+        fs::write(preview(&disk), b"png")?;
+        clear(&disk)?;
         assert!(!is_paused(&disk));
         assert!(!marker(&disk).exists());
         assert!(!state(&disk).exists());
         assert!(!preview(&disk).exists());
-        clear(&disk).unwrap();
+        clear(&disk)?;
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

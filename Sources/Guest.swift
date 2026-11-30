@@ -1,53 +1,56 @@
 import Foundation
+import AppKit
+import CoreGraphics
 import Virtualization
+
+/// Shared window sizes across scenes and views.
+enum WindowMetrics {
+    static let pagePad: CGFloat = 24
+    static let quickStartWidth: CGFloat = 440
+    static let quickStartMinHeight: CGFloat = 360
+    static let quickStart = CGSize(width: quickStartWidth, height: 640)
+    static let splashWidth: CGFloat = 380
+    static let library = CGSize(width: 1100, height: 720)
+    static let libraryMin = CGSize(width: 900, height: 560)
+}
 
 /// Boots the patched netinst, then the disk the installer writes.
 /// Virtualization.framework has no CD drive, so the installer is a USB disk.
 /// The guest disk is virtio (`/dev/vda`), which is the disk the preseed selects.
 enum Guest {
     static let user = "debian"
-    /// sshd in the guest listens here. The NAT attachment cannot map it to a host port.
     static let sshPort: UInt16 = 22
-    /// The guest framebuffer in pixels. Virtio wants Int. AppKit uses the same numbers as CGFloat.
     static let scanout = (width: 1280, height: 800)
     static let scanoutSize = CGSize(width: CGFloat(scanout.width), height: CGFloat(scanout.height))
-    /// Width over height. A missing proposal follows the scanout, not a second ratio.
     static let aspect = CGFloat(scanout.width) / CGFloat(scanout.height)
-    /// Half the scanout. The installer panel cannot shrink below this.
     static let installerMin = CGSize(width: CGFloat(scanout.width) / 2, height: CGFloat(scanout.height) / 2)
-    /// An eighth of the scanout. The step-list thumbnail.
     static let thumbnail = CGSize(width: CGFloat(scanout.width) / 8, height: CGFloat(scanout.height) / 8)
-    /// Clone page guest. Height follows the scanout aspect.
     static let cloneGuest: CGSize = {
         let width: CGFloat = 800
         return CGSize(width: width, height: width / aspect)
     }()
 
     static func boot(iso: URL, preseed: URL, disk: URL) throws -> VZVirtualMachine {
-        return try machine(disk: disk, extra: [iso, preseed], pointer: false)
+        try machine(disk: disk, extra: [iso, preseed], pointer: false)
     }
 
     static func boot(disk: URL, pointer: Bool = false) throws -> VZVirtualMachine {
-        return try machine(disk: disk, extra: [], pointer: pointer, keyboard: true)
+        try machine(disk: disk, extra: [], pointer: pointer, keyboard: pointer)
     }
 
-    /// Locally administered MAC, stable for this disk, so the DHCP lease can be found again.
-    static func macString(for disk: URL) -> String {
-        var sum: UInt16 = 0x564d
-        for byte in disk.path.utf8 {
-            sum = sum &* 33 &+ UInt16(byte)
-        }
-        return String(format: "02:56:4d:4d:%02x:%02x", UInt8(sum >> 8), UInt8(truncatingIfNeeded: sum))
+    /// Locally administered MAC, stable for this disk, computed in Rust so the DHCP lease matches.
+    static func macString(for disk: URL) -> String? {
+        Worker.status(disk: disk).mac
     }
 
     /// A HID boot keyboard makes Keyboard configuration a critical question, so the installer does not get one.
     private static func machine(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachine {
         let config = VZVirtualMachineConfiguration()
-        // The installer keeps the defaults. A clone reads the file the settings pane wrote.
-        let hardware = extra.isEmpty ? GuestHardware.load(beside: disk) : (cpu: GuestHardware.defaultCPU, memoryGB: GuestHardware.defaultMemoryGB)
+        let hardware = extra.isEmpty
+            ? GuestHardware.load(beside: disk)
+            : (cpu: GuestHardware.defaultCPU, memoryGB: GuestHardware.defaultMemoryGB)
         config.cpuCount = hardware.cpu
         config.memorySize = UInt64(hardware.memoryGB) * 1024 * 1024 * 1024
-        // A pause save is tied to this identifier. A fresh one makes restore fail with an invalid argument.
         let platform = VZGenericPlatformConfiguration()
         platform.machineIdentifier = try machineIdentifier(beside: disk)
         config.platform = platform
@@ -64,22 +67,22 @@ enum Guest {
         graphics.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: scanout.width, heightInPixels: scanout.height)]
         config.graphicsDevices = [graphics]
         config.keyboards = extra.isEmpty && keyboard ? [VZUSBKeyboardConfiguration()] : []
-        // Attaching a pointer makes the guest view capture the host cursor.
-        // Quick start never does that. Only a clone the user is running gets one.
         config.pointingDevices = pointer ? [VZUSBScreenCoordinatePointingDeviceConfiguration()] : []
-        config.networkDevices = [network(disk: disk)]
+        config.networkDevices = [try network(disk: disk)]
         try config.validate()
         return VZVirtualMachine(configuration: config)
     }
 
-    /// `VZNATNetworkDeviceAttachment()` takes no arguments. There is no forwarding-rules type.
-    /// The host is the gateway for 192.168.64.0/24 and reaches sshd on the guest address, port 22.
-    private static func network(disk: URL) -> VZVirtioNetworkDeviceConfiguration {
+    private static func network(disk: URL) throws -> VZVirtioNetworkDeviceConfiguration {
+        guard let text = macString(for: disk), let mac = VZMACAddress(string: text) else {
+            throw CocoaError(
+                .fileReadUnknown,
+                userInfo: [NSLocalizedDescriptionKey: "Could not read MAC address for \(disk.path)."]
+            )
+        }
         let network = VZVirtioNetworkDeviceConfiguration()
         network.attachment = VZNATNetworkDeviceAttachment()
-        if let mac = VZMACAddress(string: macString(for: disk)) {
-            network.macAddress = mac
-        }
+        network.macAddress = mac
         return network
     }
 
@@ -91,7 +94,6 @@ enum Guest {
         return try VZEFIVariableStore(creatingVariableStoreAt: url, options: [])
     }
 
-    /// The identifier the pause save was written with. A new one is stored beside the disk.
     private static func machineIdentifier(beside disk: URL) throws -> VZGenericMachineIdentifier {
         let url = disk.deletingLastPathComponent().appendingPathComponent("machine-id")
         if let data = try? Data(contentsOf: url), let id = VZGenericMachineIdentifier(dataRepresentation: data) {
@@ -123,7 +125,6 @@ enum GuestHardware {
         return clamp(cpuCount: pair.0, memoryGB: pair.1)
     }
 
-    /// What this Mac will boot. The settings pane uses the same bounds.
     static func clamp(cpuCount: Int, memoryGB: Int) -> (cpu: Int, memoryGB: Int) {
         let minCPU = max(1, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
         let maxCPU = max(minCPU, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
@@ -145,87 +146,42 @@ enum GuestHardware {
     }
 }
 
-/// The host key. The install is finished only after this key logs in.
-/// The proof sits beside the disk it reached. One app-wide file would still say "ok" after that disk was deleted.
-/// The worker walks ARP and a short run of 192.168.64.2–254. Swift only starts that process and can kill it.
+/// Rust checks the login proof, queries DHCP leases / ARP / open port 22, and logs in with the host key.
 enum GuestSSH {
-    static func dir(beside disk: URL) -> URL {
-        disk.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("ssh", isDirectory: true)
-    }
-
-    static func proof(beside disk: URL) -> URL {
-        disk.deletingLastPathComponent().appendingPathComponent("ssh-ok")
-    }
-
     static func loggedIn(beside disk: URL) -> Bool {
-        for url in [proof(beside: disk), dir(beside: disk).appendingPathComponent("ssh-ok")] {
-            if let text = try? String(contentsOf: url, encoding: .utf8),
-               text.hasPrefix(Guest.user) && text.contains("ok") {
-                return true
-            }
-        }
-        return false
+        Worker.status(disk: disk).loggedIn
     }
 
-    /// The disk is gone, so the old login is not a finished install.
-    static func forget(beside disk: URL) {
-        for url in [proof(beside: disk), dir(beside: disk).appendingPathComponent("ssh-ok")] {
-            _ = try? FileManager.default.removeItem(at: url)
-        }
+    static func probe(beside disk: URL, done: @escaping (Bool) -> Void) {
+        Worker.probe(disk: disk, done: done)
     }
 
-    /// One attempt. A closed port is not a finished install.
-    static func probe(beside disk: URL, cancel: @escaping () -> Bool = { false }) -> Bool {
-        if cancel() { return false }
-        if loggedIn(beside: disk) { return true }
-        return Worker.probe(disk: disk, cancel: cancel)
-    }
-
-    /// Quit in the middle of Verify with host key. The login still running would block the next open on that row.
     static func stop() {
         Worker.stopProbe()
     }
 }
 
-/// Pause files beside a clone. The save is Virtualization state; the marker is written after it.
+/// Pause files beside a clone. The save is Virtualization state; Rust records and clears the marker.
 enum GuestPause {
     static func state(beside disk: URL) -> URL {
         disk.deletingLastPathComponent().appendingPathComponent("paused.vzvmsave")
     }
 
-    /// Last guest frame, written before the paused machine is stopped.
     static func preview(beside disk: URL) -> URL {
         disk.deletingLastPathComponent().appendingPathComponent("paused.png")
     }
 
+    static func loadPreview(path: String?) -> NSImage? {
+        guard let path, !path.isEmpty,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return NSImage(data: data)
+    }
+
     static func isPaused(beside disk: URL) -> Bool {
-        let dir = disk.deletingLastPathComponent()
-        return FileManager.default.fileExists(atPath: dir.appendingPathComponent("paused").path)
-            && FileManager.default.fileExists(atPath: state(beside: disk).path)
+        Worker.status(disk: disk).paused
     }
 
-    /// The save is only valid for the identifier written beside the disk. An older save has none.
     static func hasMachineID(beside disk: URL) -> Bool {
-        FileManager.default.fileExists(atPath: disk.deletingLastPathComponent().appendingPathComponent("machine-id").path)
-    }
-
-    static func forget(beside disk: URL) {
-        let dir = disk.deletingLastPathComponent()
-        _ = try? FileManager.default.removeItem(at: dir.appendingPathComponent("paused"))
-        _ = try? FileManager.default.removeItem(at: state(beside: disk))
-        _ = try? FileManager.default.removeItem(at: preview(beside: disk))
-    }
-}
-
-/// A disk the installer already wrote. An empty sparse file is not that disk.
-/// A partition table is not an SSH login. It only means the next boot is the disk alone.
-enum InstalledDisk {
-    static func looksInstalled(_ path: String) -> Bool {
-        let url = URL(fileURLWithPath: path)
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
-        defer { _ = try? handle.close() }
-        guard let sector = try? handle.read(upToCount: 512), sector.count == 512 else { return false }
-        return sector[510] == 0x55 && sector[511] == 0xaa
+        Worker.status(disk: disk).machineID
     }
 }

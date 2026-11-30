@@ -110,10 +110,9 @@ pub struct Prepared {
 /// Writes the answer disk. The empty guest disk and the installer copy are later steps.
 /// Those files are not downloads, so they stay out of the cache, in installer/.
 pub fn write_preseed(support: &Path) -> Result<()> {
-    let key = read_key(&support.join("ssh").join(AUTHORIZED))?;
+    let _ = read_key(&support.join("ssh").join(AUTHORIZED))?;
     let example = read_example(support)?;
-    let _ = write_image(&installer_dir(support)?.join(FILE), &image(&key, &example)?)?;
-    Ok(())
+    crate::write_atomic(&installer_dir(support)?.join(FILE), &image(&example)?)
 }
 
 fn installer_dir(support: &Path) -> Result<PathBuf> {
@@ -195,20 +194,11 @@ fn read_key(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-fn write_image(dest: &Path, body: &[u8]) -> Result<PathBuf> {
-    let tmp = dest.with_extension("partial");
-    let mut file = File::create(&tmp)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    fs::rename(&tmp, dest)?;
-    Ok(dest.to_path_buf())
-}
-
 fn write_boot(iso: &Path, dest: &Path, public_key: &str, example: &str) -> Result<bool> {
     if already_patched(dest, public_key, example) {
         return Ok(false);
     }
-    let tmp = dest.with_extension("partial");
+    let tmp = crate::partial_path(dest);
     fs::copy(iso, &tmp).map_err(|err| anyhow!("cannot copy installer: {err}"))?;
     if is_eltorito(&tmp)? {
         patch_installer(&tmp, public_key, example)?;
@@ -432,15 +422,13 @@ fn next_entry(buf: &[u8]) -> Option<(usize, bool)> {
 }
 
 fn block_end(block: &[u8]) -> Option<usize> {
-    let mut depth = 0;
-    let mut started = false;
+    let mut depth = 0usize;
     for (i, byte) in block.iter().enumerate() {
         if *byte == b'{' {
             depth += 1;
-            started = true;
-        } else if *byte == b'}' {
+        } else if *byte == b'}' && depth > 0 {
             depth -= 1;
-            if started && depth == 0 {
+            if depth == 0 {
                 return Some(i + 1);
             }
         }
@@ -564,7 +552,9 @@ fn append_extent(file: &mut File, bytes: u64) -> Result<u32> {
     let start = old_len.div_ceil(SECTOR) * SECTOR;
     let extent = u32::try_from(start / SECTOR)
         .map_err(|_| anyhow!("installer image is too large to extend"))?;
-    let end = start + bytes;
+    let end = start
+        .checked_add(bytes)
+        .ok_or_else(|| anyhow!("installer image is too large to extend"))?;
     file.set_len(end.div_ceil(SECTOR) * SECTOR)
         .map_err(|err| anyhow!("cannot extend installer image: {err}"))?;
     extend_hybrid_mbr(file, old_len)?;
@@ -575,7 +565,7 @@ fn append_extent(file: &mut File, bytes: u64) -> Result<u32> {
             break;
         }
         if sector[0] == 1 || sector[0] == 2 {
-            let old = u32::from_le_bytes(sector[80..84].try_into().unwrap());
+            let old = u32_at(&sector, 80);
             let sectors = u32::try_from(file.metadata()?.len() / SECTOR)
                 .map_err(|_| anyhow!("installer image is too large to extend"))?;
             if sectors > old {
@@ -601,9 +591,9 @@ fn extend_hybrid_mbr(file: &mut File, old_len: u64) -> Result<()> {
     if mbr[510] != 0x55 || mbr[511] != 0xaa {
         return Ok(());
     }
-    let lba = u32::from_le_bytes(mbr[454..458].try_into().unwrap());
-    let count = u32::from_le_bytes(mbr[458..462].try_into().unwrap());
-    if lba != 0 || count as u64 * 512 != old_len {
+    let lba = u32_at(&mbr, 454);
+    let count = u32_at(&mbr, 458);
+    if lba != 0 || u64::from(count) * 512 != old_len {
         return Ok(());
     }
     let new_count =
@@ -726,11 +716,11 @@ fn read_dir(file: &mut File, extent: u32, size: u32, joliet: bool) -> Result<Vec
             i += 1;
             continue;
         }
-        if i + len > data.len() {
+        if len < 34 || i + len > data.len() {
             break;
         }
         let nlen = data[i + 32] as usize;
-        if i + 33 + nlen > data.len() {
+        if 33 + nlen > len {
             break;
         }
         let name = decode_name(&data[i + 33..i + 33 + nlen], joliet);
@@ -805,12 +795,12 @@ fn write_u32_both(file: &mut File, at: u64, n: u32) -> Result<()> {
 }
 
 fn u32_at(buf: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(buf[at..at + 4].try_into().unwrap())
+    crate::le_u32(buf, at).unwrap_or(0)
 }
 
 /// A hole-filled file. The installer grows it; the host does not write 8 GiB of zeros.
 fn sparse(dest: &Path, bytes: u64) -> Result<()> {
-    let tmp = dest.with_extension("partial");
+    let tmp = crate::partial_path(dest);
     let file = File::create(&tmp)?;
     file.set_len(bytes)
         .map_err(|err| anyhow!("cannot size {}: {err}", tmp.display()))?;
@@ -820,8 +810,7 @@ fn sparse(dest: &Path, bytes: u64) -> Result<()> {
     Ok(())
 }
 
-fn image(public_key: &str, example: &str) -> Result<Vec<u8>> {
-    let _ = public_key;
+fn image(example: &str) -> Result<Vec<u8>> {
     let text = preseed_cfg(example)?;
     let local = debian_cfg();
     let files = [
@@ -837,9 +826,11 @@ fn image(public_key: &str, example: &str) -> Result<Vec<u8>> {
     Ok(disk)
 }
 
-/// One-sector FAT12. Directory entries are 8.3 names, so nested paths are short directories.
+/// Minimal FAT12 root image with 8.3 entries.
 fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<()> {
     let bps = 512usize;
+    let sectors =
+        u16::try_from(disk.len() / bps).map_err(|_| anyhow!("preseed image is too large"))?;
     disk[0] = 0xeb;
     disk[1] = 0x3c;
     disk[2] = 0x90;
@@ -849,7 +840,6 @@ fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<
     put_u16(&mut disk[14..], 1);
     disk[16] = 1;
     put_u16(&mut disk[17..], 16);
-    let sectors = (disk.len() / bps) as u16;
     put_u16(&mut disk[19..], sectors);
     disk[21] = 0xf8;
     put_u16(&mut disk[22..], 1);
@@ -875,33 +865,9 @@ fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<
     let data = root + 512;
 
     let mut cluster = 2u16;
-    for (path, body) in files {
-        let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        let file = parts
-            .pop()
-            .ok_or_else(|| anyhow!("preseed path is empty"))?;
-        let mut dir = root;
-        for name in parts {
-            let slot = free_slot(disk, dir)?;
-            write_name(&mut disk[slot..slot + 11], name, true)?;
-            disk[slot + 11] = 0x10;
-            put_u16(&mut disk[slot + 26..], cluster);
-            chain(disk, fat, cluster, 0x0fff)?;
-            dir = data + (cluster as usize - 2) * bps;
-            disk[dir] = b'.';
-            disk[dir + 11] = 0x10;
-            put_u16(&mut disk[dir + 26..], cluster);
-            disk[dir + 32] = b'.';
-            disk[dir + 33] = b'.';
-            disk[dir + 32 + 11] = 0x10;
-            put_u16(
-                &mut disk[dir + 32 + 26..],
-                if cluster == 2 { 0 } else { cluster },
-            );
-            cluster += 1;
-        }
-        let slot = free_slot(disk, dir)?;
-        write_name(&mut disk[slot..slot + 11], file, false)?;
+    for (name, body) in files {
+        let slot = free_slot(disk, root)?;
+        write_name(&mut disk[slot..slot + 11], name)?;
         disk[slot + 11] = 0x20;
         put_u16(&mut disk[slot + 26..], cluster);
         put_u32(&mut disk[slot + 28..], body.len() as u32);
@@ -921,11 +887,8 @@ fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<
             left = &left[n..];
             let current = cluster;
             cluster += 1;
-            if left.is_empty() {
-                chain(disk, fat, current, 0x0fff)?;
-            } else {
-                chain(disk, fat, current, cluster)?;
-            }
+            let next = if left.is_empty() { 0x0fff } else { cluster };
+            chain(disk, fat, current, next)?;
         }
     }
     Ok(())
@@ -953,14 +916,11 @@ fn free_slot(disk: &[u8], dir: usize) -> Result<usize> {
         .ok_or_else(|| anyhow!("preseed directory is full"))
 }
 
-fn write_name(out: &mut [u8], name: &str, dir: bool) -> Result<()> {
+fn write_name(out: &mut [u8], name: &str) -> Result<()> {
     out.fill(b' ');
     let (base, ext) = name.split_once('.').unwrap_or((name, ""));
     if base.is_empty() || base.len() > 8 || ext.len() > 3 || name.contains([' ', '/']) {
         bail!("preseed name {name} is not 8.3");
-    }
-    if dir && name.contains('.') {
-        bail!("preseed directory {name} is not 8.3");
     }
     for (i, b) in base.bytes().enumerate() {
         out[i] = b.to_ascii_uppercase();
@@ -986,11 +946,11 @@ mod tests {
     use std::io::Read;
 
     #[test]
-    fn preseed_disk_contains_the_installer_answers() {
-        let disk = image(PUB, &example()).unwrap();
+    fn preseed_disk_contains_the_installer_answers() -> Result<()> {
+        let disk = image(&example())?;
         let text = String::from_utf8_lossy(&disk);
         let answers = debian_cfg();
-        let preseed = preseed_cfg(&example()).unwrap();
+        let preseed = preseed_cfg(&example())?;
         assert!(text.contains("PRESEED"));
         assert!(disk.windows(preseed.len()).any(|w| w == preseed.as_bytes()));
         assert!(disk.windows(answers.len()).any(|w| w == answers.as_bytes()));
@@ -1040,40 +1000,41 @@ mod tests {
             1
         );
         assert!(!disk.windows(b"PRESEED/".len()).any(|w| w == b"PRESEED/"));
-        let gzip = preseed_gzip(PUB, &example()).unwrap();
+        let gzip = preseed_gzip(PUB, &example())?;
         assert!(
             gzip.len() < 16 * 1024,
             "preseed gzip is {} bytes",
             gzip.len()
         );
         let mut plain = Vec::new();
-        GzDecoder::new(gzip.as_slice())
-            .read_to_end(&mut plain)
-            .unwrap();
+        GzDecoder::new(gzip.as_slice()).read_to_end(&mut plain)?;
         assert!(plain.windows(PUB.len()).any(|word| word == PUB.as_bytes()));
+        Ok(())
     }
 
     #[test]
-    fn the_boot_iso_starts_the_text_installer() {
+    fn the_boot_iso_starts_the_text_installer() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-grub-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("cache")).unwrap();
-        fs::write(dir.join("cache").join(EXAMPLE), example()).unwrap();
+        fs::create_dir_all(dir.join("cache"))?;
+        fs::write(dir.join("cache").join(EXAMPLE), example())?;
         let iso = dir.join("cache").join("debian-13.7.0-arm64-netinst.iso");
-        fs::write(&iso, installer_iso()).unwrap();
-        fs::create_dir_all(dir.join("ssh")).unwrap();
-        fs::write(dir.join("ssh").join(AUTHORIZED), PUB).unwrap();
-        let (_, patched) = prepare(&iso, &dir).unwrap();
+        fs::write(&iso, installer_iso())?;
+        fs::create_dir_all(dir.join("ssh"))?;
+        fs::write(dir.join("ssh").join(AUTHORIZED), PUB)?;
+        let (_, patched) = prepare(&iso, &dir)?;
         assert!(patched);
-        let boot = fs::read(dir.join(DIR).join(BOOT)).unwrap();
-        assert_eq!(fs::read(&iso).unwrap(), installer_iso());
+        let boot = fs::read(dir.join(DIR).join(BOOT))?;
+        assert_eq!(fs::read(&iso)?, installer_iso());
         let menu = &boot[29 * 2048..30 * 2048];
         let text = String::from_utf8_lossy(menu);
         assert!(text.contains("set default=1\n"), "{text}");
         assert!(text.contains("set timeout=0\n"), "{text}");
         assert!(text.contains("linux /install.a64/vmlinuz auto=true priority=critical --- quiet"));
         assert!(text.contains("linux /install.a64/vmlinuz --- quiet"));
-        let gtk = text.find("gtk/initrd.gz").unwrap();
+        let gtk = text
+            .find("gtk/initrd.gz")
+            .ok_or_else(|| anyhow!("missing gtk/initrd.gz"))?;
         assert!(!text[..gtk].contains("auto=true"));
         assert!(boot[30 * 2048..31 * 2048].iter().all(|byte| *byte == 0));
         let size = initrd_size(&boot);
@@ -1082,21 +1043,22 @@ mod tests {
         let extra = &boot[at + 100..at + size as usize];
         let mut dec = GzDecoder::new(extra);
         let mut cpio = Vec::new();
-        dec.read_to_end(&mut cpio).unwrap();
-        let preseed = preseed_cfg(&example()).unwrap();
+        dec.read_to_end(&mut cpio)?;
+        let preseed = preseed_cfg(&example())?;
         assert!(cpio.windows(preseed.len()).any(|w| w == preseed.as_bytes()));
         assert!(cpio
             .windows(debian_cfg().len())
             .any(|w| w == debian_cfg().as_bytes()));
         assert!(cpio.windows(PUB.len()).any(|w| w == PUB.as_bytes()));
-        let (_, again) = prepare(&iso, &dir).unwrap();
+        let (_, again) = prepare(&iso, &dir)?;
         assert!(!again);
-        assert_eq!(fs::read(dir.join(DIR).join(BOOT)).unwrap(), boot);
+        assert_eq!(fs::read(dir.join(DIR).join(BOOT))?, boot);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn the_menu_picks_the_text_entry_on_either_arch() {
+    fn the_menu_picks_the_text_entry_on_either_arch() -> Result<()> {
         let amd64 = b"\
 menuentry 'Graphical install' {
     linux    /install.amd/vmlinuz vga=788 --- quiet
@@ -1113,7 +1075,7 @@ submenu 'Advanced options' {
     }
 }
 ";
-        let patched = menu_body(amd64, "install.amd").unwrap();
+        let patched = menu_body(amd64, "install.amd")?;
         assert!(patched.starts_with(b"set default=1\nset timeout=0\n"));
         assert!(patched
             .windows(b"vmlinuz vga=788 auto=true priority=critical --- quiet".len())
@@ -1128,40 +1090,40 @@ menuentry 'Graphical install' {
     initrd /install.a64/gtk/initrd.gz
 }
 ";
-        assert!(menu_body(arm64, "install.a64")
-            .unwrap()
-            .starts_with(b"set default=0\nset timeout=0\n"));
+        assert!(menu_body(arm64, "install.a64")?.starts_with(b"set default=0\nset timeout=0\n"));
+        Ok(())
     }
 
     #[test]
-    fn the_guest_disk_is_sparse() {
+    fn the_guest_disk_is_sparse() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-preseed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("cache")).unwrap();
-        fs::write(dir.join("cache").join(EXAMPLE), example()).unwrap();
+        fs::create_dir_all(dir.join("cache"))?;
+        fs::write(dir.join("cache").join(EXAMPLE), example())?;
         let iso = dir.join("cache").join("debian.iso");
-        fs::write(&iso, b"iso").unwrap();
-        fs::create_dir_all(dir.join("ssh")).unwrap();
-        fs::write(dir.join("ssh").join(AUTHORIZED), PUB).unwrap();
-        let (prepared, patched) = prepare(&iso, &dir).unwrap();
+        fs::write(&iso, b"iso")?;
+        fs::create_dir_all(dir.join("ssh"))?;
+        fs::write(dir.join("ssh").join(AUTHORIZED), PUB)?;
+        let (prepared, patched) = prepare(&iso, &dir)?;
         assert!(patched);
         assert_eq!(prepared.disk, dir.join(SNAPSHOT).join(DISK));
         assert!(
             !dir.join("machines").exists(),
             "the install disk is not a machine"
         );
-        assert_eq!(prepared.disk.metadata().unwrap().len(), GUEST);
+        assert_eq!(prepared.disk.metadata()?.len(), GUEST);
         assert_eq!(prepared.key, dir.join("ssh").join(AUTHORIZED));
         assert!(dir.join(DIR).join(FILE).is_file());
-        assert_eq!(fs::read(dir.join(DIR).join(BOOT)).unwrap(), b"iso");
+        assert_eq!(fs::read(dir.join(DIR).join(BOOT))?, b"iso");
         assert!(!dir.join(FILE).exists());
         assert!(!dir.join(BOOT).exists());
         assert!(!dir.join("cache").join(FILE).exists());
         assert!(!dir.join("cache").join(BOOT).exists());
-        let (_, again) = prepare(&iso, &dir).unwrap();
+        let (_, again) = prepare(&iso, &dir)?;
         assert!(!again);
-        assert_eq!(prepared.disk.metadata().unwrap().len(), GUEST);
+        assert_eq!(prepared.disk.metadata()?.len(), GUEST);
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     const PUB: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForTheInstaller debian@host";

@@ -227,11 +227,9 @@ fn rows(sums: &str) -> impl Iterator<Item = (&str, &str)> {
         if line.is_empty() || line.starts_with('#') {
             return None;
         }
-        let mut parts = line.split_whitespace();
-        Some((
-            parts.next().unwrap_or(""),
-            parts.next().unwrap_or("").trim_start_matches('*'),
-        ))
+        let (hash, rest) = line.split_once(char::is_whitespace)?;
+        let file = rest.trim_start().trim_start_matches('*');
+        (!file.is_empty()).then_some((hash, file))
     })
 }
 
@@ -271,21 +269,18 @@ mod tests {
             KEY_URL,
             "https://www.debian.org/CD/key-DA87E80D6294BE9B.txt"
         );
-        assert_eq!(
-            &fingerprint()[fingerprint().len() - 16..],
-            "da87e80d6294be9b"
-        );
+        assert!(KEY_FP.ends_with("da87e80d6294be9b"));
     }
 
     #[test]
-    fn picks_the_official_installer() {
+    fn picks_the_official_installer() -> Result<()> {
         let sums = include_str!("../tests/fixtures/SHA512SUMS");
         assert_eq!(
-            installer_name(sums, "amd64").unwrap(),
+            installer_name(sums, "amd64")?,
             "debian-13.7.0-amd64-netinst.iso"
         );
         assert_eq!(
-            version_of("debian-13.7.0-arm64-netinst.iso", "arm64").unwrap(),
+            version_of("debian-13.7.0-arm64-netinst.iso", "arm64")?,
             "13.7.0"
         );
         assert!(installer_name("aaa  debian-edu-13.7.0-amd64-netinst.iso\n", "amd64").is_err());
@@ -294,6 +289,7 @@ mod tests {
             "debian-13.7.0-amd64-netinst.iso"
         )
         .is_err());
+        Ok(())
     }
 
     #[test]
@@ -305,17 +301,17 @@ mod tests {
 
     #[test]
     #[ignore = "needs network"]
-    fn current_installer_signature_verifies() {
+    fn current_installer_signature_verifies() -> Result<()> {
         let agent = agent();
-        let base = current_dir("amd64").unwrap();
+        let base = current_dir("amd64")?;
         let got = published(
             "amd64",
-            &fetch_key(&agent).unwrap(),
-            &fetch(&agent, &format!("{base}/SHA512SUMS")).unwrap(),
-            &fetch(&agent, &format!("{base}/SHA512SUMS.sign")).unwrap(),
-        )
-        .unwrap();
+            &fetch_key(&agent)?,
+            &fetch(&agent, &format!("{base}/SHA512SUMS"))?,
+            &fetch(&agent, &format!("{base}/SHA512SUMS.sign"))?,
+        )?;
         assert_eq!(got.sha512.len(), 128);
         assert!(got.name.ends_with("-amd64-netinst.iso"));
+        Ok(())
     }
 }
