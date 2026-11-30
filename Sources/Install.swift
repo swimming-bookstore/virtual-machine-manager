@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import CoreGraphics
 import Virtualization
@@ -33,14 +34,12 @@ struct Install: View {
     var deleteDisabled = false
     /// Opens the dedicated window. Nil on the installer and on that window.
     var onOpen: (() -> Void)? = nil
-    /// CPU or memory changed. A pause save from the old counts cannot be restored.
-    var onHardware: (() -> Void)? = nil
     @StateObject private var guest: GuestSession
     @State private var pointerInGuest = false
     @State private var viewport: CGSize = .zero
     @Environment(\.openWindow) private var openWindow
 
-    init(iso: String, disk: String, fromSnapshot: Bool = false, embedded: Bool = false, freshInstall: Bool = false, fill: Bool = false, windowed: Bool = false, session: GuestSession? = nil, onDelete: (() -> Void)? = nil, deleteDisabled: Bool = false, onOpen: (() -> Void)? = nil, onHardware: (() -> Void)? = nil, steps: Binding<[WizardStep]>? = nil, slot: InstallSlotModel? = nil) {
+    init(iso: String, disk: String, fromSnapshot: Bool = false, embedded: Bool = false, freshInstall: Bool = false, fill: Bool = false, windowed: Bool = false, session: GuestSession? = nil, onDelete: (() -> Void)? = nil, deleteDisabled: Bool = false, onOpen: (() -> Void)? = nil, steps: Binding<[WizardStep]>? = nil, slot: InstallSlotModel? = nil) {
         self.iso = iso
         self.disk = disk
         self.fromSnapshot = fromSnapshot
@@ -51,7 +50,6 @@ struct Install: View {
         self.onDelete = onDelete
         self.deleteDisabled = deleteDisabled
         self.onOpen = onOpen
-        self.onHardware = onHardware
         self.steps = steps
         self.slot = slot
         let loggedIn = fromSnapshot || GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk))
@@ -157,7 +155,7 @@ struct Install: View {
                                         : max(WindowMetrics.libraryMin.height - 52, Guest.cloneGuest.height)
                                 )
                             if fromSnapshot {
-                                MachineSettings(disk: disk, running: !guest.stopped, onChange: onHardware)
+                                MachineSettings(disk: disk, running: !guest.stopped, paused: guest.paused)
                                     .id("settings")
                             }
                         }
@@ -433,36 +431,144 @@ struct Install: View {
 }
 
 /// The main window scrolls down to CPU and memory. The gear jumps here.
-/// A running guest keeps the values it booted with. The next Start reads the file beside the disk.
+/// A running guest keeps the CPU, memory, and image size it booted with.
+/// The disk bar's left end still follows the partition table, so a guest that
+/// grows or shrinks a partition moves that end without resizing the file.
 private struct MachineSettings: View {
     let disk: String
     var running: Bool
-    var onChange: (() -> Void)? = nil
+    /// A pause save matches this CPU, memory, and disk. Settings cannot change them.
+    var paused: Bool
     @State private var cpu = GuestHardware.defaultCPU
     @State private var memory = GuestHardware.defaultMemoryGB
     @State private var error: String?
     @State private var savedCPU = GuestHardware.defaultCPU
     @State private var savedMemory = GuestHardware.defaultMemoryGB
+    @State private var diskGB = 8
+    @State private var savedDiskGB = 8
+    /// What the field shows. It can differ from the file until Return.
+    @State private var typedGB = "8"
+    /// The bar has no steps. This can differ from the file until the knob is released.
+    @State private var sliderGB = 8.0
+    @State private var dragStartGB = 8.0
+    @State private var minDiskGB = 8
+    @State private var maxDiskGB = 510
+    @State private var resizing = false
+    /// True while the knob is held. A key change has no drag, so that still resizes.
+    @State private var draggingDisk = false
+    /// What the field showed when it was focused. Leaving it unchanged is not a resize.
+    @State private var typedAtFocus = "8"
+    /// True while the number field has focus. A load must not replace those digits.
+    @FocusState private var sizeField: Bool
+    /// apply() moves the knob back to the file size. That is not a resize.
+    @State private var ignoreSlider = false
+    /// A newer read wins. A poll that started before Stop must not move the bar back.
+    @State private var readEpoch = 0
+    /// Reads left after Stop. The guest may still be flushing the partition table.
+    @State private var settleReads = 0
+    /// One timer for this pane. A new publisher in body would reset the wait on every redraw.
+    @State private var diskWatch = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
-    private var maxCPU: Int { VZVirtualMachineConfiguration.maximumAllowedCPUCount }
-    private var maxMemory: Int { Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize / (1024 * 1024 * 1024)) }
+    private var maxCPU: Int { max(1, VZVirtualMachineConfiguration.maximumAllowedCPUCount) }
+    private var maxMemory: Int { max(1, Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize / (1024 * 1024 * 1024))) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Settings").font(.title3.weight(.semibold))
-            Text(running ? "CPU and memory apply the next time this virtual machine starts." : "CPU and memory for this virtual machine.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            row("CPU", cpu, 1...max(1, maxCPU), cpu == 1 ? "core" : "cores") { cpu = $0; store() }
-            row("Memory", memory, 1...max(1, maxMemory), "GB") { memory = $0; store() }
+            row("CPU", cpu, 1...maxCPU, cpu == 1 ? "core" : "cores") { cpu = $0; store() }
+            row("Memory", memory, 1...maxMemory, "GB") { memory = $0; store() }
+            diskRow
             if let error { Text(error).font(.callout).foregroundStyle(.red) }
         }
         .padding(WindowMetrics.pagePad)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background)
-        .onAppear(perform: load)
+        .onAppear { load() }
         .onChange(of: disk) { _, _ in load() }
+        .onChange(of: running) { _, isRunning in
+            // Stop sets this before the disk attachment finishes. Read now, then again.
+            if isRunning {
+                settleReads = 0
+                refreshEnds()
+            } else {
+                settleReads = 2
+                load(keepError: true)
+            }
+        }
+        .onReceive(diskWatch) { _ in
+            if running {
+                refreshEnds()
+            } else if settleReads > 0, !resizing, !draggingDisk, !sizeField {
+                settleReads -= 1
+                load(keepError: true)
+            }
+        }
+    }
+
+    /// A pause save matches this CPU, memory, and disk. A running guest keeps what it booted with.
+    private var locked: Bool { running || paused }
+    /// The left end follows the partition table while the guest is running.
+    private var diskLower: Int { max(8, minDiskGB) }
+    private var diskUpper: Int { max(diskLower, maxDiskGB) }
+
+    /// The image changes size when the slider is released, or when Return leaves the number.
+    /// The filesystem inside is left as it is. The bar has no steps.
+    private var diskRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Disk")
+                Spacer()
+                TextField("GB", text: $typedGB)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 64)
+                    .multilineTextAlignment(.trailing)
+                    .monospacedDigit()
+                    .disabled(locked || resizing)
+                    .focused($sizeField)
+                    .onSubmit { commitTyped() }
+                Text("GB").foregroundStyle(.secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { min(max(sliderGB, Double(diskLower)), Double(diskUpper)) },
+                    set: { sliderGB = $0 }
+                ),
+                in: Double(diskLower)...Double(diskUpper)
+            ) { editing in
+                if editing {
+                    draggingDisk = true
+                    dragStartGB = sliderGB
+                } else {
+                    draggingDisk = false
+                    let gb = Self.whole(sliderGB, from: diskLower, through: diskUpper)
+                    if gb != Self.whole(dragStartGB, from: diskLower, through: diskUpper) {
+                        if !sizeField { typedGB = "\(gb)" }
+                        resize(gb)
+                    }
+                }
+            }
+            .disabled(locked || resizing)
+        }
+        .onChange(of: sizeField) { _, focused in
+            if focused {
+                typedAtFocus = typedGB
+            } else if typedGB == typedAtFocus || typedGB == "\(savedDiskGB)" {
+                typedGB = "\(savedDiskGB)"
+            } else {
+                commitTyped()
+            }
+        }
+        .onChange(of: sliderGB) { _, value in
+            if ignoreSlider {
+                ignoreSlider = false
+                return
+            }
+            // A drag updates the number on release. An arrow key has no drag.
+            guard !draggingDisk else { return }
+            let gb = Self.whole(value, from: diskLower, through: diskUpper)
+            if !sizeField { typedGB = "\(gb)" }
+            resize(gb)
+        }
     }
 
     private func row(_ title: String, _ value: Int, _ range: ClosedRange<Int>, _ unit: String, set: @escaping (Int) -> Void) -> some View {
@@ -472,30 +578,125 @@ private struct MachineSettings: View {
                 Spacer()
                 Text("\(value) \(unit)").foregroundStyle(.secondary).monospacedDigit()
             }
-            Slider(value: Binding(get: { Double(value) }, set: { set(Int($0.rounded())) }), in: Double(range.lowerBound)...Double(range.upperBound), step: 1)
-                .disabled(running)
+            Slider(
+                value: Binding(
+                    get: { min(max(Double(value), Double(range.lowerBound)), Double(range.upperBound)) },
+                    set: { set(Int($0.rounded())) }
+                ),
+                in: Double(range.lowerBound)...Double(range.upperBound),
+                step: 1
+            )
+                .disabled(locked)
         }
     }
 
-    private func load() {
-        let hardware = GuestHardware.load(beside: URL(fileURLWithPath: disk))
-        cpu = hardware.cpu
-        memory = hardware.memoryGB
-        savedCPU = cpu
-        savedMemory = memory
+    private func load(keepError: Bool = false) {
+        if !keepError { error = nil }
+        readEpoch += 1
+        let epoch = readEpoch
+        let path = disk
+        DispatchQueue.global(qos: .userInitiated).async {
+            let hardware = GuestHardware.load(beside: URL(fileURLWithPath: path))
+            let size = Worker.diskSize(disk: URL(fileURLWithPath: path))
+            DispatchQueue.main.async {
+                guard epoch == readEpoch, path == disk, !resizing, !draggingDisk else { return }
+                cpu = hardware.cpu
+                memory = hardware.memoryGB
+                savedCPU = cpu
+                savedMemory = memory
+                apply(size)
+            }
+        }
+    }
+
+    /// Partition table only. The knob stays on the image size until Stop.
+    private func refreshEnds() {
+        guard running, !resizing, !draggingDisk else { return }
+        readEpoch += 1
+        let epoch = readEpoch
+        let path = disk
+        DispatchQueue.global(qos: .utility).async {
+            let size = Worker.diskSize(disk: URL(fileURLWithPath: path))
+            DispatchQueue.main.async {
+                guard epoch == readEpoch, path == disk, running, !resizing, !draggingDisk else { return }
+                applyEnds(size)
+            }
+        }
+    }
+
+    /// The worker's ends can arrive out of order. The field keeps the real size.
+    /// The bar starts at the size that still covers every partition.
+    private func apply(_ size: (current: Int, min: Int, max: Int)?) {
+        guard let size else { return }
+        minDiskGB = min(size.current, size.min)
+        maxDiskGB = max(size.current, size.max)
+        diskGB = min(max(size.current, diskLower), diskUpper)
+        savedDiskGB = diskGB
+        if !sizeField { typedGB = "\(diskGB)" }
+        let next = Double(diskGB)
+        ignoreSlider = next != sliderGB
+        sliderGB = next
+    }
+
+    /// A guest that resizes a partition moves the left end. The image file is unchanged, so the knob stays.
+    private func applyEnds(_ size: (current: Int, min: Int, max: Int)?) {
+        guard let size else { return }
+        minDiskGB = min(size.current, size.min)
+        maxDiskGB = max(size.current, size.max)
+    }
+
+    /// The bar does not stop on marks. A resize still needs a whole number of gigabytes.
+    private static func whole(_ value: Double, from lower: Int, through upper: Int) -> Int {
+        min(max(Int(value.rounded()), lower), upper)
+    }
+
+    /// Return, or leaving the field, commits the typed size. A blank or out-of-range number is put back.
+    private func commitTyped() {
+        let digits = typedGB.trimmingCharacters(in: .whitespaces)
+        guard let gb = Int(digits), gb >= minDiskGB, gb <= maxDiskGB else {
+            typedGB = "\(savedDiskGB)"
+            error = "Type a size from \(minDiskGB) to \(maxDiskGB) GB."
+            return
+        }
         error = nil
+        typedGB = "\(gb)"
+        resize(gb)
+    }
+
+    private func resize(_ gb: Int) {
+        guard !locked, !resizing, gb != savedDiskGB else { return }
+        resizing = true
+        error = nil
+        let path = disk
+        DispatchQueue.global(qos: .userInitiated).async {
+            let failure = Worker.diskSizeError(disk: URL(fileURLWithPath: path), gb: gb)
+            let read = Worker.diskSize(disk: URL(fileURLWithPath: path))
+            DispatchQueue.main.async {
+                resizing = false
+                if let failure {
+                    error = failure
+                    diskGB = savedDiskGB
+                    typedGB = "\(savedDiskGB)"
+                    let next = Double(savedDiskGB)
+                    ignoreSlider = next != sliderGB
+                    sliderGB = next
+                } else if read != nil {
+                    apply(read)
+                }
+            }
+        }
     }
 
     private func store() {
         let hardware = GuestHardware.clamp(cpuCount: cpu, memoryGB: memory)
         cpu = hardware.cpu
         memory = hardware.memoryGB
+        guard !locked else { return }
         guard cpu != savedCPU || memory != savedMemory else { return }
         error = GuestHardware.save(beside: URL(fileURLWithPath: disk), cpu: cpu, memoryGB: memory)
         if error == nil {
             savedCPU = cpu
             savedMemory = memory
-            onChange?()
         }
     }
 }
@@ -1015,20 +1216,6 @@ final class GuestSession: ObservableObject {
                 _ = Worker.clearPaused(disk: disk)
                 DispatchQueue.main.async { self?.publishLibrary() }
             }
-        }
-    }
-
-    /// Settings changed the CPU or memory. The pause save was made with the old counts, so Start boots fresh.
-    func forgetPause() {
-        guard fromSnapshotBoot, let disk = diskURL else { return }
-        let drop = paused || GuestPause.isPaused(beside: disk)
-        paused = false
-        pausePreview = nil
-        headline = stopped ? "Debian is stopped. The guest disk is the installed system." : headline
-        guard drop else { return }
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            _ = Worker.clearPaused(disk: disk)
-            DispatchQueue.main.async { self?.publishLibrary() }
         }
     }
 

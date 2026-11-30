@@ -18,6 +18,7 @@ cp Info.plist "$APP/Contents/Info.plist"
 swiftc -parse-as-library -O \
   -target "$(uname -m)-apple-macosx14.0" \
   -framework SwiftUI \
+  -framework Combine \
   -framework Virtualization \
   -o "$APP/Contents/MacOS/virtual-machine-manager" \
   Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift

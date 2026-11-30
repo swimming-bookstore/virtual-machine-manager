@@ -192,7 +192,7 @@ fn installed(disk: &Path) -> Result<()> {
         bail!("install is not finished: the guest disk has no partition table");
     }
     let len = file.metadata()?.len();
-    if len != GUEST {
+    if len < GUEST {
         bail!("install is not finished: guest disk is {len} bytes");
     }
     Ok(())
@@ -357,7 +357,7 @@ fn clonefile_copy(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy only allocated extents. A 16 GiB guest disk is mostly holes.
+/// Copy only allocated extents. An 8 GiB guest disk is mostly holes.
 fn copy_holes(src: &Path, dest: &Path) -> Result<()> {
     let mut input = File::open(src)?;
     let len = input.metadata()?.len();
@@ -586,17 +586,16 @@ mod tests {
             .contains("snapshot name"));
         assert_eq!(folder_name("Debian").unwrap(), "Debian");
         assert!(folder_name("a/b").is_err());
-        assert!(folder_name(" ")
-            .unwrap_err()
-            .to_string()
-            .contains("empty"));
+        assert!(folder_name(" ").unwrap_err().to_string().contains("empty"));
         assert!(folder_name(".hidden").is_err());
         assert!(folder_name(&"n".repeat(65)).is_err());
         assert_eq!(folder_name(&"n".repeat(64)).unwrap().len(), 64);
         let suggested = suggest_name();
         let code = suggested.strip_prefix("My Debian ").unwrap();
         assert_eq!(code.len(), 4);
-        assert!(code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
+        assert!(code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
         assert!(folder_name(&suggested).is_ok());
     }
 
