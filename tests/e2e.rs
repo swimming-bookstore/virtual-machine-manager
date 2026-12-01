@@ -825,7 +825,6 @@ fn snapshot_clone_rename_delete_pause_hardware_disk_and_status() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn swift_app_and_wizard_integration() -> Result<()> {
     let dir = temp_dir()?;

@@ -87,14 +87,11 @@ pub fn record_login_beside(disk: &Path) -> Result<()> {
 
 /// Own process group so closing Quick start can terminate this probe and any child `ssh`.
 pub fn own_group() {
-    #[cfg(unix)]
-    {
-        extern "C" {
-            fn setpgid(pid: i32, pgid: i32) -> i32;
-        }
-        unsafe {
-            let _ = setpgid(0, 0);
-        }
+    extern "C" {
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+    }
+    unsafe {
+        let _ = setpgid(0, 0);
     }
 }
 

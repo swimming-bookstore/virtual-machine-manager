@@ -224,20 +224,9 @@ fn support_dir() -> PathBuf {
     env::var_os("VMM_DIR")
         .map(PathBuf::from)
         .or_else(|| {
-            (cfg!(target_os = "macos"))
-                .then(|| env::var_os("HOME"))
-                .flatten()
-                .map(|home| {
-                    PathBuf::from(home).join("Library/Application Support/virtual-machine-manager")
-                })
-        })
-        .or_else(|| {
-            env::var_os("XDG_DATA_HOME")
-                .map(|xdg| PathBuf::from(xdg).join("virtual-machine-manager"))
-        })
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".local/share/virtual-machine-manager"))
+            env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join("Library/Application Support/virtual-machine-manager")
+            })
         })
         .unwrap_or_else(|| PathBuf::from("virtual-machine-manager"))
 }

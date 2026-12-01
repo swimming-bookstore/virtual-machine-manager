@@ -1,8 +1,6 @@
 //! Frozen Debian disk. The install is finished when the host can SSH in.
 //! The snapshot is the disk the installer wrote. Later machines clone it and skip the installer.
 
-#[cfg(any(target_os = "linux", test))]
-use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -22,14 +20,8 @@ const NVRAM: &str = "nvram.bin";
 const MACHINE_ID: &str = "machine-id";
 const MACHINE_KEY: &str = "id";
 const MAC_FILE: &str = "mac";
-#[cfg(target_os = "macos")]
 const SEEK_HOLE: i32 = 3;
-#[cfg(target_os = "macos")]
 const SEEK_DATA: i32 = 4;
-#[cfg(not(target_os = "macos"))]
-const SEEK_DATA: i32 = 3;
-#[cfg(not(target_os = "macos"))]
-const SEEK_HOLE: i32 = 4;
 const ENXIO: i32 = 6;
 const EINVAL: i32 = 22;
 
@@ -428,50 +420,13 @@ fn next_name(machines: &Path) -> Result<String> {
 }
 
 fn copy_sparse(src: &Path, dest: &Path) -> Result<()> {
-    if try_clone(src, dest).is_ok() {
+    if clonefile_copy(src, dest).is_ok() {
         return Ok(());
     }
     let _ = fs::remove_file(dest);
     copy_holes(src, dest)
 }
 
-fn try_clone(src: &Path, dest: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        ficlone(src, dest)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        clonefile_copy(src, dest)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (src, dest);
-        bail!("this system has no clone")
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn ficlone(src: &Path, dest: &Path) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-    let input = File::open(src)?;
-    let output = OpenOptions::new().write(true).create_new(true).open(dest)?;
-    // FICLONE = _IOW(0x94, 9, int)
-    const FICLONE: u64 = 0x4004_9409;
-    extern "C" {
-        fn ioctl(fd: i32, request: u64, ...) -> i32;
-    }
-    let rc = unsafe { ioctl(output.as_raw_fd(), FICLONE, input.as_raw_fd()) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        drop(output);
-        let _ = fs::remove_file(dest);
-        bail!("reflink: {err}");
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 fn clonefile_copy(src: &Path, dest: &Path) -> Result<()> {
     use std::ffi::CString;
     use std::os::raw::c_char;
@@ -564,6 +519,7 @@ fn seek_kind(file: &File, offset: u64, kind: i32) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::os::unix::fs::MetadataExt;
     use std::time::{Duration, Instant};
 
