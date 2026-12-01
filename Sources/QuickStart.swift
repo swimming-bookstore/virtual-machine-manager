@@ -140,6 +140,10 @@ private final class WizardVMDelegate: NSObject, VZVirtualMachineDelegate {
     }
 }
 
+final class InstallerMirrorModel: ObservableObject {
+    @Published var image: NSImage?
+}
+
 /// Self-contained golden-image builder: download -> preseed install VM -> SSH verify VM -> snapshot.
 final class Wizard: ObservableObject {
     @Published var steps = WizardStep.initial + WizardStep.preseed + WizardStep.setup
@@ -153,8 +157,29 @@ final class Wizard: ObservableObject {
     @Published var downloading = false
     @Published var phase: WizardPhase = .idle
     @Published private(set) var machine: VZVirtualMachine?
-    @Published var showInstallerWindow = false
+    let thumbnailMirror = InstallerMirrorModel()
+    @Published private(set) var installerRaiseToken = 0
+    @Published var showInstallerWindow = false {
+        didSet {
+            if showInstallerWindow && !oldValue {
+                if let shot = InstallerVMView.activeThumbnail() {
+                    thumbnailMirror.image = shot
+                }
+                installerRaiseToken += 1
+            } else if !showInstallerWindow {
+                thumbnailMirror.image = nil
+            }
+        }
+    }
     @Published var finishedToLibrary = false
+
+    func openInstallerWindow() {
+        if !showInstallerWindow {
+            showInstallerWindow = true
+        } else {
+            installerRaiseToken += 1
+        }
+    }
 
     /// Allows non-VM unit tests to feed worker JSON events without booting Virtualization.framework.
     var autoBootVM = true
@@ -917,6 +942,11 @@ enum WorkerPath {
 final class InstallerVMView: VZVirtualMachineView {
     private static weak var activeOwner: InstallerVMView?
 
+    static func activeThumbnail() -> NSImage? {
+        guard let owner = activeOwner else { return nil }
+        return scanoutThumbnailImage(from: owner, targetSize: Guest.thumbnail)
+    }
+
     weak var targetMachine: VZVirtualMachine? {
         didSet { attachIfReady() }
     }
@@ -989,6 +1019,7 @@ final class InstallerVMView: VZVirtualMachineView {
             if virtualMachine != nil {
                 virtualMachine = nil
             }
+            clearResidualFrame(self)
             return
         }
         if let other = Self.activeOwner, other !== self {
@@ -1005,6 +1036,7 @@ final class InstallerVMView: VZVirtualMachineView {
         if virtualMachine != nil {
             virtualMachine = nil
         }
+        clearResidualFrame(self)
     }
 
     private func disarm() {
@@ -1077,7 +1109,7 @@ final class InstallerVMView: VZVirtualMachineView {
 }
 
 struct LiveVMPreview: NSViewRepresentable {
-    let machine: VZVirtualMachine
+    let machine: VZVirtualMachine?
 
     func makeNSView(context: Context) -> InstallerVMView {
         let view = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.thumbnail))
@@ -1094,8 +1126,8 @@ struct LiveVMPreview: NSViewRepresentable {
     }
 }
 
-/// Resizable floating preview panel opened when clicking the inline installer thumbnail.
-private struct InstallerPreviewPanel: NSViewRepresentable {
+/// Resizable preview window opened when clicking the inline installer thumbnail.
+struct InstallerPreviewPanel: NSViewRepresentable {
     @ObservedObject var wizard: Wizard
 
     func makeNSView(context: Context) -> NSView {
@@ -1116,11 +1148,17 @@ private struct InstallerPreviewPanel: NSViewRepresentable {
 
     final class Coordinator: NSObject, NSWindowDelegate {
         let wizard: Wizard
-        var panel: NSPanel?
+        var window: NSWindow?
         var previewView: InstallerVMView?
+        private var appliedRaiseToken = 0
+        private var mirrorTimer: Timer?
 
         init(wizard: Wizard) {
             self.wizard = wizard
+        }
+
+        deinit {
+            mirrorTimer?.invalidate()
         }
 
         func scheduleSync(wizard: Wizard, host: NSView) {
@@ -1129,72 +1167,133 @@ private struct InstallerPreviewPanel: NSViewRepresentable {
             }
         }
 
-        private func sync(wizard: Wizard, host: NSView?) {
+        func sync(wizard: Wizard, host: NSView?) {
             guard wizard.showInstallerWindow, let vm = wizard.machine else {
                 close()
                 return
             }
-            if let panel, let previewView {
-                previewView.targetMachine = vm
-                panel.orderFrontRegardless()
-                return
+            let created = window == nil
+            let preview = ensureWindow(host: host)
+            preview.targetMachine = vm
+            startMirroring()
+            if !created && appliedRaiseToken != wizard.installerRaiseToken {
+                raiseAboveQuickStart(host: host)
+            }
+            appliedRaiseToken = wizard.installerRaiseToken
+        }
+
+        @discardableResult
+        func ensureWindow(host: NSView?) -> InstallerVMView {
+            if let window, let previewView {
+                _ = window
+                return previewView
             }
             let preview = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.scanoutSize))
             preview.autoresizingMask = [.width, .height]
-            let panel = NSPanel(
+            let window = NSWindow(
                 contentRect: preview.frame,
-                styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel],
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
                 backing: .buffered,
                 defer: false
             )
-            panel.title = "Installer"
-            panel.backgroundColor = .black
-            panel.isMovableByWindowBackground = true
-            panel.isReleasedWhenClosed = false
-            panel.hidesOnDeactivate = false
-            panel.isFloatingPanel = true
-            panel.becomesKeyOnlyIfNeeded = true
-            panel.level = .floating
-            panel.contentMinSize = Guest.installerMin
-            panel.contentView = preview
-            preview.targetMachine = vm
-            panel.delegate = self
+            window.title = "Installer"
+            window.backgroundColor = .black
+            window.isMovableByWindowBackground = true
+            window.isReleasedWhenClosed = false
+            window.isRestorable = false
+            window.tabbingMode = .disallowed
+            window.hidesOnDeactivate = false
+            window.level = .normal
+            window.contentMinSize = Guest.installerMin
+            window.contentView = preview
+            window.delegate = self
 
-            let anchor = host?.window ?? NSApp.windows.first { AppWindow.isQuickStart($0) && $0.isVisible }
+            let anchor = anchorWindow(host: host)
             if let anchor {
                 var origin = anchor.frame.origin
                 origin.x += anchor.frame.width + 16
                 if let visible = (anchor.screen ?? NSScreen.main)?.visibleFrame {
-                    if origin.x + panel.frame.width > visible.maxX {
-                        origin.x = max(visible.minX, visible.maxX - panel.frame.width)
+                    if origin.x + window.frame.width > visible.maxX {
+                        origin.x = max(visible.minX, visible.maxX - window.frame.width)
                     }
-                    if origin.y + panel.frame.height > visible.maxY {
-                        origin.y = visible.maxY - panel.frame.height
+                    if origin.y + window.frame.height > visible.maxY {
+                        origin.y = visible.maxY - window.frame.height
                     }
                     if origin.y < visible.minY { origin.y = visible.minY }
                 }
-                panel.setFrameOrigin(origin)
+                window.setFrameOrigin(origin)
             }
-            panel.makeFirstResponder(nil)
-            panel.orderFrontRegardless()
             self.previewView = preview
-            self.panel = panel
+            self.window = window
+            raiseAboveQuickStart(host: host)
+            return preview
+        }
+
+        func raiseAboveQuickStart(host: NSView?) {
+            guard let window else { return }
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeFirstResponder(nil)
+            let anchor = anchorWindow(host: host)
+            let visibleAppWindows = (NSWindow.windowNumbers(options: []) ?? [])
+                .compactMap { NSApp.window(withWindowNumber: $0.intValue) }
+                .filter { $0 !== window && $0.isVisible && !$0.isMiniaturized }
+            let frontAppWindow = visibleAppWindows.first
+            if NSApp.isActive, (anchor == nil || frontAppWindow == nil || frontAppWindow === anchor) {
+                window.makeKeyAndOrderFront(nil)
+            } else if let anchor, anchor.windowNumber > 0 {
+                window.order(.above, relativeTo: anchor.windowNumber)
+            } else if let frontAppWindow, frontAppWindow.windowNumber > 0 {
+                window.order(.below, relativeTo: frontAppWindow.windowNumber)
+            } else {
+                window.orderBack(nil)
+            }
+        }
+
+        private func anchorWindow(host: NSView?) -> NSWindow? {
+            let hostWindow = host?.window.flatMap { $0.isVisible && !$0.isMiniaturized ? $0 : nil }
+            return hostWindow ?? NSApp.windows.first {
+                AppWindow.isQuickStart($0) && $0.isVisible && !$0.isMiniaturized
+            }
+        }
+
+        private func startMirroring() {
+            sampleMirror()
+            guard mirrorTimer == nil else { return }
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+                self?.sampleMirror()
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            mirrorTimer = timer
+        }
+
+        func sampleMirror() {
+            guard let previewView,
+                  let shot = scanoutThumbnailImage(from: previewView, targetSize: Guest.thumbnail) else {
+                return
+            }
+            wizard.thumbnailMirror.image = shot
         }
 
         func close() {
+            mirrorTimer?.invalidate()
+            mirrorTimer = nil
             previewView?.detach()
             previewView = nil
-            guard let panel else { return }
-            self.panel = nil
-            panel.delegate = nil
-            panel.contentView = nil
-            panel.close()
+            guard let window else { return }
+            self.window = nil
+            window.delegate = nil
+            window.contentView = nil
+            window.close()
         }
 
         func windowWillClose(_ notification: Notification) {
+            mirrorTimer?.invalidate()
+            mirrorTimer = nil
             previewView?.detach()
             previewView = nil
-            panel = nil
+            window = nil
             DispatchQueue.main.async { [weak wizard] in
                 wizard?.showInstallerWindow = false
             }
@@ -1397,26 +1496,26 @@ struct QuickStart: View {
         wizard.error == nil
             && wizard.machine != nil
             && (wizard.phase == .installing || wizard.phase == .verifyingSSH)
-            && !wizard.showInstallerWindow
     }
 
     private func installerThumbnail(_ vm: VZVirtualMachine) -> some View {
-        LiveVMPreview(machine: vm)
-            .allowsHitTesting(false)
-            .frame(width: Guest.thumbnail.width, height: Guest.thumbnail.height)
-            .background(.black, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                Button {
-                    wizard.showInstallerWindow = true
-                } label: {
-                    Rectangle().fill(Color.white.opacity(0.001)).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityLabel("Installer")
-                .accessibilityHint("Opens a resizable preview at the original size")
+        InstallerThumbnailContent(
+            machine: wizard.showInstallerWindow ? nil : vm,
+            showMirror: wizard.showInstallerWindow,
+            mirror: wizard.thumbnailMirror
+        )
+        .frame(width: Guest.thumbnail.width, height: Guest.thumbnail.height)
+        .background(.black, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay {
+            Button(action: wizard.openInstallerWindow) {
+                Rectangle().fill(Color.white.opacity(0.001)).contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityLabel("Installer")
+            .accessibilityHint("Opens a resizable preview at the original size")
+        }
     }
 
     private func showLibrary() {
@@ -1445,6 +1544,25 @@ struct QuickStart: View {
         case "now": return .accentColor
         case "fail": return .red
         default: return Color.secondary.opacity(0.45)
+        }
+    }
+}
+
+private struct InstallerThumbnailContent: View {
+    let machine: VZVirtualMachine?
+    let showMirror: Bool
+    @ObservedObject var mirror: InstallerMirrorModel
+
+    var body: some View {
+        ZStack {
+            LiveVMPreview(machine: machine)
+                .allowsHitTesting(false)
+            if showMirror, let image = mirror.image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .allowsHitTesting(false)
+            }
         }
     }
 }

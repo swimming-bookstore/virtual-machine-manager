@@ -681,7 +681,31 @@ private func clearLayerContents(_ layer: CALayer) {
     }
 }
 
-private func clearResidualFrame(_ view: NSView) {
+func scanoutThumbnailImage(from view: NSView, targetSize: CGSize) -> NSImage? {
+    guard let cg = viewCGImage(view) else { return nil }
+    let width = max(Int(targetSize.width * 2), 1)
+    let height = max(Int(targetSize.height * 2), 1)
+    let space = cg.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: space,
+        bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+    ) else {
+        return NSImage(cgImage: cg, size: targetSize)
+    }
+    ctx.interpolationQuality = .medium
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+    guard let scaled = ctx.makeImage() else {
+        return NSImage(cgImage: cg, size: targetSize)
+    }
+    return NSImage(cgImage: scaled, size: targetSize)
+}
+
+func clearResidualFrame(_ view: NSView) {
     if let layer = view.layer {
         clearLayerContents(layer)
     }

@@ -264,6 +264,110 @@ func testWorkerLibraryAndSession() throws {
     try check(previewView.virtualMachine == nil)
 }
 
+func relativeWindowOrder(_ windows: [NSWindow]) -> [String] {
+    let tracked = Set(windows.map(\.windowNumber))
+    let numbers = NSWindow.windowNumbers(options: [.allApplications]) ?? []
+    return numbers
+        .filter { tracked.contains($0.intValue) }
+        .compactMap { num in windows.first { $0.windowNumber == num.intValue }?.title }
+}
+
+func testInstallerPreviewDoesNotStealTopWindow() throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let quickStart = NSWindow(
+        contentRect: NSRect(x: 100, y: 100, width: 440, height: 640),
+        styleMask: [.titled, .closable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    quickStart.isReleasedWhenClosed = false
+    quickStart.title = "Quick start"
+    let hostView = NSView(frame: quickStart.contentView?.bounds ?? .zero)
+    quickStart.contentView = hostView
+
+    let topWin = NSWindow(
+        contentRect: NSRect(x: 140, y: 140, width: 520, height: 380),
+        styleMask: [.titled, .closable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    topWin.isReleasedWhenClosed = false
+    topWin.title = "Top Window"
+
+    quickStart.orderBack(nil)
+    topWin.order(.above, relativeTo: quickStart.windowNumber)
+
+    let wizard = Wizard()
+    wizard.openInstallerWindow()
+    let coordinator = InstallerPreviewPanel.Coordinator(wizard: wizard)
+    defer {
+        coordinator.close()
+        topWin.close()
+        quickStart.close()
+    }
+
+    let previewView = coordinator.ensureWindow(host: hostView)
+    guard let installer = coordinator.window else {
+        throw CheckError(description: "Installer preview window was not created")
+    }
+    try check(installer.isVisible, "Installer preview window is visible")
+    try checkEqual(installer.level, .normal, "Installer preview stays in normal window level instead of floating")
+    try checkEqual(installer.tabbingMode, .disallowed, "Installer preview never auto-tabs into Quick start")
+    try check(!installer.isRestorable, "Installer preview is not persisted across app launches")
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Installer", "Quick start"],
+        "Opening Installer preview puts it above Quick start without stealing Top Window"
+    )
+
+    // Verify scanout thumbnail mirroring keeps the inline preview populated while popup owns the VM view.
+    previewView.wantsLayer = true
+    let fakeScanout = CALayer()
+    if let png = try? makeSolidPNG(color: .blue),
+       let rep = NSBitmapImageRep(data: png),
+       let cg = rep.cgImage {
+        fakeScanout.contents = cg
+        previewView.layer?.addSublayer(fakeScanout)
+    }
+    coordinator.sampleMirror()
+    try check(wizard.thumbnailMirror.image != nil, "Popup scanout mirrors live frames into Quick start thumbnail")
+    try checkEqual(wizard.thumbnailMirror.image?.size, Guest.thumbnail)
+
+    // Because level is .normal, Quick start can rise above Installer when clicked.
+    quickStart.order(.above, relativeTo: installer.windowNumber)
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Quick start", "Installer"],
+        "Quick start can freely rise above Installer preview"
+    )
+
+    // Subsequent background sync passes (e.g. partition -> ssh VM swap) must never reorder Installer to the front.
+    _ = coordinator.ensureWindow(host: hostView)
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Quick start", "Installer"],
+        "Re-syncing Installer preview preserves existing window z-order"
+    )
+
+    // Clicking the inline thumbnail again while Installer is already open brings Installer back above Quick start.
+    let tokenBefore = wizard.installerRaiseToken
+    wizard.openInstallerWindow()
+    try checkEqual(wizard.installerRaiseToken, tokenBefore + 1)
+    coordinator.raiseAboveQuickStart(host: hostView)
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Installer", "Quick start"],
+        "Clicking thumbnail again raises Installer above Quick start without stealing Top Window"
+    )
+
+    installer.close()
+    pumpMainRunLoop(0.05)
+    try check(!wizard.showInstallerWindow, "Closing Installer preview resets showInstallerWindow")
+    try check(wizard.thumbnailMirror.image == nil, "Closing Installer preview clears mirror image")
+}
+
 func testPreviewWindowAndClickLifecycle() throws {
     guard ProcessInfo.processInfo.environment["VMM_VZ_TESTS"] == "1" else {
         return
@@ -326,7 +430,17 @@ func testPreviewWindowAndClickLifecycle() throws {
     win.isReleasedWhenClosed = false
     win.title = "Quick start"
     win.contentView = host
-    win.orderFrontRegardless()
+    win.orderBack(nil)
+
+    let topWin = NSWindow(
+        contentRect: NSRect(x: 80, y: 80, width: 480, height: 360),
+        styleMask: [.titled, .closable],
+        backing: .buffered,
+        defer: false
+    )
+    topWin.isReleasedWhenClosed = false
+    topWin.title = "Top Window"
+    topWin.order(.above, relativeTo: win.windowNumber)
     pumpMainRunLoop(0.05)
 
     feed(wizard, [
@@ -334,15 +448,42 @@ func testPreviewWindowAndClickLifecycle() throws {
     ])
     try check(wizard.machine != nil, "wizard booted installer VM")
     pumpMainRunLoop(0.15)
+    try checkEqual(findViews(of: InstallerVMView.self, in: host).count, 1, "inline thumbnail view exists before click")
 
-    wizard.showInstallerWindow = true
+    wizard.openInstallerWindow()
     pumpMainRunLoop(0.15)
-    try check(NSApp.windows.contains { $0.title == "Installer" && $0.isVisible }, "clicking thumbnail opens Installer panel")
+    guard let previewWin = NSApp.windows.first(where: { $0.title == "Installer" && $0.isVisible }) else {
+        throw CheckError(description: "clicking thumbnail did not open Installer window")
+    }
+    try checkEqual(findViews(of: InstallerVMView.self, in: host).count, 1, "inline thumbnail stays mounted after opening popup")
+    try checkEqual(previewWin.level, .normal, "live Installer window uses normal window level")
+    try checkEqual(
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Installer", "Quick start"],
+        "live Installer preview opens above Quick start without stealing Top Window"
+    )
+
+    win.order(.above, relativeTo: previewWin.windowNumber)
+    wizard.headline = "Still installing Debian."
+    pumpMainRunLoop(0.1)
+    try checkEqual(
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Quick start", "Installer"],
+        "live Installer preview does not steal top window on Wizard updates"
+    )
+
+    wizard.openInstallerWindow()
+    pumpMainRunLoop(0.1)
+    try checkEqual(
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Installer", "Quick start"],
+        "clicking thumbnail again brings Installer back above Quick start"
+    )
 
     wizard.showInstallerWindow = false
     pumpMainRunLoop(0.1)
 
-    wizard.showInstallerWindow = true
+    wizard.openInstallerWindow()
     pumpMainRunLoop(0.15)
     for w in NSApp.windows where w.title == "Installer" {
         w.close()
@@ -351,6 +492,7 @@ func testPreviewWindowAndClickLifecycle() throws {
     try check(!wizard.showInstallerWindow, "closing Installer panel resets showInstallerWindow")
 
     wizard.stopAll()
+    topWin.close()
     win.contentView = nil
     win.close()
     pumpMainRunLoop(0.05)
@@ -677,6 +819,7 @@ enum AppIntegrationTests {
         do {
             try testWizardStateAndProgress()
             try testWorkerLibraryAndSession()
+            try testInstallerPreviewDoesNotStealTopWindow()
             try testPreviewWindowAndClickLifecycle()
             try testSavedStateIsolationAcrossVMViews()
             try testCollapsedSidebarPauseSnapshotNoDoubleRender()
