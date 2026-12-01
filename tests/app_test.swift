@@ -548,6 +548,101 @@ func testSavedStateIsolationAcrossVMViews() throws {
     }
 }
 
+func testCollapsedSidebarPauseSnapshotNoDoubleRender() throws {
+    _ = NSApplication.shared
+
+    // Collapsed sidebar gives GuestPane a pillarboxed frame (1100 x 668, aspect > 16:10).
+    let pane = GuestPane(frame: NSRect(x: 0, y: 0, width: 1100, height: 668))
+    pane.layoutSubtreeIfNeeded()
+    pane.layer?.displayIfNeeded()
+    pane.still.layer?.displayIfNeeded()
+
+    // Simulate a 24-bit guest XRGB8888 scanout stored in BGRA with X/alpha == 0 (Debian blue screen).
+    let width = Guest.scanout.width
+    let height = Guest.scanout.height
+    var raw = [UInt8](repeating: 0, count: width * height * 4)
+    for i in 0..<(width * height) {
+        raw[i * 4 + 0] = 210 // Blue
+        raw[i * 4 + 1] = 90  // Green
+        raw[i * 4 + 2] = 25  // Red
+        raw[i * 4 + 3] = 0   // Unused X byte == 0 (must NOT turn blue into transparent/black!)
+    }
+    let bgraUnpremultiplied = CGBitmapInfo.byteOrder32Little.union(
+        CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue)
+    )
+    guard let provider = CGDataProvider(data: Data(raw) as CFData),
+          let scanoutCG = CGImage(
+              width: width,
+              height: height,
+              bitsPerComponent: 8,
+              bitsPerPixel: 32,
+              bytesPerRow: width * 4,
+              space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: bgraUnpremultiplied,
+              provider: provider,
+              decode: nil,
+              shouldInterpolate: true,
+              intent: .defaultIntent
+          ) else {
+        throw CheckError(description: "could not create XRGB8888 BGRA CGImage")
+    }
+
+    // Add a small 64x64 cursor sublayer before the 1280x800 scanout sublayer to verify largest-layer selection.
+    let cursorLayer = CALayer()
+    if let cursorPNG = try? makeSolidPNG(color: .black),
+       let rep = NSBitmapImageRep(data: cursorPNG),
+       let cursorCG = rep.cgImage {
+        cursorLayer.contents = cursorCG
+    }
+    let scanoutLayer = CALayer()
+    scanoutLayer.contents = scanoutCG
+    pane.screen.wantsLayer = true
+    pane.screen.layer?.addSublayer(cursorLayer)
+    pane.screen.layer?.addSublayer(scanoutLayer)
+
+    guard let captured = pane.screen.cachedPixels() else {
+        throw CheckError(description: "cachedPixels returned nil for XRGB8888 scanout sublayer")
+    }
+    try checkEqual(
+        captured.size,
+        Guest.scanoutSize,
+        "cachedPixels preserves native 16:10 scanout size instead of stretched collapsed-sidebar bounds or 64x64 cursor"
+    )
+
+    pane.show(captured)
+    pane.syncMachine()
+    for sub in pane.still.subviews {
+        sub.wantsLayer = true
+        sub.layer?.displayIfNeeded()
+    }
+    try check(pane.still.layer?.contents == nil, "still backing layer never holds a stretched duplicate image")
+
+    func sample(_ x: CGFloat, _ y: CGFloat) throws -> [UInt8] {
+        var px: [UInt8] = [0, 0, 0, 0]
+        guard let ctx = CGContext(
+            data: &px,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw CheckError(description: "could not create sample CGContext")
+        }
+        ctx.translateBy(x: -x, y: -y)
+        pane.still.layer?.render(in: ctx)
+        return px
+    }
+
+    let leftBar = try sample(5, 334)
+    let rightBar = try sample(1095, 334)
+    let center = try sample(550, 334)
+    try check(leftBar[0] == 0 && leftBar[1] == 0 && leftBar[2] == 0, "left pillarbox stays black without background snapshot bleed: \(leftBar)")
+    try check(rightBar[0] == 0 && rightBar[1] == 0 && rightBar[2] == 0, "right pillarbox stays black without background snapshot bleed: \(rightBar)")
+    try check(center[2] > 180 && center[0] < 60, "center preserves opaque blue guest screen instead of turning black: \(center)")
+}
+
 @main
 enum AppIntegrationTests {
     static func main() {
@@ -584,6 +679,7 @@ enum AppIntegrationTests {
             try testWorkerLibraryAndSession()
             try testPreviewWindowAndClickLifecycle()
             try testSavedStateIsolationAcrossVMViews()
+            try testCollapsedSidebarPauseSnapshotNoDoubleRender()
             print("SWIFT_APP_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))

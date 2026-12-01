@@ -515,14 +515,21 @@ private func pngData(_ image: NSImage) -> Data? {
 private func ownedImage(_ image: CGImage, size: CGSize) -> NSImage {
     let width = image.width
     let height = image.height
+    let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    let alpha: CGImageAlphaInfo = switch image.alphaInfo {
+    case .none, .noneSkipFirst, .noneSkipLast:
+        .noneSkipLast
+    default:
+        .premultipliedLast
+    }
     guard width > 0, height > 0, let ctx = CGContext(
         data: nil,
         width: width,
         height: height,
         bitsPerComponent: 8,
         bytesPerRow: 0,
-        space: CGColorSpaceCreateDeviceRGB(),
-        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        space: space,
+        bitmapInfo: alpha.rawValue
     ) else {
         return NSImage(cgImage: image, size: size)
     }
@@ -533,42 +540,133 @@ private func ownedImage(_ image: CGImage, size: CGSize) -> NSImage {
     return NSImage(cgImage: copy, size: size)
 }
 
-private func layerCGImage(_ layer: CALayer) -> CGImage? {
+/// Guest framebuffers (`virtio-gpu` `XRGB8888`, UEFI GOP, X11 Depth 24) leave the 4th byte as `0x00`
+/// inside a `'BGRA'` `IOSurface`. Read the scanout with `noneSkipFirst`/`noneSkipLast` so `X=0` pixels
+/// (like GRUB or Debian's blue desktop wallpaper) stay opaque instead of becoming transparent over black.
+private func ioSurfaceCGImage(_ surface: IOSurfaceRef) -> CGImage? {
+    let locked = IOSurfaceLock(surface, .readOnly, nil)
+    defer {
+        if locked == KERN_SUCCESS {
+            IOSurfaceUnlock(surface, .readOnly, nil)
+        }
+    }
+    if locked == KERN_SUCCESS, IOSurfaceGetPlaneCount(surface) <= 1 {
+        let width = IOSurfaceGetWidth(surface)
+        let height = IOSurfaceGetHeight(surface)
+        let bytesPerRow = IOSurfaceGetBytesPerRow(surface)
+        let bytesPerElement = IOSurfaceGetBytesPerElement(surface)
+        let format = IOSurfaceGetPixelFormat(surface)
+        let bitmapInfo: CGBitmapInfo? = switch format {
+        case 0x42475241, 0x42475258: // 'BGRA', 'BGRX'
+            CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
+        case 0x52474241, 0x52474258: // 'RGBA', 'RGBX'
+            CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue))
+        case 0x41524742, 0x58524742: // 'ARGB', 'XRGB'
+            CGBitmapInfo.byteOrder32Big.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue))
+        case 0x41424752, 0x58424752: // 'ABGR', 'XBGR'
+            CGBitmapInfo.byteOrder32Little.union(CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue))
+        default:
+            nil
+        }
+        if width > 1, height > 1, bytesPerElement == 4, bytesPerRow >= width * 4, let bitmapInfo {
+            let copy = Data(bytes: IOSurfaceGetBaseAddress(surface), count: bytesPerRow * height)
+            let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            if let provider = CGDataProvider(data: copy as CFData),
+               let cg = CGImage(
+                   width: width,
+                   height: height,
+                   bitsPerComponent: 8,
+                   bitsPerPixel: 32,
+                   bytesPerRow: bytesPerRow,
+                   space: space,
+                   bitmapInfo: bitmapInfo,
+                   provider: provider,
+                   decode: nil,
+                   shouldInterpolate: true,
+                   intent: .defaultIntent
+               ) {
+                return cg
+            }
+        }
+    }
+    let ci = CIImage(ioSurface: surface).settingAlphaOne(in: CGRect(
+        x: 0,
+        y: 0,
+        width: IOSurfaceGetWidth(surface),
+        height: IOSurfaceGetHeight(surface)
+    ))
+    guard ci.extent.width > 1, ci.extent.height > 1 else { return nil }
+    return CIContext(options: nil).createCGImage(ci, from: ci.extent)
+}
+
+private func opaqueScanoutCGImage(_ cg: CGImage) -> CGImage {
+    guard cg.bitsPerComponent == 8, cg.bitsPerPixel == 32 else { return cg }
+    let replacement: CGImageAlphaInfo? = switch cg.alphaInfo {
+    case .first: .noneSkipFirst
+    case .last: .noneSkipLast
+    default: nil
+    }
+    guard let replacement, let provider = cg.dataProvider else { return cg }
+    let order = cg.bitmapInfo.intersection(.byteOrderMask)
+    let info = order.union(CGBitmapInfo(rawValue: replacement.rawValue))
+    let space = cg.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    return CGImage(
+        width: cg.width,
+        height: cg.height,
+        bitsPerComponent: cg.bitsPerComponent,
+        bitsPerPixel: cg.bitsPerPixel,
+        bytesPerRow: cg.bytesPerRow,
+        space: space,
+        bitmapInfo: info,
+        provider: provider,
+        decode: cg.decode,
+        shouldInterpolate: cg.shouldInterpolate,
+        intent: cg.renderingIntent
+    ) ?? cg
+}
+
+private func largerCGImage(_ lhs: CGImage?, _ rhs: CGImage?) -> CGImage? {
+    guard let rhs else { return lhs }
+    guard let lhs else { return rhs }
+    return rhs.width * rhs.height > lhs.width * lhs.height ? rhs : lhs
+}
+
+private func layerCGImage(_ layer: CALayer, isRoot: Bool = false) -> CGImage? {
+    if !isRoot, (layer.isHidden || layer.opacity <= 0.01) {
+        return nil
+    }
+    var best: CGImage?
     if let contents = layer.contents {
         let cf = contents as CFTypeRef
         let typeID = CFGetTypeID(cf)
         if typeID == IOSurfaceGetTypeID() {
             let surface = unsafeBitCast(cf, to: IOSurfaceRef.self)
-            let ci = CIImage(ioSurface: surface)
-            if ci.extent.width > 1, ci.extent.height > 1,
-               let cg = CIContext(options: nil).createCGImage(ci, from: ci.extent) {
-                return cg
-            }
+            best = largerCGImage(best, ioSurfaceCGImage(surface))
         } else if typeID == CGImage.typeID {
             let cg = unsafeBitCast(cf, to: CGImage.self)
             if cg.width > 1, cg.height > 1 {
-                return cg
+                best = largerCGImage(best, opaqueScanoutCGImage(cg))
             }
         }
     }
     for sub in layer.sublayers ?? [] {
-        if let found = layerCGImage(sub) {
-            return found
-        }
+        best = largerCGImage(best, layerCGImage(sub))
     }
-    return nil
+    return best
 }
 
-private func viewCGImage(_ view: NSView) -> CGImage? {
-    if let layer = view.layer, let found = layerCGImage(layer) {
-        return found
+private func viewCGImage(_ view: NSView, isRoot: Bool = true) -> CGImage? {
+    if !isRoot, (view.isHidden || view.alphaValue <= 0.01) {
+        return nil
+    }
+    var best: CGImage?
+    if let layer = view.layer {
+        best = largerCGImage(best, layerCGImage(layer, isRoot: isRoot))
     }
     for sub in view.subviews {
-        if let found = viewCGImage(sub) {
-            return found
-        }
+        best = largerCGImage(best, viewCGImage(sub, isRoot: false))
     }
-    return nil
+    return best
 }
 
 private func clearLayerContents(_ layer: CALayer) {
@@ -1052,7 +1150,7 @@ final class GuestSession: ObservableObject {
                 self.paused = true
                 self.stopped = true
                 self.loadedPreviewPath = previewData != nil ? previewURL.path : nil
-                self.pausePreview = previewData.flatMap { NSImage(data: $0) } ?? shot
+                self.pausePreview = shot ?? previewData.flatMap { NSImage(data: $0) }
                 if let pane = self.currentPane {
                     pane.show(self.pausePreview)
                     pane.syncMachine()
@@ -1255,9 +1353,12 @@ final class GuestPane: NSView {
     }
 
     func show(_ image: NSImage?) {
-        still.image = image
-        var rect = NSRect(origin: .zero, size: image?.size ?? .zero)
-        still.layer?.contents = image?.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        if still.image !== image {
+            still.image = image
+        }
+        if still.layer?.contents != nil {
+            still.layer?.contents = nil
+        }
         updateVisibility()
         needsLayout = true
         layoutSubtreeIfNeeded()
@@ -1301,14 +1402,13 @@ final class InstallScreen: VZVirtualMachineView {
     }
 
     func cachedPixels() -> NSImage? {
-        let rect = bounds
-        let targetSize = rect.width > 1 && rect.height > 1 ? rect.size : Guest.cloneGuest
         if let cg = viewCGImage(self) {
-            let captured = ownedImage(cg, size: targetSize)
+            let captured = ownedImage(cg, size: NSSize(width: cg.width, height: cg.height))
             if visiblePixels(captured) {
                 return captured
             }
         }
+        let rect = guestRect
         guard rect.width > 1, rect.height > 1, let rep = bitmapImageRepForCachingDisplay(in: rect) else { return nil }
         cacheDisplay(in: rect, to: rep)
         guard let cg = rep.cgImage else { return nil }
