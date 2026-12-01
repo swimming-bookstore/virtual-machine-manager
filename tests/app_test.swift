@@ -1,0 +1,832 @@
+import Foundation
+import SwiftUI
+import AppKit
+import Virtualization
+
+struct CheckError: Error, CustomStringConvertible {
+    let description: String
+}
+
+func check(_ condition: Bool, _ message: String = "check failed", file: String = #fileID, line: Int = #line) throws {
+    if !condition {
+        throw CheckError(description: "\(file):\(line): \(message)")
+    }
+}
+
+func checkEqual<T: Equatable>(_ actual: T, _ expected: T, _ message: String = "", file: String = #fileID, line: Int = #line) throws {
+    if actual != expected {
+        let suffix = message.isEmpty ? "" : " (\(message))"
+        throw CheckError(description: "\(file):\(line): expected \(expected), got \(actual)\(suffix)")
+    }
+}
+
+func feed(_ wizard: Wizard, _ lines: [String]) {
+    let payload = lines.joined(separator: "\n") + "\n"
+    if let data = payload.data(using: .utf8) {
+        wizard.consume(data)
+    }
+}
+
+func writePartitionedDisk(at url: URL, gib: UInt64 = 8) throws {
+    let dir = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    FileManager.default.createFile(atPath: url.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: url)
+    defer { try? handle.close() }
+    let bytes = gib * 1024 * 1024 * 1024
+    try handle.truncate(atOffset: bytes)
+    var mbr = Data(count: 512)
+    mbr[446 + 4] = 0x83
+    let start: UInt32 = 2048
+    let sectors = UInt32((bytes / 512) - UInt64(start))
+    withUnsafeBytes(of: start.littleEndian) { mbr.replaceSubrange((446 + 8)..<(446 + 12), with: $0) }
+    withUnsafeBytes(of: sectors.littleEndian) { mbr.replaceSubrange((446 + 12)..<(446 + 16), with: $0) }
+    mbr[510] = 0x55
+    mbr[511] = 0xAA
+    try handle.seek(toOffset: 0)
+    try handle.write(contentsOf: mbr)
+}
+
+func pumpMainRunLoop(_ seconds: TimeInterval = 0.05) {
+    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+}
+
+func testWizardStateAndProgress() throws {
+    let wizard = Wizard()
+    wizard.autoBootVM = false
+
+    try checkEqual(wizard.steps.count, 13, "13 total internal steps")
+    try checkEqual(wizard.visibleSteps.map(\.id), ["download", "partition", "snapshot"])
+    try checkEqual(wizard.visibleSteps.map { WizardStep.status($0.id, state: $0.state) }, ["Waiting", "Waiting", "Waiting"])
+    try check(!wizard.downloading, "download bar starts hidden")
+
+    feed(wizard, [
+        #"{"event":"step","step":"key","state":"now"}"#,
+        #"{"event":"step","step":"key","state":"done"}"#,
+        #"{"event":"step","step":"sums","state":"done"}"#,
+        #"{"event":"step","step":"sign","state":"done"}"#,
+        #"{"event":"step","step":"check","state":"done"}"#,
+        #"{"event":"step","step":"download","state":"now"}"#,
+    ])
+    try check(!wizard.downloading, "step alone does not show byte bar before progress")
+    try checkEqual(wizard.visibleSteps.map { WizardStep.status($0.id, state: $0.state) }, ["Downloading", "Waiting", "Waiting"])
+
+    feed(wizard, [
+        #"{"event":"progress","step":"download","received":0,"total":0}"#,
+    ])
+    try check(wizard.downloading, "progress on download enables bar")
+    try checkEqual(wizard.bytesLabel, "Connecting...")
+
+    feed(wizard, [
+        #"{"event":"progress","step":"download","received":52428800,"total":104857600}"#,
+    ])
+    try checkEqual(wizard.percent, 50)
+    try checkEqual(wizard.bytesLabel, "50 MB of 100 MB")
+
+    // Verify step progress must not overwrite ISO download byte counts.
+    feed(wizard, [
+        #"{"event":"step","step":"download","state":"done"}"#,
+        #"{"event":"step","step":"verify","state":"now"}"#,
+        #"{"event":"progress","step":"verify","received":1024,"total":2048}"#,
+        #"{"event":"step","step":"verify","state":"done"}"#,
+        #"{"event":"step","step":"sshkey","state":"now"}"#,
+    ])
+    try checkEqual(wizard.percent, 50, "verify progress ignored by download bar")
+    try checkEqual(wizard.visibleSteps.map { WizardStep.status($0.id, state: $0.state) }, ["Downloaded", "Installing", "Waiting"])
+
+    feed(wizard, [
+        #"{"event":"step","step":"patch","state":"done"}"#,
+        #"{"event":"ready","step":"patch","state":"done","path":"/tmp/iso","disk":"/tmp/disk.img"}"#,
+    ])
+    try checkEqual(wizard.percent, 100)
+    try checkEqual(wizard.readyPath, "/tmp/iso")
+    try checkEqual(wizard.diskPath, "/tmp/disk.img")
+
+    // Cached run keeps download bar hidden.
+    let cached = Wizard()
+    cached.autoBootVM = false
+    feed(cached, [
+        #"{"event":"step","step":"download","state":"done"}"#,
+        #"{"event":"step","step":"verify","state":"done"}"#,
+        #"{"event":"progress","step":"verify","received":4096,"total":4096}"#,
+        #"{"event":"ready","step":"patch","state":"done","path":"/tmp/iso","disk":"/tmp/disk.img"}"#,
+    ])
+    try check(!cached.downloading, "cached ISO run never shows download bar")
+    try checkEqual(cached.bytesLabel, "")
+
+    // Cancel ignores trailing events and clears active spinner.
+    let cancelled = Wizard()
+    cancelled.autoBootVM = false
+    feed(cancelled, [
+        #"{"event":"step","step":"download","state":"now"}"#,
+        #"{"event":"progress","step":"download","received":1024,"total":4096}"#,
+    ])
+    cancelled.cancel()
+    try check(cancelled.cancelled)
+    try checkEqual(cancelled.phase, .cancelled)
+    try check(!cancelled.downloading)
+    feed(cancelled, [#"{"event":"ready","step":"patch","state":"done","path":"/tmp/iso","disk":"/tmp/disk.img"}"#])
+    try checkEqual(cancelled.readyPath, nil, "events after cancel are ignored")
+
+    // Unexpected non-zero exit fails active step cleanly.
+    let crashed = Wizard()
+    crashed.autoBootVM = false
+    feed(crashed, [#"{"event":"step","step":"sums","state":"now"}"#])
+    crashed.handleWorkerExitCode(1)
+    try checkEqual(crashed.phase, .failed)
+    try checkEqual(crashed.visibleSteps.first?.state, "fail")
+}
+
+func testWorkerLibraryAndSession() throws {
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    try check(!SupportDir.snapshotReady, "empty dir has no snapshot")
+    try check(!SupportDir.goldenReady, "empty dir has no golden image")
+
+    let library = LibraryModel()
+    library.noteBlankMachine(true)
+    library.offerFirstName()
+    try check(!library.naming, "opening main or blank window never forces a VM prompt")
+
+    // Build a valid snapshot and save via real Rust worker.
+    let snapDisk = support.appendingPathComponent("snapshots/debian/disk.img")
+    try writePartitionedDisk(at: snapDisk, gib: 8)
+    try Data("efi".utf8).write(to: support.appendingPathComponent("snapshots/debian/nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+
+    let snapErr = Worker.snapshot(dir: support)
+    try checkEqual(snapErr, nil, "snapshot succeeds after SSH proof")
+    try check(SupportDir.snapshotReady)
+    try check(SupportDir.goldenReady)
+
+    // Wizard finish asks for the first VM name once, and only when machines is empty.
+    LibraryModel.noteWizardAsk()
+    library.offerFirstName()
+    try check(library.naming, "wizard completion prompts for first VM name")
+    library.cancelName()
+    library.offerFirstName()
+    try check(!library.naming, "prompt is one-shot")
+
+    // Clone two VMs via real Rust worker.
+    guard case .success(let alphaDisk) = Worker.cloneMachine(dir: support, name: "Alpha") else {
+        throw CheckError(description: "failed to clone Alpha")
+    }
+    guard case .success(let betaDisk) = Worker.cloneMachine(dir: support, name: "Beta") else {
+        throw CheckError(description: "failed to clone Beta")
+    }
+    library.refresh()
+    try checkEqual(library.machines.map(\.name), ["Alpha", "Beta"])
+
+    let alphaMAC = Guest.macString(for: URL(fileURLWithPath: alphaDisk))
+    let betaMAC = Guest.macString(for: URL(fileURLWithPath: betaDisk))
+    try check(alphaMAC?.hasPrefix("02:56:4d:4d:") == true, "Rust worker derives Alpha MAC")
+    try check(betaMAC?.hasPrefix("02:56:4d:4d:") == true, "Rust worker derives Beta MAC")
+    try check(alphaMAC != betaMAC, "distinct clones get distinct MACs")
+
+    let alphaMIDData = try Data(contentsOf: URL(fileURLWithPath: alphaDisk).deletingLastPathComponent().appendingPathComponent("machine-id"))
+    let betaMIDData = try Data(contentsOf: URL(fileURLWithPath: betaDisk).deletingLastPathComponent().appendingPathComponent("machine-id"))
+    let alphaMID = VZGenericMachineIdentifier(dataRepresentation: alphaMIDData)
+    let betaMID = VZGenericMachineIdentifier(dataRepresentation: betaMIDData)
+    try check(alphaMID != nil && betaMID != nil, "Rust worker generates valid VZGenericMachineIdentifier bplist")
+    try check(alphaMID != betaMID, "distinct clones get distinct VZGenericMachineIdentifiers")
+
+    // Hardware & disk resize round-trip through Swift -> Rust worker.
+    let saveErr = GuestHardware.save(beside: URL(fileURLWithPath: alphaDisk), cpu: 2, memoryGB: 2)
+    try checkEqual(saveErr, nil)
+    let loadedHW = GuestHardware.load(beside: URL(fileURLWithPath: alphaDisk))
+    try checkEqual(loadedHW.cpu, 2)
+    try checkEqual(loadedHW.memoryGB, 2)
+
+    let (resized, resizeErr) = Worker.resizeDisk(disk: URL(fileURLWithPath: alphaDisk), gb: 10)
+    try checkEqual(resizeErr, nil)
+    try checkEqual(resized?.current, 10)
+
+    // Rename preserves stable Machine.key and session identity.
+    let alphaKeyBefore = library.machines.first { $0.disk == alphaDisk }?.key
+    let alphaSession = library.session(for: alphaDisk)
+    library.askRename(alphaDisk)
+    library.draftName = "Alpha Renamed"
+    library.createNamed()
+    for _ in 0..<40 where library.cloning {
+        pumpMainRunLoop(0.02)
+    }
+    let renamedDisk = support.appendingPathComponent("machines/Alpha Renamed/disk.img").path
+    let alphaKeyAfter = library.machines.first { $0.disk == renamedDisk }?.key
+    try checkEqual(alphaKeyBefore, alphaKeyAfter, "rename preserves stable window key")
+    try check(library.session(for: renamedDisk) === alphaSession, "rename preserves live GuestSession")
+
+    // Delete removes the targeted VM even if selection moves before confirmation.
+    library.selected = renamedDisk
+    library.askDelete(betaDisk)
+    library.selected = renamedDisk
+    library.confirmDelete()
+    for _ in 0..<40 where library.cloning {
+        pumpMainRunLoop(0.02)
+    }
+    try checkEqual(library.machines.map(\.name), ["Alpha Renamed"])
+
+    // Pause markers & single-click guard / screen handoff on GuestSession + InstallerVMView.
+    let session = library.session(for: renamedDisk)
+    session.holdClone(renamedDisk)
+    try check(session.stopped)
+    try check(!session.paused)
+    try check(!session.pausing)
+    session.pauseGuest()
+    try check(!session.pausing, "cannot start pausing while stopped")
+
+    let epochBefore = session.screenEpoch
+    session.claimScreen()
+    try checkEqual(session.screenEpoch, epochBefore + 1)
+
+    let previewView = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.thumbnail))
+    let dummyArea = NSTrackingArea(
+        rect: previewView.bounds,
+        options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways],
+        owner: previewView,
+        userInfo: nil
+    )
+    previewView.addTrackingArea(dummyArea)
+    previewView.updateTrackingAreas()
+    let childView = NSView(frame: previewView.bounds)
+    childView.addTrackingArea(dummyArea)
+    previewView.addSubview(childView)
+    try check(!previewView.capturesSystemKeys)
+    try check(!previewView.acceptsFirstResponder)
+    try check(!previewView.becomeFirstResponder())
+    try check(previewView.trackingAreas.isEmpty, "preview must never register tracking areas")
+    try check(childView.trackingAreas.isEmpty, "preview strips child tracking areas")
+    try check(previewView.hitTest(NSPoint(x: 10, y: 10)) == nil)
+    try check(previewView.virtualMachine == nil)
+}
+
+func relativeWindowOrder(_ windows: [NSWindow]) -> [String] {
+    let tracked = Set(windows.map(\.windowNumber))
+    let numbers = NSWindow.windowNumbers(options: [.allApplications]) ?? []
+    return numbers
+        .filter { tracked.contains($0.intValue) }
+        .compactMap { num in windows.first { $0.windowNumber == num.intValue }?.title }
+}
+
+func testInstallerPreviewDoesNotStealTopWindow() throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let quickStart = NSWindow(
+        contentRect: NSRect(x: 100, y: 100, width: 440, height: 640),
+        styleMask: [.titled, .closable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    quickStart.isReleasedWhenClosed = false
+    quickStart.title = "Quick start"
+    let hostView = NSView(frame: quickStart.contentView?.bounds ?? .zero)
+    quickStart.contentView = hostView
+
+    let topWin = NSWindow(
+        contentRect: NSRect(x: 140, y: 140, width: 520, height: 380),
+        styleMask: [.titled, .closable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    topWin.isReleasedWhenClosed = false
+    topWin.title = "Top Window"
+
+    quickStart.orderBack(nil)
+    topWin.order(.above, relativeTo: quickStart.windowNumber)
+
+    let wizard = Wizard()
+    wizard.openInstallerWindow()
+    let coordinator = InstallerPreviewPanel.Coordinator(wizard: wizard)
+    defer {
+        coordinator.close()
+        topWin.close()
+        quickStart.close()
+    }
+
+    let previewView = coordinator.ensureWindow(host: hostView)
+    guard let installer = coordinator.window else {
+        throw CheckError(description: "Installer preview window was not created")
+    }
+    try check(installer.isVisible, "Installer preview window is visible")
+    try checkEqual(installer.level, .normal, "Installer preview stays in normal window level instead of floating")
+    try checkEqual(installer.tabbingMode, .disallowed, "Installer preview never auto-tabs into Quick start")
+    try check(!installer.isRestorable, "Installer preview is not persisted across app launches")
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Installer", "Quick start"],
+        "Opening Installer preview puts it above Quick start without stealing Top Window"
+    )
+
+    // Verify scanout thumbnail mirroring keeps the inline preview populated while popup owns the VM view.
+    previewView.wantsLayer = true
+    let fakeScanout = CALayer()
+    if let png = try? makeSolidPNG(color: .blue),
+       let rep = NSBitmapImageRep(data: png),
+       let cg = rep.cgImage {
+        fakeScanout.contents = cg
+        previewView.layer?.addSublayer(fakeScanout)
+    }
+    coordinator.sampleMirror()
+    try check(wizard.thumbnailMirror.image != nil, "Popup scanout mirrors live frames into Quick start thumbnail")
+    try checkEqual(wizard.thumbnailMirror.image?.size, Guest.thumbnail)
+
+    // Because level is .normal, Quick start can rise above Installer when clicked.
+    quickStart.order(.above, relativeTo: installer.windowNumber)
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Quick start", "Installer"],
+        "Quick start can freely rise above Installer preview"
+    )
+
+    // Subsequent background sync passes (e.g. partition -> ssh VM swap) must never reorder Installer to the front.
+    _ = coordinator.ensureWindow(host: hostView)
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Quick start", "Installer"],
+        "Re-syncing Installer preview preserves existing window z-order"
+    )
+
+    // Clicking the inline thumbnail again while Installer is already open brings Installer back above Quick start.
+    let tokenBefore = wizard.installerRaiseToken
+    wizard.openInstallerWindow()
+    try checkEqual(wizard.installerRaiseToken, tokenBefore + 1)
+    coordinator.raiseAboveQuickStart(host: hostView)
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Installer", "Quick start"],
+        "Clicking thumbnail again raises Installer above Quick start without stealing Top Window"
+    )
+
+    installer.close()
+    pumpMainRunLoop(0.05)
+    try check(!wizard.showInstallerWindow, "Closing Installer preview resets showInstallerWindow")
+    try check(wizard.thumbnailMirror.image == nil, "Closing Installer preview clears mirror image")
+}
+
+func testPreviewWindowAndClickLifecycle() throws {
+    guard ProcessInfo.processInfo.environment["VMM_VZ_TESTS"] == "1" else {
+        return
+    }
+    _ = NSApplication.shared
+
+    // 1. Deallocating InstallerVMView after window attachment/detachment must never form [weak self] in dealloc.
+    autoreleasepool {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 150),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        var transient: InstallerVMView? = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.thumbnail))
+        win.contentView = transient
+        pumpMainRunLoop(0.03)
+        win.contentView = nil
+        transient = nil
+    }
+    pumpMainRunLoop(0.03)
+
+    // 2. When signed with com.apple.security.virtualization, exercise full QuickStart thumbnail -> click panel -> close -> reopen!
+    let support = SupportDir.url.appendingPathComponent("click-repro", isDirectory: true)
+    try? FileManager.default.removeItem(at: support)
+    let cache = support.appendingPathComponent("cache", isDirectory: true)
+    let installer = support.appendingPathComponent("installer", isDirectory: true)
+    let snap = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: installer, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: snap, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    let isoURL = cache.appendingPathComponent("fake.iso")
+    let bootISO = installer.appendingPathComponent("boot.iso")
+    let preseedIMG = installer.appendingPathComponent("preseed.img")
+    let diskURL = snap.appendingPathComponent("disk.img")
+    for url in [isoURL, bootISO, preseedIMG, diskURL] {
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: url)
+        try fh.truncate(atOffset: 16 * 1024 * 1024)
+        try fh.close()
+    }
+
+    guard (try? Guest.boot(disk: diskURL, pointer: false)) != nil else {
+        // Running without hypervisor entitlement (e.g. inside restricted sandbox); skip live VZ boot portion.
+        return
+    }
+
+    let wizard = Wizard()
+    wizard.phase = .downloading
+    let host = NSHostingView(rootView: QuickStart(wizard: wizard))
+    host.frame = NSRect(x: 0, y: 0, width: 440, height: 640)
+    let win = NSWindow(
+        contentRect: host.frame,
+        styleMask: [.titled, .closable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    win.isReleasedWhenClosed = false
+    win.title = "Quick start"
+    win.contentView = host
+    win.orderBack(nil)
+
+    let topWin = NSWindow(
+        contentRect: NSRect(x: 80, y: 80, width: 480, height: 360),
+        styleMask: [.titled, .closable],
+        backing: .buffered,
+        defer: false
+    )
+    topWin.isReleasedWhenClosed = false
+    topWin.title = "Top Window"
+    topWin.order(.above, relativeTo: win.windowNumber)
+    pumpMainRunLoop(0.05)
+
+    feed(wizard, [
+        #"{"event":"ready","step":"patch","state":"done","path":"\#(isoURL.path)","disk":"\#(diskURL.path)"}"#,
+    ])
+    try check(wizard.machine != nil, "wizard booted installer VM")
+    pumpMainRunLoop(0.15)
+    try checkEqual(findViews(of: InstallerVMView.self, in: host).count, 1, "inline thumbnail view exists before click")
+
+    wizard.openInstallerWindow()
+    pumpMainRunLoop(0.15)
+    guard let previewWin = NSApp.windows.first(where: { $0.title == "Installer" && $0.isVisible }) else {
+        throw CheckError(description: "clicking thumbnail did not open Installer window")
+    }
+    try checkEqual(findViews(of: InstallerVMView.self, in: host).count, 1, "inline thumbnail stays mounted after opening popup")
+    try checkEqual(previewWin.level, .normal, "live Installer window uses normal window level")
+    try checkEqual(
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Installer", "Quick start"],
+        "live Installer preview opens above Quick start without stealing Top Window"
+    )
+
+    win.order(.above, relativeTo: previewWin.windowNumber)
+    wizard.headline = "Still installing Debian."
+    pumpMainRunLoop(0.1)
+    try checkEqual(
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Quick start", "Installer"],
+        "live Installer preview does not steal top window on Wizard updates"
+    )
+
+    wizard.openInstallerWindow()
+    pumpMainRunLoop(0.1)
+    try checkEqual(
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Installer", "Quick start"],
+        "clicking thumbnail again brings Installer back above Quick start"
+    )
+
+    wizard.showInstallerWindow = false
+    pumpMainRunLoop(0.1)
+
+    wizard.openInstallerWindow()
+    pumpMainRunLoop(0.15)
+    for w in NSApp.windows where w.title == "Installer" {
+        w.close()
+    }
+    pumpMainRunLoop(0.1)
+    try check(!wizard.showInstallerWindow, "closing Installer panel resets showInstallerWindow")
+
+    wizard.stopAll()
+    topWin.close()
+    win.contentView = nil
+    win.close()
+    pumpMainRunLoop(0.05)
+}
+
+func findViews<T: NSView>(of type: T.Type, in root: NSView) -> [T] {
+    var result: [T] = []
+    if let match = root as? T {
+        result.append(match)
+    }
+    for sub in root.subviews {
+        result.append(contentsOf: findViews(of: type, in: sub))
+    }
+    return result
+}
+
+func makeSolidPNG(color: NSColor) throws -> Data {
+    let img = NSImage(size: NSSize(width: 64, height: 64))
+    img.lockFocus()
+    color.setFill()
+    NSRect(x: 0, y: 0, width: 64, height: 64).fill()
+    img.unlockFocus()
+    guard let tiff = img.tiffRepresentation,
+          let rep = NSBitmapImageRep(data: tiff),
+          let png = rep.representation(using: .png, properties: [:]) else {
+        throw CheckError(description: "could not encode solid PNG")
+    }
+    return png
+}
+
+func testSavedStateIsolationAcrossVMViews() throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+    let snapDir = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+    let snapDisk = snapDir.appendingPathComponent("disk.img")
+    try writePartitionedDisk(at: snapDisk, gib: 8)
+    try Data("efi".utf8).write(to: snapDir.appendingPathComponent("nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+    try checkEqual(Worker.snapshot(dir: support), nil)
+
+    guard case .success(let diskA) = Worker.cloneMachine(dir: support, name: "Alpha"),
+          case .success(let diskB) = Worker.cloneMachine(dir: support, name: "Beta") else {
+        throw CheckError(description: "failed to clone Alpha and Beta")
+    }
+
+    let dirA = URL(fileURLWithPath: diskA).deletingLastPathComponent()
+    try Data("vz-a".utf8).write(to: dirA.appendingPathComponent("paused.vzvmsave"))
+    try makeSolidPNG(color: .red).write(to: dirA.appendingPathComponent("paused.png"))
+    try checkEqual(Worker.markPaused(disk: URL(fileURLWithPath: diskA)), nil)
+
+    let library = LibraryModel()
+    library.refresh()
+    let sessionA = library.session(for: diskA)
+    let sessionB = library.session(for: diskB)
+
+    let wizard = Wizard()
+    let hc = NSHostingController(rootView: Welcome(library: library, wizard: wizard))
+    let win = NSWindow(contentViewController: hc)
+    win.isReleasedWhenClosed = false
+    win.setContentSize(NSSize(width: 1100, height: 720))
+
+    func activePanes() -> [GuestPane] {
+        guard let cv = win.contentView else { return [] }
+        return findViews(of: GuestPane.self, in: cv.superview ?? cv)
+    }
+
+    var caught: Error?
+    let finish: () -> Void = {
+        win.orderOut(nil)
+        app.stop(nil)
+        if let ev = NSEvent.otherEvent(
+            with: .applicationDefined,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            subtype: 0,
+            data1: 0,
+            data2: 0
+        ) {
+            app.postEvent(ev, atStart: true)
+        }
+    }
+
+    DispatchQueue.main.async {
+        win.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            do {
+                let p1 = activePanes()
+                try checkEqual(p1.count, 1, "one GuestPane in Welcome")
+                try check(!p1[0].still.isHidden && p1[0].still.image != nil, "paused Alpha shows preview")
+                try check(p1[0].boundSession === sessionA && sessionA.activePane === p1[0])
+
+                // Switch to unpaused Beta: Alpha's saved state must not jump into Beta's view.
+                library.selected = diskB
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    do {
+                        let p2 = activePanes()
+                        try check(p2[0].still.isHidden && p2[0].still.image == nil, "Beta clears Alpha's pause preview")
+                        try check(p2[0].screen.isHidden && p2[0].screen.alphaValue == 0, "unstarted VM hides VZVirtualMachineView so prior Metal frame cannot linger")
+                        try check(p2[0].boundSession === sessionB && sessionA.activePane == nil)
+
+                        // Verify sublayer scanout capture + clearScreen() isolation when switching away from a VM view.
+                        let liveScreen = p2[0].screen
+                        liveScreen.wantsLayer = true
+                        let scanoutLayer = CALayer()
+                        if let png = try? makeSolidPNG(color: .blue),
+                           let rep = NSBitmapImageRep(data: png),
+                           let cg = rep.cgImage {
+                            scanoutLayer.contents = cg
+                            liveScreen.layer?.addSublayer(scanoutLayer)
+                            try check(liveScreen.cachedPixels() != nil, "cachedPixels extracts scanout layer image")
+                        }
+                        p2[0].clearScreen()
+                        try check(scanoutLayer.contents == nil, "clearScreen wipes residual scanout layer contents")
+                        try check(p2[0].screen.isHidden && p2[0].screen.alphaValue == 0, "screen stays hidden while VM is not running")
+
+                        // Pause Beta without a preview PNG, then switch Alpha -> Beta.
+                        let dirB = URL(fileURLWithPath: diskB).deletingLastPathComponent()
+                        try Data("vz-b".utf8).write(to: dirB.appendingPathComponent("paused.vzvmsave"))
+                        try checkEqual(Worker.markPaused(disk: URL(fileURLWithPath: diskB)), nil)
+                        library.refresh()
+                        library.selected = diskA
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                            do {
+                                try check(!activePanes()[0].still.isHidden && activePanes()[0].still.image != nil)
+                                library.selected = diskB
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                                    do {
+                                        let p4 = activePanes()
+                                        try check(p4[0].still.isHidden && p4[0].still.image == nil, "paused Beta without PNG never keeps Alpha's preview")
+                                        sessionA.showScreen()
+                                        try check(p4[0].boundSession === sessionB && p4[0].still.image == nil)
+
+                                        // Rename Alpha -> Gamma via Worker, clone new Alpha, and select rows via NSTableView.
+                                        guard case .success(let diskGamma) = Worker.renameMachine(dir: support, disk: diskA, name: "Gamma"),
+                                              case .success(let diskNewAlpha) = Worker.cloneMachine(dir: support, name: "Alpha") else {
+                                            throw CheckError(description: "failed to rename Alpha or clone new Alpha")
+                                        }
+                                        library.refresh()
+                                        library.selected = diskGamma
+                                        try checkEqual(Set(library.machines.map(\.key)).count, 3, "renamed + recreated machines keep distinct Rust keys")
+
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                            do {
+                                                let tables = findViews(of: NSTableView.self, in: win.contentView?.superview ?? win.contentView!)
+                                                try check(!tables.isEmpty, "sidebar NSTableView exists")
+                                                let tv = tables[0]
+                                                tv.selectRowIndexes(IndexSet(integer: 2), byExtendingSelection: false)
+                                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                                    do {
+                                                        try checkEqual(library.selected, diskGamma, "clicking Gamma selects Gamma's disk")
+                                                        try check(!activePanes()[0].still.isHidden && activePanes()[0].still.image != nil)
+                                                        library.appear()
+                                                        try checkEqual(library.selected, diskGamma, "appear() never jumps away from renamed VM")
+
+                                                        tv.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                                                            do {
+                                                                try checkEqual(library.selected, diskNewAlpha, "clicking new Alpha selects new Alpha's disk")
+                                                                let panesNow = activePanes()
+                                                                let newAlphaSession = library.session(for: diskNewAlpha)
+                                                                try check(
+                                                                    panesNow[0].still.isHidden && panesNow[0].still.image == nil && panesNow[0].screen.isHidden && panesNow[0].screen.alphaValue == 0 && panesNow[0].boundSession === newAlphaSession,
+                                                                    "Gamma's saved state never jumps into new Alpha"
+                                                                )
+                                                            } catch { caught = error }
+                                                            finish()
+                                                        }
+                                                    } catch { caught = error; finish() }
+                                                }
+                                            } catch { caught = error; finish() }
+                                        }
+                                    } catch { caught = error; finish() }
+                                }
+                            } catch { caught = error; finish() }
+                        }
+                    } catch { caught = error; finish() }
+                }
+            } catch { caught = error; finish() }
+        }
+    }
+    app.run()
+    if let caught {
+        throw caught
+    }
+}
+
+func testCollapsedSidebarPauseSnapshotNoDoubleRender() throws {
+    _ = NSApplication.shared
+
+    // Collapsed sidebar gives GuestPane a pillarboxed frame (1100 x 668, aspect > 16:10).
+    let pane = GuestPane(frame: NSRect(x: 0, y: 0, width: 1100, height: 668))
+    pane.layoutSubtreeIfNeeded()
+    pane.layer?.displayIfNeeded()
+    pane.still.layer?.displayIfNeeded()
+
+    // Simulate a 24-bit guest XRGB8888 scanout stored in BGRA with X/alpha == 0 (Debian blue screen).
+    let width = Guest.scanout.width
+    let height = Guest.scanout.height
+    var raw = [UInt8](repeating: 0, count: width * height * 4)
+    for i in 0..<(width * height) {
+        raw[i * 4 + 0] = 210 // Blue
+        raw[i * 4 + 1] = 90  // Green
+        raw[i * 4 + 2] = 25  // Red
+        raw[i * 4 + 3] = 0   // Unused X byte == 0 (must NOT turn blue into transparent/black!)
+    }
+    let bgraUnpremultiplied = CGBitmapInfo.byteOrder32Little.union(
+        CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue)
+    )
+    guard let provider = CGDataProvider(data: Data(raw) as CFData),
+          let scanoutCG = CGImage(
+              width: width,
+              height: height,
+              bitsPerComponent: 8,
+              bitsPerPixel: 32,
+              bytesPerRow: width * 4,
+              space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+              bitmapInfo: bgraUnpremultiplied,
+              provider: provider,
+              decode: nil,
+              shouldInterpolate: true,
+              intent: .defaultIntent
+          ) else {
+        throw CheckError(description: "could not create XRGB8888 BGRA CGImage")
+    }
+
+    // Add a small 64x64 cursor sublayer before the 1280x800 scanout sublayer to verify largest-layer selection.
+    let cursorLayer = CALayer()
+    if let cursorPNG = try? makeSolidPNG(color: .black),
+       let rep = NSBitmapImageRep(data: cursorPNG),
+       let cursorCG = rep.cgImage {
+        cursorLayer.contents = cursorCG
+    }
+    let scanoutLayer = CALayer()
+    scanoutLayer.contents = scanoutCG
+    pane.screen.wantsLayer = true
+    pane.screen.layer?.addSublayer(cursorLayer)
+    pane.screen.layer?.addSublayer(scanoutLayer)
+
+    guard let captured = pane.screen.cachedPixels() else {
+        throw CheckError(description: "cachedPixels returned nil for XRGB8888 scanout sublayer")
+    }
+    try checkEqual(
+        captured.size,
+        Guest.scanoutSize,
+        "cachedPixels preserves native 16:10 scanout size instead of stretched collapsed-sidebar bounds or 64x64 cursor"
+    )
+
+    pane.show(captured)
+    pane.syncMachine()
+    for sub in pane.still.subviews {
+        sub.wantsLayer = true
+        sub.layer?.displayIfNeeded()
+    }
+    try check(pane.still.layer?.contents == nil, "still backing layer never holds a stretched duplicate image")
+
+    func sample(_ x: CGFloat, _ y: CGFloat) throws -> [UInt8] {
+        var px: [UInt8] = [0, 0, 0, 0]
+        guard let ctx = CGContext(
+            data: &px,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw CheckError(description: "could not create sample CGContext")
+        }
+        ctx.translateBy(x: -x, y: -y)
+        pane.still.layer?.render(in: ctx)
+        return px
+    }
+
+    let leftBar = try sample(5, 334)
+    let rightBar = try sample(1095, 334)
+    let center = try sample(550, 334)
+    try check(leftBar[0] == 0 && leftBar[1] == 0 && leftBar[2] == 0, "left pillarbox stays black without background snapshot bleed: \(leftBar)")
+    try check(rightBar[0] == 0 && rightBar[1] == 0 && rightBar[2] == 0, "right pillarbox stays black without background snapshot bleed: \(rightBar)")
+    try check(center[2] > 180 && center[0] < 60, "center preserves opaque blue guest screen instead of turning black: \(center)")
+}
+
+@main
+enum AppIntegrationTests {
+    static func main() {
+        if ProcessInfo.processInfo.environment["VMM_CHECK_VZ"] == "1" {
+            let cfg = VZVirtualMachineConfiguration()
+            cfg.cpuCount = 1
+            cfg.memorySize = 1024 * 1024 * 1024
+            cfg.platform = VZGenericPlatformConfiguration()
+            let loader = VZEFIBootLoader()
+            let tmp = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("vmm-vz-probe-\(getpid()).nvram")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            guard let store = try? VZEFIVariableStore(creatingVariableStoreAt: tmp, options: []) else {
+                Foundation.exit(1)
+            }
+            loader.variableStore = store
+            cfg.bootLoader = loader
+            guard (try? cfg.validate()) != nil else {
+                Foundation.exit(1)
+            }
+            let vm = VZVirtualMachine(configuration: cfg)
+            var started = false
+            vm.start { result in
+                if case .success = result { started = true }
+            }
+            pumpMainRunLoop(0.1)
+            if !started {
+                Foundation.exit(1)
+            }
+            vm.stop { _ in }
+            return
+        }
+        do {
+            try testWizardStateAndProgress()
+            try testWorkerLibraryAndSession()
+            try testInstallerPreviewDoesNotStealTopWindow()
+            try testPreviewWindowAndClickLifecycle()
+            try testSavedStateIsolationAcrossVMViews()
+            try testCollapsedSidebarPauseSnapshotNoDoubleRender()
+            print("SWIFT_APP_TESTS_OK")
+        } catch {
+            FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))
+            Foundation.exit(1)
+        }
+    }
+}

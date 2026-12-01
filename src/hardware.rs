@@ -4,14 +4,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "hardware.json";
 pub const DEFAULT_CPU: u32 = 2;
 pub const DEFAULT_MEMORY_GB: u32 = 2;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct Hardware {
     pub cpu: u32,
     #[serde(rename = "memoryGB")]
@@ -27,31 +27,26 @@ pub fn load(disk: &Path) -> Hardware {
     let Ok(text) = fs::read_to_string(path(disk)) else {
         return defaults();
     };
-    serde_json::from_str::<Stored>(&text)
+    serde_json::from_str::<Hardware>(&text)
         .ok()
         .filter(|stored| stored.cpu >= 1 && stored.memory_gb >= 1)
-        .map(|stored| Hardware {
-            cpu: stored.cpu,
-            memory_gb: stored.memory_gb,
-        })
         .unwrap_or_else(defaults)
 }
 
 pub fn save(disk: &Path, cpu: u32, memory_gb: u32) -> Result<Hardware> {
     if !disk.is_file() {
-        return Err(anyhow!("guest disk is missing"));
+        bail!("guest disk is missing");
     }
     if crate::pause::is_paused(disk) {
-        return Err(anyhow!("a paused virtual machine cannot change CPU or memory"));
+        bail!("a paused virtual machine cannot change CPU or memory");
     }
     if cpu < 1 || memory_gb < 1 {
-        return Err(anyhow!("cpu and memory must be at least 1"));
+        bail!("cpu and memory must be at least 1");
     }
     let hardware = Hardware { cpu, memory_gb };
     let dest = path(disk);
-    let tmp = dest.with_extension("partial");
-    fs::write(&tmp, serde_json::to_vec(&hardware)?)?;
-    fs::rename(&tmp, &dest).map_err(|err| anyhow!("cannot write {}: {err}", dest.display()))?;
+    crate::write_atomic(&dest, &serde_json::to_vec(&hardware)?)
+        .map_err(|err| anyhow!("cannot write {}: {err}", dest.display()))?;
     Ok(hardware)
 }
 
@@ -62,38 +57,32 @@ fn defaults() -> Hardware {
     }
 }
 
-#[derive(Deserialize)]
-struct Stored {
-    cpu: u32,
-    #[serde(rename = "memoryGB")]
-    memory_gb: u32,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn missing_file_is_the_default_and_save_round_trips() {
+    fn missing_file_is_the_default_and_save_round_trips() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("vmm-hw-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&dir)?;
         let disk = dir.join("disk.img");
         assert_eq!(load(&disk).cpu, DEFAULT_CPU);
         assert!(save(&disk, 4, 8).is_err());
-        fs::write(&disk, b"disk").unwrap();
-        save(&disk, 4, 8).unwrap();
+        fs::write(&disk, b"disk")?;
+        save(&disk, 4, 8)?;
         let hardware = load(&disk);
         assert_eq!(hardware.cpu, 4);
         assert_eq!(hardware.memory_gb, 8);
-        fs::write(path(&disk), b"nope").unwrap();
+        fs::write(path(&disk), b"nope")?;
         assert_eq!(load(&disk).memory_gb, DEFAULT_MEMORY_GB);
-        fs::write(crate::pause::state(&disk), b"vz").unwrap();
-        crate::pause::mark(&disk).unwrap();
-        assert!(save(&disk, 2, 2)
-            .unwrap_err()
-            .to_string()
-            .contains("paused virtual machine"));
+        fs::write(crate::pause::state(&disk), b"vz")?;
+        crate::pause::mark(&disk)?;
+        let Err(err) = save(&disk, 2, 2) else {
+            bail!("expected paused virtual machine error");
+        };
+        assert!(err.to_string().contains("paused virtual machine"));
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

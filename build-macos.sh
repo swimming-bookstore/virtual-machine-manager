@@ -30,7 +30,11 @@ for candidate in target/release/virtual-machine-worker target/debug/virtual-mach
     break
   fi
 done
-if [ -n "$WORKER" ]; then
+if [ -z "$WORKER" ] && command -v cargo >/dev/null 2>&1; then
+  cargo build --release
+  WORKER="target/release/virtual-machine-worker"
+fi
+if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then
   cp "$WORKER" "$APP/Contents/MacOS/virtual-machine-worker"
   chmod +x "$APP/Contents/MacOS/virtual-machine-worker"
 else

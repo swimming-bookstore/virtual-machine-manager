@@ -1,14 +1,14 @@
 //! Frozen Debian disk. The install is finished when the host can SSH in.
 //! The snapshot is the disk the installer wrote. Later machines clone it and skip the installer.
 
-#[cfg(any(target_os = "linux", test))]
-use std::fs::OpenOptions;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
+use serde::Serialize;
 
+use crate::pause;
 use crate::preseed::{DISK, GUEST, MACHINE, SNAPSHOT};
 use crate::ssh;
 
@@ -18,8 +18,10 @@ use crate::preseed;
 const READY: &str = "ready";
 const NVRAM: &str = "nvram.bin";
 const MACHINE_ID: &str = "machine-id";
-const SEEK_DATA: i32 = 3;
-const SEEK_HOLE: i32 = 4;
+const MACHINE_KEY: &str = "id";
+const MAC_FILE: &str = "mac";
+const SEEK_HOLE: i32 = 3;
+const SEEK_DATA: i32 = 4;
 const ENXIO: i32 = 6;
 const EINVAL: i32 = 22;
 
@@ -27,6 +29,16 @@ const EINVAL: i32 = 22;
 pub struct Saved {
     pub dir: PathBuf,
     pub disk: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MachineEntry {
+    pub name: String,
+    pub disk: String,
+    pub key: String,
+    pub paused: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// Copy the finished guest once. A second call keeps the first snapshot.
@@ -46,7 +58,7 @@ pub fn save(support: &Path) -> Result<Saved> {
     fs::create_dir_all(&dest).map_err(|err| anyhow!("cannot create {}: {err}", dest.display()))?;
     // The installer writes snapshots/debian/disk.img. That file is the snapshot, so it is not copied onto itself.
     copy_beside(&guest, &dest, &[DISK, NVRAM, MACHINE_ID])?;
-    write_ready(&dest.join(READY))?;
+    crate::write_atomic(&dest.join(READY), b"ssh-ok\n")?;
     let prev = support.join(format!("{SNAPSHOT}.prev"));
     if prev.exists() {
         let _ = fs::remove_dir_all(&prev);
@@ -80,8 +92,18 @@ pub fn clone_machine(support: &Path, name: Option<&str>) -> Result<Saved> {
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage)
         .map_err(|err| anyhow!("cannot create {}: {err}", stage.display()))?;
-    copy_beside(&src, &stage, &[DISK, NVRAM, MACHINE_ID])?;
-    fs::rename(&stage, &dest)?;
+    let key = random_code(16);
+    let mac = ssh::mac_from_seed(key.as_bytes());
+    let staged = copy_beside(&src, &stage, &[DISK, NVRAM])
+        .and_then(|()| pause::clear(&stage.join(DISK)))
+        .and_then(|()| crate::write_atomic(&stage.join(MACHINE_ID), &new_machine_id()))
+        .and_then(|()| crate::write_atomic(&stage.join(MACHINE_KEY), format!("{key}\n").as_bytes()))
+        .and_then(|()| crate::write_atomic(&stage.join(MAC_FILE), format!("{mac}\n").as_bytes()))
+        .and_then(|()| fs::rename(&stage, &dest).map_err(Into::into));
+    if let Err(err) = staged {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
+    }
     Ok(saved(&dest))
 }
 
@@ -165,6 +187,110 @@ pub fn is_ready(dir: &Path) -> bool {
     snapshot_ready(dir).unwrap_or(false)
 }
 
+/// True when either the current snapshot or the previous one kept during rebuild is ready.
+pub fn golden_ready(support: &Path) -> bool {
+    is_ready(&support.join(SNAPSHOT)) || is_ready(&support.join(format!("{SNAPSHOT}.prev")))
+}
+
+pub fn has_machine_id(disk: &Path) -> bool {
+    disk.parent()
+        .is_some_and(|dir| dir.join(MACHINE_ID).is_file())
+}
+
+pub fn ensure_machine_id(disk: &Path) -> Result<Vec<u8>> {
+    let dir = disk
+        .parent()
+        .ok_or_else(|| anyhow!("guest disk has no directory"))?;
+    let path = dir.join(MACHINE_ID);
+    if let Ok(bytes) = fs::read(&path) {
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+    fs::create_dir_all(dir)?;
+    let bytes = new_machine_id();
+    crate::write_atomic(&path, &bytes)?;
+    Ok(bytes)
+}
+
+pub fn machine_key_for_disk(disk: &Path) -> Option<String> {
+    let dir = disk.parent()?;
+    if dir.parent().and_then(|p| p.file_name()) != Some(std::ffi::OsStr::new("machines")) {
+        return None;
+    }
+    Some(ensure_machine_key(dir))
+}
+
+fn ensure_machine_key(dir: &Path) -> String {
+    let path = dir.join(MACHINE_KEY);
+    if let Ok(text) = fs::read_to_string(&path) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty()
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        {
+            return trimmed.to_string();
+        }
+    }
+    let key = random_code(16);
+    let _ = crate::write_atomic(&path, format!("{key}\n").as_bytes());
+    key
+}
+
+/// Binary plist representation accepted by `VZGenericMachineIdentifier(dataRepresentation:)`.
+pub fn new_machine_id() -> Vec<u8> {
+    const PREFIX: [u8; 19] = [
+        0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd1, 0x01, 0x02, 0x54, 0x55, 0x55, 0x49,
+        0x44, 0x4f, 0x10, 0x10,
+    ];
+    const SUFFIX: [u8; 35] = [
+        0x08, 0x0b, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x23,
+    ];
+    let mut uuid = random_bytes(16);
+    uuid[6] = (uuid[6] & 0x0f) | 0x40;
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    let mut out = Vec::with_capacity(PREFIX.len() + 16 + SUFFIX.len());
+    out.extend_from_slice(&PREFIX);
+    out.extend_from_slice(&uuid);
+    out.extend_from_slice(&SUFFIX);
+    out
+}
+
+pub fn list_machines(support: &Path) -> Vec<MachineEntry> {
+    let root = support.join("machines");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if machine_name(&name).is_err() {
+            continue;
+        }
+        let dir = root.join(&name);
+        let disk = dir.join(DISK);
+        if disk.is_file() {
+            let key = ensure_machine_key(&dir);
+            let paused = pause::is_paused(&disk);
+            let preview = pause::preview_path(&disk);
+            found.push(MachineEntry {
+                name,
+                disk: disk.display().to_string(),
+                key,
+                paused,
+                preview,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
+}
+
 fn snapshot_ready(dir: &Path) -> Result<bool> {
     let ready = dir.join(READY);
     let disk = dir.join(DISK);
@@ -199,22 +325,13 @@ fn installed(disk: &Path) -> Result<()> {
 }
 
 fn atomic(dest: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
-    let tmp = dest.with_extension("partial");
+    let tmp = crate::partial_path(dest);
     if tmp.exists() {
         fs::remove_file(&tmp)?;
     }
     write(&tmp)?;
     fs::rename(&tmp, dest)?;
     Ok(())
-}
-
-fn write_ready(dest: &Path) -> Result<()> {
-    atomic(dest, |tmp| {
-        let mut file = File::create(tmp)?;
-        file.write_all(b"ssh-ok\n")?;
-        file.sync_all()?;
-        Ok(())
-    })
 }
 
 fn place(src: &Path, dest: &Path) -> Result<()> {
@@ -234,22 +351,30 @@ pub fn suggest_name() -> String {
     format!("{FIRST} {}", random_code(4))
 }
 
-fn random_code(len: usize) -> String {
+fn random_bytes(len: usize) -> Vec<u8> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
     let mut bytes = vec![0u8; len];
     let got = File::open("/dev/urandom")
         .and_then(|mut file| file.read_exact(&mut bytes))
         .is_ok();
     if !got {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
         let tick = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = (tick >> (i * 8)) as u8;
+            *byte = (tick.rotate_right((i * 7) as u32)) as u8;
         }
     }
-    const ABC: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     bytes
+}
+
+fn random_code(len: usize) -> String {
+    const ABC: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    random_bytes(len)
         .into_iter()
         .map(|byte| ABC[byte as usize % ABC.len()] as char)
         .collect()
@@ -295,50 +420,13 @@ fn next_name(machines: &Path) -> Result<String> {
 }
 
 fn copy_sparse(src: &Path, dest: &Path) -> Result<()> {
-    if try_clone(src, dest).is_ok() {
+    if clonefile_copy(src, dest).is_ok() {
         return Ok(());
     }
     let _ = fs::remove_file(dest);
     copy_holes(src, dest)
 }
 
-fn try_clone(src: &Path, dest: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        ficlone(src, dest)
-    }
-    #[cfg(target_os = "macos")]
-    {
-        clonefile_copy(src, dest)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = (src, dest);
-        bail!("this system has no clone")
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn ficlone(src: &Path, dest: &Path) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-    let input = File::open(src)?;
-    let output = OpenOptions::new().write(true).create_new(true).open(dest)?;
-    // FICLONE = _IOW(0x94, 9, int)
-    const FICLONE: u64 = 0x4004_9409;
-    extern "C" {
-        fn ioctl(fd: i32, request: u64, ...) -> i32;
-    }
-    let rc = unsafe { ioctl(output.as_raw_fd(), FICLONE, input.as_raw_fd()) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        drop(output);
-        let _ = fs::remove_file(dest);
-        bail!("reflink: {err}");
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 fn clonefile_copy(src: &Path, dest: &Path) -> Result<()> {
     use std::ffi::CString;
     use std::os::raw::c_char;
@@ -357,45 +445,49 @@ fn clonefile_copy(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copy only allocated extents. An 8 GiB guest disk is mostly holes.
+/// Copy only non-zero blocks inside allocated extents. An 8 GiB guest disk is mostly holes.
 fn copy_holes(src: &Path, dest: &Path) -> Result<()> {
     let mut input = File::open(src)?;
     let len = input.metadata()?.len();
-    if !holes_supported(&input)? {
-        return copy_skip_zeros(&mut input, dest, len);
-    }
+    let use_seek = holes_supported(&input)?;
     let mut output = File::create(dest)?;
     output.set_len(len)?;
     let mut offset = 0u64;
     let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let data = match seek_kind(&input, offset, SEEK_DATA) {
-            Ok(at) if at < len => at,
-            Ok(_) => break,
-            Err(err) if err.raw_os_error() == Some(ENXIO) => break,
-            Err(err) => return Err(err.into()),
-        };
-        let hole = match seek_kind(&input, data, SEEK_HOLE) {
-            Ok(at) => at.min(len),
-            Err(err) if err.raw_os_error() == Some(ENXIO) => len,
-            Err(err) => return Err(err.into()),
+    while offset < len {
+        let (data, hole) = if use_seek {
+            let data = match seek_kind(&input, offset, SEEK_DATA) {
+                Ok(at) if at < len => at,
+                Ok(_) => break,
+                Err(err) if err.raw_os_error() == Some(ENXIO) => break,
+                Err(err) => return Err(err.into()),
+            };
+            let hole = match seek_kind(&input, data, SEEK_HOLE) {
+                Ok(at) => at.min(len),
+                Err(err) if err.raw_os_error() == Some(ENXIO) => len,
+                Err(err) => return Err(err.into()),
+            };
+            (data, hole)
+        } else {
+            (0, len)
         };
         input.seek(SeekFrom::Start(data))?;
-        output.seek(SeekFrom::Start(data))?;
-        let mut left = hole - data;
-        while left > 0 {
-            let want = left.min(buf.len() as u64) as usize;
+        let mut at = data;
+        while at < hole {
+            let want = (hole - at).min(buf.len() as u64) as usize;
             let n = input.read(&mut buf[..want])?;
             if n == 0 {
                 bail!("short read copying {}", src.display());
             }
-            output.write_all(&buf[..n])?;
-            left -= n as u64;
+            for (idx, chunk) in buf[..n].chunks(4096).enumerate() {
+                if chunk.iter().any(|&b| b != 0) {
+                    output.seek(SeekFrom::Start(at + (idx * 4096) as u64))?;
+                    output.write_all(chunk)?;
+                }
+            }
+            at += n as u64;
         }
         offset = hole;
-        if offset >= len {
-            break;
-        }
     }
     output.sync_all()?;
     Ok(())
@@ -410,34 +502,13 @@ fn holes_supported(file: &File) -> Result<bool> {
     }
 }
 
-fn copy_skip_zeros(input: &mut File, dest: &Path, len: u64) -> Result<()> {
-    input.seek(SeekFrom::Start(0))?;
-    let mut output = File::create(dest)?;
-    output.set_len(len)?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut offset = 0u64;
-    while offset < len {
-        let want = ((len - offset) as usize).min(buf.len());
-        let n = input.read(&mut buf[..want])?;
-        if n == 0 {
-            break;
-        }
-        if buf[..n].iter().any(|byte| *byte != 0) {
-            output.seek(SeekFrom::Start(offset))?;
-            output.write_all(&buf[..n])?;
-        }
-        offset += n as u64;
-    }
-    output.sync_all()?;
-    Ok(())
-}
-
 fn seek_kind(file: &File, offset: u64, kind: i32) -> io::Result<u64> {
     use std::os::unix::io::AsRawFd;
     extern "C" {
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     }
-    let rc = unsafe { lseek(file.as_raw_fd(), offset as i64, kind) };
+    let off = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
+    let rc = unsafe { lseek(file.as_raw_fd(), off, kind) };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {
@@ -448,118 +519,158 @@ fn seek_kind(file: &File, offset: u64, kind: i32) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
     use std::os::unix::fs::MetadataExt;
     use std::time::{Duration, Instant};
 
     #[test]
-    fn a_finished_install_snapshots_once_and_clones_fast() {
+    fn copy_holes_preserves_data_extents_and_holes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vmm-holes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let src = dir.join("src.img");
+        let dst = dir.join("dst.img");
+        let mut f = File::create(&src)?;
+        f.set_len(128 * 1024 * 1024)?;
+        f.seek(SeekFrom::Start(510))?;
+        f.write_all(&[0x55, 0xaa])?;
+        f.seek(SeekFrom::Start(64 * 1024 * 1024))?;
+        f.write_all(b"EXTENT-TWO")?;
+        f.sync_all()?;
+        drop(f);
+        copy_holes(&src, &dst)?;
+        assert_eq!(dst.metadata()?.len(), 128 * 1024 * 1024);
+        assert!(dst.metadata()?.blocks() < 256);
+        let mut check = File::open(&dst)?;
+        let mut mbr = [0u8; 2];
+        check.seek(SeekFrom::Start(510))?;
+        check.read_exact(&mut mbr)?;
+        assert_eq!(&mbr, &[0x55, 0xaa]);
+        let mut two = [0u8; 10];
+        check.seek(SeekFrom::Start(64 * 1024 * 1024))?;
+        check.read_exact(&mut two)?;
+        assert_eq!(&two, b"EXTENT-TWO");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_finished_install_snapshots_once_and_clones_fast() -> Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "vmm-snap-{}-{}",
             std::process::id(),
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("cache")).unwrap();
+        fs::create_dir_all(dir.join("cache"))?;
         fs::write(
             dir.join("cache").join(preseed::EXAMPLE),
             "#_preseed_V1\nd-i debian-installer/locale string en_US.UTF-8\n",
-        )
-        .unwrap();
-        fs::create_dir_all(dir.join("ssh")).unwrap();
+        )?;
+        fs::create_dir_all(dir.join("ssh"))?;
         fs::write(
             dir.join("ssh").join("authorized_keys"),
             b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyForTheInstaller\n",
-        )
-        .unwrap();
+        )?;
         let iso = dir.join("cache").join("debian.iso");
-        fs::write(&iso, b"iso").unwrap();
-        let prepared = preseed::prepare(&iso, &dir).unwrap().0;
-        assert!(save(&dir)
-            .unwrap_err()
-            .to_string()
-            .contains("install is not finished"));
-        assert!(clone_machine(&dir, None)
-            .unwrap_err()
-            .to_string()
-            .contains("no Debian snapshot"));
+        fs::write(&iso, b"iso")?;
+        let prepared = preseed::prepare(&iso, &dir)?.0;
+        let Err(err) = save(&dir) else {
+            bail!("expected unfinished install error");
+        };
+        assert!(err.to_string().contains("install is not finished"));
+        let Err(err) = clone_machine(&dir, None) else {
+            bail!("expected missing snapshot error");
+        };
+        assert!(err.to_string().contains("no Debian snapshot"));
 
-        mark_installed(&prepared.disk);
-        fs::write(prepared.disk.parent().unwrap().join(NVRAM), b"efi-vars").unwrap();
-        fs::write(prepared.disk.parent().unwrap().join(MACHINE_ID), b"machine").unwrap();
-        assert!(save(&dir)
-            .unwrap_err()
-            .to_string()
-            .contains("SSH has not logged in"));
-        ssh::record_login(&dir.join("ssh")).unwrap();
+        mark_installed(&prepared.disk)?;
+        let snap_dir = prepared
+            .disk
+            .parent()
+            .ok_or_else(|| anyhow!("missing parent"))?;
+        fs::write(snap_dir.join(NVRAM), b"efi-vars")?;
+        fs::write(snap_dir.join(MACHINE_ID), b"machine")?;
+        let Err(err) = save(&dir) else {
+            bail!("expected ssh login error");
+        };
+        assert!(err.to_string().contains("SSH has not logged in"));
+        ssh::record_login(&dir.join("ssh"))?;
 
-        let saved = save(&dir).unwrap();
+        let saved = save(&dir)?;
         assert_eq!(saved.disk, prepared.disk);
-        assert_eq!(saved.disk.metadata().unwrap().len(), GUEST);
-        assert!(saved.disk.metadata().unwrap().blocks() < 256);
-        assert_eq!(fs::read(saved.dir.join(NVRAM)).unwrap(), b"efi-vars");
-        assert_eq!(fs::read(saved.dir.join(MACHINE_ID)).unwrap(), b"machine");
-        assert!(fs::read_to_string(saved.dir.join(READY))
-            .unwrap()
-            .starts_with("ssh-ok"));
+        assert_eq!(saved.disk.metadata()?.len(), GUEST);
+        assert!(saved.disk.metadata()?.blocks() < 256);
+        assert_eq!(fs::read(saved.dir.join(NVRAM))?, b"efi-vars");
+        assert_eq!(fs::read(saved.dir.join(MACHINE_ID))?, b"machine");
+        assert!(fs::read_to_string(saved.dir.join(READY))?.starts_with("ssh-ok"));
         // A second save keeps the disk the installer wrote. It is not a second copy.
-        let mut live = OpenOptions::new().write(true).open(&saved.disk).unwrap();
-        live.seek(SeekFrom::Start(600)).unwrap();
-        live.write_all(b"CANARY").unwrap();
+        let mut live = OpenOptions::new().write(true).open(&saved.disk)?;
+        live.seek(SeekFrom::Start(600))?;
+        live.write_all(b"CANARY")?;
         drop(live);
-        let again = save(&dir).unwrap();
+        let again = save(&dir)?;
         let mut buf = [0u8; 6];
-        let mut frozen = File::open(&again.disk).unwrap();
-        frozen.seek(SeekFrom::Start(600)).unwrap();
-        frozen.read_exact(&mut buf).unwrap();
+        let mut frozen = File::open(&again.disk)?;
+        frozen.seek(SeekFrom::Start(600))?;
+        frozen.read_exact(&mut buf)?;
         assert_eq!(&buf, b"CANARY");
-        assert_eq!(fs::read(again.dir.join(NVRAM)).unwrap(), b"efi-vars");
+        assert_eq!(fs::read(again.dir.join(NVRAM))?, b"efi-vars");
 
         let started = Instant::now();
-        let cloned = clone_machine(&dir, None).unwrap();
+        let cloned = clone_machine(&dir, None)?;
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "clone took {:?}",
             started.elapsed()
         );
         assert_eq!(cloned.disk, dir.join("machines/debian-2").join(DISK));
-        assert_eq!(cloned.disk.metadata().unwrap().len(), GUEST);
-        assert!(cloned.disk.metadata().unwrap().blocks() < 256);
-        assert_eq!(fs::read(cloned.dir.join(NVRAM)).unwrap(), b"efi-vars");
-        assert_eq!(fs::read(cloned.dir.join(MACHINE_ID)).unwrap(), b"machine");
+        assert_eq!(cloned.disk.metadata()?.len(), GUEST);
+        assert!(cloned.disk.metadata()?.blocks() < 256);
+        assert_eq!(fs::read(cloned.dir.join(NVRAM))?, b"efi-vars");
+        let cloned_mid = fs::read(cloned.dir.join(MACHINE_ID))?;
+        assert_eq!(cloned_mid.len(), 70);
+        assert!(cloned_mid.starts_with(b"bplist00"));
+        assert_ne!(cloned_mid, b"machine");
         let mut cloned_buf = [0u8; 6];
-        let mut cloned_disk = File::open(&cloned.disk).unwrap();
-        cloned_disk.seek(SeekFrom::Start(600)).unwrap();
-        cloned_disk.read_exact(&mut cloned_buf).unwrap();
+        let mut cloned_disk = File::open(&cloned.disk)?;
+        cloned_disk.seek(SeekFrom::Start(600))?;
+        cloned_disk.read_exact(&mut cloned_buf)?;
         assert_eq!(&cloned_buf, b"CANARY");
 
-        let named = clone_machine(&dir, Some("lab")).unwrap();
+        let named = clone_machine(&dir, Some("lab"))?;
         assert_eq!(named.dir, dir.join("machines/lab"));
+        assert_ne!(fs::read(named.dir.join(MACHINE_ID))?, cloned_mid);
+        assert_ne!(
+            machine_key_for_disk(&named.disk),
+            machine_key_for_disk(&cloned.disk)
+        );
         assert!(clone_machine(&dir, Some("lab")).is_err());
         assert!(clone_machine(&dir, Some("../x")).is_err());
         assert!(clone_machine(&dir, Some("")).is_err());
         assert!(clone_machine(&dir, Some("debian")).is_err());
-        let pretty = clone_machine(&dir, Some("My Debian")).unwrap();
+        let pretty = clone_machine(&dir, Some("My Debian"))?;
         assert_eq!(pretty.dir, dir.join("machines/My Debian"));
-        assert!(clone_machine(&dir, Some("My Debian"))
-            .unwrap_err()
-            .to_string()
-            .contains("already exists"));
+        let Err(err) = clone_machine(&dir, Some("My Debian")) else {
+            bail!("expected duplicate name error");
+        };
+        assert!(err.to_string().contains("already exists"));
         assert!(clone_machine(&dir, Some("a/b")).is_err());
         assert!(clone_machine(&dir, Some(".hidden")).is_err());
 
-        let renamed = rename_machine(&dir, &pretty.disk, "Other Debian").unwrap();
+        let renamed = rename_machine(&dir, &pretty.disk, "Other Debian")?;
         assert_eq!(renamed.dir, dir.join("machines/Other Debian"));
         assert_eq!(renamed.disk, dir.join("machines/Other Debian").join(DISK));
         assert!(!pretty.dir.exists());
-        assert_eq!(fs::read(renamed.dir.join(NVRAM)).unwrap(), b"efi-vars");
-        let same = rename_machine(&dir, &renamed.disk, "Other Debian").unwrap();
+        assert_eq!(fs::read(renamed.dir.join(NVRAM))?, b"efi-vars");
+        let same = rename_machine(&dir, &renamed.disk, "Other Debian")?;
         assert_eq!(same.dir, renamed.dir);
         assert!(rename_machine(&dir, &renamed.disk, "lab").is_err());
         assert!(rename_machine(&dir, &renamed.disk, "debian").is_err());
         assert!(rename_machine(&dir, &renamed.disk, "../x").is_err());
         assert!(rename_machine(&dir, &dir.join("snapshots/debian").join(DISK), "nope").is_err());
 
-        let removed = delete_machine(&dir, &renamed.disk).unwrap();
+        let removed = delete_machine(&dir, &renamed.disk)?;
         assert_eq!(removed.dir, renamed.dir);
         assert!(!renamed.dir.exists());
         assert!(delete_machine(&dir, &renamed.disk).is_err());
@@ -567,42 +678,50 @@ mod tests {
         assert!(dir.join("machines/lab").exists());
 
         // Deleting the snapshot removes the disk the installer wrote. There is no second copy to restore.
-        fs::remove_dir_all(dir.join(SNAPSHOT)).unwrap();
-        assert!(save(&dir)
-            .unwrap_err()
-            .to_string()
-            .contains("guest disk is missing"));
+        fs::remove_dir_all(dir.join(SNAPSHOT))?;
+        let Err(err) = save(&dir) else {
+            bail!("expected missing guest disk error");
+        };
+        assert!(err.to_string().contains("guest disk is missing"));
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
-    fn a_display_name_keeps_its_spaces() {
-        assert_eq!(folder_name("  Other   Debian ").unwrap(), "Other   Debian");
-        assert_eq!(folder_name("My-Debian").unwrap(), "My-Debian");
-        assert_eq!(folder_name("My Debian").unwrap(), "My Debian");
-        assert!(folder_name("debian")
-            .unwrap_err()
-            .to_string()
-            .contains("snapshot name"));
-        assert_eq!(folder_name("Debian").unwrap(), "Debian");
+    fn a_display_name_keeps_its_spaces() -> Result<()> {
+        assert_eq!(folder_name("  Other   Debian ")?, "Other   Debian");
+        assert_eq!(folder_name("My-Debian")?, "My-Debian");
+        assert_eq!(folder_name("My Debian")?, "My Debian");
+        let Err(err) = folder_name("debian") else {
+            bail!("expected reserved snapshot name error");
+        };
+        assert!(err.to_string().contains("snapshot name"));
+        assert_eq!(folder_name("Debian")?, "Debian");
         assert!(folder_name("a/b").is_err());
-        assert!(folder_name(" ").unwrap_err().to_string().contains("empty"));
+        let Err(err) = folder_name(" ") else {
+            bail!("expected empty name error");
+        };
+        assert!(err.to_string().contains("empty"));
         assert!(folder_name(".hidden").is_err());
         assert!(folder_name(&"n".repeat(65)).is_err());
-        assert_eq!(folder_name(&"n".repeat(64)).unwrap().len(), 64);
+        assert_eq!(folder_name(&"n".repeat(64))?.len(), 64);
         let suggested = suggest_name();
-        let code = suggested.strip_prefix("My Debian ").unwrap();
+        let code = suggested
+            .strip_prefix("My Debian ")
+            .ok_or_else(|| anyhow!("unexpected prefix"))?;
         assert_eq!(code.len(), 4);
         assert!(code
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
         assert!(folder_name(&suggested).is_ok());
+        Ok(())
     }
 
-    fn mark_installed(disk: &Path) {
-        let mut file = OpenOptions::new().write(true).open(disk).unwrap();
-        file.seek(SeekFrom::Start(510)).unwrap();
-        file.write_all(&[0x55, 0xaa]).unwrap();
-        file.sync_all().unwrap();
+    fn mark_installed(disk: &Path) -> Result<()> {
+        let mut file = OpenOptions::new().write(true).open(disk)?;
+        file.seek(SeekFrom::Start(510))?;
+        file.write_all(&[0x55, 0xaa])?;
+        file.sync_all()?;
+        Ok(())
     }
 }
