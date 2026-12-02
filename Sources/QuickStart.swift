@@ -155,10 +155,16 @@ final class Wizard: ObservableObject {
     @Published var diskPath: String?
     @Published var cancelled = false
     @Published var downloading = false
-    @Published var phase: WizardPhase = .idle
-    @Published private(set) var machine: VZVirtualMachine?
+    @Published var phase: WizardPhase = .idle {
+        didSet { syncInstallerWindow() }
+    }
+    @Published private(set) var machine: VZVirtualMachine? {
+        didSet { syncInstallerWindow() }
+    }
     let thumbnailMirror = InstallerMirrorModel()
-    @Published private(set) var installerRaiseToken = 0
+    @Published private(set) var installerRaiseToken = 0 {
+        didSet { syncInstallerWindow() }
+    }
     @Published var showInstallerWindow = false {
         didSet {
             if showInstallerWindow && !oldValue {
@@ -169,9 +175,31 @@ final class Wizard: ObservableObject {
             } else if !showInstallerWindow {
                 thumbnailMirror.image = nil
             }
+            syncInstallerWindow()
         }
     }
     @Published var finishedToLibrary = false
+    lazy var installerCoordinator = InstallerPreviewPanel.Coordinator(wizard: self)
+
+    private var openMainWindow: (() -> Void)?
+    private var openQuickStartWindow: (() -> Void)?
+    private var dismissQuickStartWindow: (() -> Void)?
+    private weak var lastQuickStartWindow: NSWindow?
+    private var didPresentLibrary = false
+
+    func bindSceneActions(
+        openMain: @escaping () -> Void,
+        openQuickStart: @escaping () -> Void,
+        dismissQuickStart: @escaping () -> Void
+    ) {
+        openMainWindow = openMain
+        openQuickStartWindow = openQuickStart
+        dismissQuickStartWindow = dismissQuickStart
+    }
+
+    private func syncInstallerWindow() {
+        installerCoordinator.scheduleSync(wizard: self, host: installerCoordinator.hostView)
+    }
 
     func openInstallerWindow() {
         guard phase != .failed else {
@@ -182,6 +210,63 @@ final class Wizard: ObservableObject {
             showInstallerWindow = true
         } else {
             installerRaiseToken += 1
+        }
+    }
+
+    fileprivate func closeQuickStartForInstaller(anchor: NSWindow?) {
+        if let anchor, AppWindow.isQuickStart(anchor) {
+            lastQuickStartWindow = anchor
+        } else if let current = NSApp.windows.first(where: { AppWindow.isQuickStart($0) && $0.isVisible }) {
+            lastQuickStartWindow = current
+        }
+        dismissQuickStartWindow?()
+        if let anchor, AppWindow.isQuickStart(anchor), anchor.isVisible {
+            anchor.close()
+        }
+        AppWindow.closeQuickStart()
+    }
+
+    func reopenQuickStartWindow() {
+        let candidate = lastQuickStartWindow
+            ?? installerCoordinator.hostView?.window
+            ?? NSApp.windows.last(where: { AppWindow.isQuickStart($0) })
+        if let existing = candidate {
+            guard !existing.isVisible else { return }
+            let visibleAppWindows = (NSWindow.windowNumbers(options: []) ?? [])
+                .compactMap { NSApp.window(withWindowNumber: $0.intValue) }
+                .filter { $0 !== existing && $0.isVisible && !$0.isMiniaturized }
+            if NSApp.isActive, visibleAppWindows.isEmpty {
+                openQuickStartWindow?()
+                if !existing.isVisible {
+                    existing.makeKeyAndOrderFront(nil)
+                }
+            } else if let front = visibleAppWindows.first, front.windowNumber > 0 {
+                existing.order(.below, relativeTo: front.windowNumber)
+            } else {
+                existing.orderBack(nil)
+            }
+        } else {
+            openQuickStartWindow?()
+        }
+    }
+
+    func presentLibraryAndCloseWizard() {
+        guard !didPresentLibrary else { return }
+        didPresentLibrary = true
+        let hasMainScene = openMainWindow != nil || NSApp.windows.contains(where: { AppWindow.isMain($0) })
+        if hasMainScene {
+            LibraryModel.noteWizardAsk()
+            NotificationCenter.default.post(name: .libraryDidChange, object: "name")
+            if let window = NSApp.windows.first(where: { AppWindow.isMain($0) }) {
+                window.makeKeyAndOrderFront(nil)
+            } else {
+                openMainWindow?()
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.showInstallerWindow = false
+            self?.dismissQuickStartWindow?()
+            AppWindow.closeQuickStart()
         }
     }
 
@@ -239,6 +324,7 @@ final class Wizard: ObservableObject {
         readyPath = nil
         diskPath = nil
         finishedToLibrary = false
+        didPresentLibrary = false
         rebuildingThisRun = rebuild
         passedRebuild = rebuild
         rebuild = false
@@ -405,11 +491,11 @@ final class Wizard: ObservableObject {
         applyState("partition", state: "done")
         applyState("ssh", state: "done")
         applyState("snapshot", state: "done")
-        showInstallerWindow = false
         phase = .done
         error = nil
         headline = "Debian is installed and shut down. A snapshot is saved for new machines."
         finishedToLibrary = true
+        presentLibraryAndCloseWizard()
     }
 
     private func bootInstaller(iso: String, disk: String) {
@@ -558,7 +644,6 @@ final class Wizard: ObservableObject {
         probingSSH = false
         GuestSSH.stop()
         phase = .savingSnapshot
-        showInstallerWindow = false
         error = nil
         applyState("partition", state: "done")
         applyState("ssh", state: "done")
@@ -638,6 +723,7 @@ final class Wizard: ObservableObject {
         phase = .idle
         showInstallerWindow = false
         finishedToLibrary = false
+        didPresentLibrary = false
         rebuildingThisRun = false
         sshBoots = 0
     }
@@ -661,11 +747,15 @@ final class Wizard: ObservableObject {
     }
 
     private func failStep(_ id: String, _ message: String, headline: String) {
+        let wasShowingInstaller = showInstallerWindow
         showInstallerWindow = false
         error = message
         self.headline = headline
         phase = .failed
         applyState(id, state: "fail")
+        if wasShowingInstaller {
+            reopenQuickStartWindow()
+        }
     }
 
     private func failCurrent() {
@@ -1167,22 +1257,27 @@ struct InstallerPreviewPanel: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
+        context.coordinator.hostView = view
         context.coordinator.scheduleSync(wizard: wizard, host: view)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
         context.coordinator.scheduleSync(wizard: wizard, host: nsView)
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.close()
+        if coordinator.hostView === nsView {
+            coordinator.hostView = nil
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(wizard: wizard) }
+    func makeCoordinator() -> Coordinator { wizard.installerCoordinator }
 
     final class Coordinator: NSObject, NSWindowDelegate {
-        let wizard: Wizard
+        weak var wizard: Wizard?
+        weak var hostView: NSView?
         var window: NSWindow?
         var previewView: InstallerVMView?
         private var appliedRaiseToken = 0
@@ -1196,25 +1291,34 @@ struct InstallerPreviewPanel: NSViewRepresentable {
             mirrorTimer?.invalidate()
         }
 
-        func scheduleSync(wizard: Wizard, host: NSView) {
-            DispatchQueue.main.async { [weak self, weak host] in
-                self?.sync(wizard: wizard, host: host)
+        func scheduleSync(wizard: Wizard, host: NSView?) {
+            DispatchQueue.main.async { [weak self, weak wizard, weak host] in
+                guard let self, let wizard else { return }
+                self.sync(wizard: wizard, host: host ?? self.hostView)
             }
         }
 
         func sync(wizard: Wizard, host: NSView?) {
-            guard wizard.showInstallerWindow, let vm = wizard.machine else {
+            guard wizard.showInstallerWindow else {
                 close()
                 return
             }
-            let created = window == nil
-            let preview = ensureWindow(host: host)
-            preview.targetMachine = vm
-            startMirroring()
-            if !created && appliedRaiseToken != wizard.installerRaiseToken {
-                raiseAboveQuickStart(host: host)
+            if let vm = wizard.machine {
+                let created = window == nil
+                let preview = ensureWindow(host: host)
+                preview.targetMachine = vm
+                startMirroring()
+                if !created && appliedRaiseToken != wizard.installerRaiseToken {
+                    raiseAboveQuickStart(host: host)
+                }
+                appliedRaiseToken = wizard.installerRaiseToken
+            } else if wizard.phase == .savingSnapshot {
+                mirrorTimer?.invalidate()
+                mirrorTimer = nil
+                previewView?.detach()
+            } else {
+                close()
             }
-            appliedRaiseToken = wizard.installerRaiseToken
         }
 
         @discardableResult
@@ -1244,23 +1348,15 @@ struct InstallerPreviewPanel: NSViewRepresentable {
             window.delegate = self
 
             let anchor = anchorWindow(host: host)
-            if let anchor {
-                var origin = anchor.frame.origin
-                origin.x += anchor.frame.width + 16
-                if let visible = (anchor.screen ?? NSScreen.main)?.visibleFrame {
-                    if origin.x + window.frame.width > visible.maxX {
-                        origin.x = max(visible.minX, visible.maxX - window.frame.width)
-                    }
-                    if origin.y + window.frame.height > visible.maxY {
-                        origin.y = visible.maxY - window.frame.height
-                    }
-                    if origin.y < visible.minY { origin.y = visible.minY }
-                }
-                window.setFrameOrigin(origin)
+            if let visible = (anchor?.screen ?? NSScreen.main)?.visibleFrame {
+                let x = max(visible.minX, round(visible.minX + (visible.width - window.frame.width) / 2))
+                let y = max(visible.minY, round(visible.minY + (visible.height - window.frame.height) / 2))
+                window.setFrameOrigin(NSPoint(x: x, y: y))
             }
             self.previewView = preview
             self.window = window
             raiseAboveQuickStart(host: host)
+            wizard?.closeQuickStartForInstaller(anchor: anchor)
             return preview
         }
 
@@ -1283,6 +1379,9 @@ struct InstallerPreviewPanel: NSViewRepresentable {
                 window.order(.below, relativeTo: frontAppWindow.windowNumber)
             } else {
                 window.orderBack(nil)
+            }
+            if anchor != nil {
+                wizard?.closeQuickStartForInstaller(anchor: anchor)
             }
         }
 
@@ -1308,7 +1407,7 @@ struct InstallerPreviewPanel: NSViewRepresentable {
                   let shot = scanoutThumbnailImage(from: previewView, targetSize: Guest.thumbnail) else {
                 return
             }
-            wizard.thumbnailMirror.image = shot
+            wizard?.thumbnailMirror.image = shot
         }
 
         func close() {
@@ -1330,7 +1429,14 @@ struct InstallerPreviewPanel: NSViewRepresentable {
             previewView = nil
             window = nil
             DispatchQueue.main.async { [weak wizard] in
-                wizard?.showInstallerWindow = false
+                guard let wizard else { return }
+                let reopenQuickStart = wizard.showInstallerWindow
+                    && wizard.isActive
+                    && wizard.phase != .savingSnapshot
+                wizard.showInstallerWindow = false
+                if reopenQuickStart {
+                    wizard.reopenQuickStartWindow()
+                }
             }
         }
 
@@ -1382,14 +1488,22 @@ private struct FitWindowHeight: NSViewRepresentable {
 struct QuickStart: View {
     @ObservedObject var wizard: Wizard
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         page
             .background { InstallerPreviewPanel(wizard: wizard) }
             .background { FitWindowHeight() }
-            .onAppear { wizard.start() }
+            .onAppear {
+                wizard.bindSceneActions(
+                    openMain: { openWindow(id: "main") },
+                    openQuickStart: { openWindow(id: "quick-start") },
+                    dismissQuickStart: { dismissWindow(id: "quick-start") }
+                )
+                wizard.start()
+            }
             .onChange(of: wizard.finishedToLibrary) { _, finished in
-                if finished { showLibrary() }
+                if finished { wizard.presentLibraryAndCloseWizard() }
             }
     }
 
@@ -1551,17 +1665,6 @@ struct QuickStart: View {
             .accessibilityLabel("Installer")
             .accessibilityHint("Opens a resizable preview at the original size")
         }
-    }
-
-    private func showLibrary() {
-        LibraryModel.noteWizardAsk()
-        NotificationCenter.default.post(name: .libraryDidChange, object: "name")
-        if let window = NSApp.windows.first(where: { AppWindow.isMain($0) }) {
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            openWindow(id: "main")
-        }
-        AppWindow.closeQuickStart()
     }
 
     private func icon(_ state: String) -> String {

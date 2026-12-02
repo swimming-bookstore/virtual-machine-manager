@@ -550,6 +550,9 @@ struct DemoRecorder {
                     if mainWin == nil {
                         mainWin = mw
                         timeline.mainAppeared = recorder.elapsedSeconds
+                        if timeline.installerClosed == 0 {
+                            timeline.installerClosed = timeline.mainAppeared
+                        }
                         log("Virtual Machine Manager appeared at t=\(String(format: "%.2f", timeline.mainAppeared))s; centering...")
                         let targetW = min(CGFloat(1080), canvas.width - 36)
                         let targetH = min(CGFloat(680), canvas.height - 30)

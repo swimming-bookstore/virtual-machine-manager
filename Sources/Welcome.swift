@@ -348,6 +348,11 @@ struct Welcome: View {
             DeleteMachine(library: library)
         }
         .onAppear {
+            wizard.bindSceneActions(
+                openMain: { openWindow(id: "main") },
+                openQuickStart: { openWindow(id: "quick-start") },
+                dismissQuickStart: { dismissWindow(id: "quick-start") }
+            )
             library.offerFirstName()
             if !wizard.isActive {
                 AppWindow.closeQuickStart()

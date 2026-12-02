@@ -128,6 +128,32 @@ func findPostInstallBootStart(asset: AVURLAsset, from startSec: Double, to endSe
     return endSec
 }
 
+func findExactInstallerClose(asset: AVURLAsset, around approxClose: Double, floorSec: Double) async -> Double {
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.requestedTimeToleranceBefore = .zero
+    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.03, preferredTimescale: 600)
+
+    let start = max(floorSec, approxClose - 1.2)
+    var lastDark = start
+    var sec = start
+    while sec <= approxClose + 0.1 {
+        if let (cg, actual) = try? await gen.image(at: CMTime(seconds: sec, preferredTimescale: 600)) {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            if let c = rep.colorAt(x: cg.width / 2, y: Int(Double(cg.height) * 0.72))?.usingColorSpace(.sRGB) {
+                let luma = (c.redComponent + c.greenComponent + c.blueComponent) / 3.0 * 255.0
+                if luma < 200 {
+                    lastDark = CMTimeGetSeconds(actual)
+                } else if lastDark > start {
+                    break
+                }
+            }
+        }
+        sec += 1.0 / 30.0
+    }
+    return lastDark
+}
+
 func sampleRect(asset: AVURLAsset, at sec: Double) async -> CGRect {
     let gen = AVAssetImageGenerator(asset: asset)
     gen.appliesPreferredTrackTransform = true
@@ -235,10 +261,10 @@ struct PolishVideo {
         let instCutStart = max(qsCutEnd, tl.installerClicked - 0.05)
         let instCutEnd   = max(instCutStart, tl.installerSettled)
         let instFastStart = instCutEnd + 1.5
-        let instEnd = tl.installerClosed > instFastStart ? tl.installerClosed : (tl.mainAppeared - 0.8)
+        let rawInstEnd = tl.installerClosed > instFastStart ? tl.installerClosed : (tl.mainAppeared - 0.8)
+        let instEnd = await findExactInstallerClose(asset: asset, around: rawInstEnd, floorSec: instFastStart)
         let sshBootStart = await findPostInstallBootStart(asset: asset, from: instFastStart, to: instEnd)
-        let mainCutStart = max(instEnd, tl.mainAppeared - 0.1)
-        let mainCutEnd   = max(mainCutStart, tl.mainSettled)
+        let mainCutEnd   = max(instEnd, tl.mainSettled)
 
         let segments: [Segment] = [
             Segment(start: 0.0,           end: qsCutStart,    speed: 1.0),  // Welcome + click Quick start
@@ -247,8 +273,8 @@ struct PolishVideo {
             Segment(start: instCutStart,  end: instCutEnd,    speed: 0.0),  // Skip Installer spawn/center
             Segment(start: instCutEnd,    end: instFastStart, speed: 1.0),  // Installer opens (real time)
             Segment(start: instFastStart, end: sshBootStart,  speed: 60.0), // 60x time-lapse of Debian installer
-            Segment(start: sshBootStart,  end: mainCutStart,  speed: 1.0),  // 1x normal speed: boot for SSH verify + snapshot
-            Segment(start: mainCutStart,  end: mainCutEnd,    speed: 0.0),  // Skip main window spawn/center
+            Segment(start: sshBootStart,  end: instEnd,       speed: 1.0),  // 1x normal speed: boot for SSH verify
+            Segment(start: instEnd,       end: mainCutEnd,    speed: 0.0),  // Skip post-SSH Quick start flash + main spawn
             Segment(start: mainCutEnd,    end: 99999.0,       speed: 1.0),  // 1x normal speed: Create popup + Play + login + desktop
         ]
 
@@ -307,10 +333,8 @@ struct PolishVideo {
                 cropRect = rectWelcome
             } else if srcSec < instCutStart {
                 cropRect = rectQuickStart
-            } else if srcSec < instEnd {
+            } else if srcSec <= instEnd {
                 cropRect = rectInstaller
-            } else if srcSec < mainCutStart {
-                cropRect = rectQuickStart
             } else {
                 let top = detectTop(pb)
                 if abs(rectMainPopup.minY - rectMainFirstVM.minY) > 10 {
