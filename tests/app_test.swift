@@ -220,9 +220,30 @@ func testWorkerLibraryAndSession() throws {
     try checkEqual(alphaKeyBefore, alphaKeyAfter, "rename preserves stable window key")
     try check(library.session(for: renamedDisk) === alphaSession, "rename preserves live GuestSession")
 
-    // Delete removes the targeted VM even if selection moves before confirmation.
-    library.selected = renamedDisk
+    // Subscribe to detailSlot.objectWillChange like SwiftUI's @ObservedObject and verify channel-forwarded VM deletion.
+    var slotEvents = 0
+    let slotWatcher = library.detailSlot.objectWillChange.sink { _ in slotEvents += 1 }
+    defer { slotWatcher.cancel() }
+
+    // Deleting the currently selected VM delivers updates over GuestSlot's channel without re-entrant crash.
+    library.selected = betaDisk
     library.askDelete(betaDisk)
+    library.confirmDelete()
+    for _ in 0..<40 where library.cloning {
+        pumpMainRunLoop(0.02)
+    }
+    pumpMainRunLoop(0.05)
+    try checkEqual(library.machines.map(\.name), ["Alpha Renamed"])
+    try checkEqual(library.selected, renamedDisk, "deleting selected VM selects remaining VM without crashing")
+    try check(slotEvents > 0, "GuestSlot AsyncStream channel delivered selection update")
+
+    // Also verify deleting a non-selected VM when selection moves before confirmation, and deleting the final VM.
+    guard case .success(let gammaDisk) = Worker.cloneMachine(dir: support, name: "Gamma") else {
+        throw CheckError(description: "failed to clone Gamma")
+    }
+    library.refresh()
+    library.selected = renamedDisk
+    library.askDelete(gammaDisk)
     library.selected = renamedDisk
     library.confirmDelete()
     for _ in 0..<40 where library.cloning {

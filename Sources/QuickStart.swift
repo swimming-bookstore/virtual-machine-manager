@@ -174,6 +174,10 @@ final class Wizard: ObservableObject {
     @Published var finishedToLibrary = false
 
     func openInstallerWindow() {
+        guard phase != .failed else {
+            showInstallerWindow = false
+            return
+        }
         if !showInstallerWindow {
             showInstallerWindow = true
         } else {
@@ -423,6 +427,8 @@ final class Wizard: ObservableObject {
                 preseed: installer.appendingPathComponent("preseed.img"),
                 disk: target
             )
+        } onStarted: { [weak self] in
+            self?.startSSHPolling()
         }
     }
 
@@ -474,6 +480,8 @@ final class Wizard: ObservableObject {
         guard token == vmGeneration else { return }
         switch phase {
         case .installing:
+            sshTimer?.invalidate()
+            sshTimer = nil
             dropMachine()
             if let message {
                 failStep("partition", message, headline: "Installer failed")
@@ -486,6 +494,10 @@ final class Wizard: ObservableObject {
                     "The installer stopped before partitioning the guest disk.",
                     headline: "Installer failed"
                 )
+                return
+            }
+            if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+                saveSnapshot(disk: disk)
                 return
             }
             bootForSSH(disk: disk)
@@ -507,6 +519,11 @@ final class Wizard: ObservableObject {
                     headline: "SSH verification failed"
                 )
             }
+        case .savingSnapshot:
+            dropMachine()
+            if let disk = diskPath {
+                runSnapshotWorker(disk: disk)
+            }
         default:
             break
         }
@@ -521,13 +538,14 @@ final class Wizard: ObservableObject {
     }
 
     private func pollSSH() {
-        guard phase == .verifyingSSH, !probingSSH, let disk = diskPath else { return }
+        guard phase == .installing || phase == .verifyingSSH, !probingSSH, let disk = diskPath else { return }
         probingSSH = true
         let token = vmGeneration
         GuestSSH.probe(beside: URL(fileURLWithPath: disk)) { [weak self] ok in
             guard let self else { return }
             self.probingSSH = false
-            guard self.phase == .verifyingSSH, token == self.vmGeneration else { return }
+            guard self.phase == .installing || self.phase == .verifyingSSH,
+                  token == self.vmGeneration else { return }
             if ok {
                 self.saveSnapshot(disk: disk)
             }
@@ -547,6 +565,22 @@ final class Wizard: ObservableObject {
         applyState("snapshot", state: "now")
         headline = "SSH login succeeded. Saving snapshot."
 
+        guard let running = machine else {
+            runSnapshotWorker(disk: disk)
+            return
+        }
+        if running.canRequestStop, (try? running.requestStop()) != nil {
+            let token = vmGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                guard let self, self.phase == .savingSnapshot, token == self.vmGeneration else { return }
+                self.forceStopForSnapshot(disk: disk)
+            }
+        } else {
+            forceStopForSnapshot(disk: disk)
+        }
+    }
+
+    private func forceStopForSnapshot(disk: String) {
         let running = machine
         dropMachine()
         if let running {
@@ -627,6 +661,7 @@ final class Wizard: ObservableObject {
     }
 
     private func failStep(_ id: String, _ message: String, headline: String) {
+        showInstallerWindow = false
         error = message
         self.headline = headline
         phase = .failed

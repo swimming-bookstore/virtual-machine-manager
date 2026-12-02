@@ -102,6 +102,11 @@ pub fn probe_disk(disk: &Path) -> Result<bool> {
     if logged_in_beside(disk)? {
         return Ok(true);
     }
+    if fs::metadata(disk).is_ok_and(|m| m.len() >= crate::preseed::GUEST)
+        && !crate::disk::is_installed(disk)
+    {
+        return Ok(false);
+    }
     let Some(guest) = disk.parent() else {
         return Ok(false);
     };
@@ -116,8 +121,28 @@ pub fn probe_disk(disk: &Path) -> Result<bool> {
     let port = ssh_port();
     let mac = normalize_mac(&mac_string(disk));
     let mut tried = HashSet::new();
+    let (exact_hosts, bridge_hosts) = priority_hosts(&mac);
+    let mut exact_refused = false;
 
-    for host in priority_hosts(&mac) {
+    for host in exact_hosts {
+        if !tried.insert(host.clone()) {
+            continue;
+        }
+        match check_port(&host, port, Duration::from_millis(250)) {
+            PortState::Open => {
+                if login(&private, &host, port)? {
+                    return record_verified(&guest.join(PROOF), &dir.join(PROOF), &host);
+                }
+            }
+            PortState::Refused => exact_refused = true,
+            PortState::Unreachable => {}
+        }
+    }
+    if exact_refused {
+        return Ok(false);
+    }
+
+    for host in bridge_hosts {
         if tried.insert(host.clone())
             && port_open(&host, port, Duration::from_millis(250))
             && login(&private, &host, port)?
@@ -175,24 +200,25 @@ pub fn mac_string(disk: &Path) -> String {
     mac_from_seed(disk.as_os_str().as_bytes())
 }
 
-fn priority_hosts(want_mac: &str) -> Vec<String> {
-    let mut hosts = Vec::new();
+fn priority_hosts(want_mac: &str) -> (Vec<String>, Vec<String>) {
+    let mut exact = Vec::new();
+    let mut bridge = Vec::new();
     let leases_path = std::env::var("VMM_DHCP_LEASES").unwrap_or_else(|_| DHCP_LEASES.to_string());
     if let Ok(text) = fs::read_to_string(leases_path) {
-        hosts.extend(parse_dhcp_leases(&text, want_mac));
+        exact.extend(parse_dhcp_leases(&text, want_mac));
     }
     let arp = parse_arp(&arp_output());
     for (host, mac, _) in &arp {
         if mac == want_mac {
-            hosts.push(host.clone());
+            exact.push(host.clone());
         }
     }
     for (host, _, on_bridge) in arp {
         if on_bridge {
-            hosts.push(host);
+            bridge.push(host);
         }
     }
-    dedup(hosts)
+    (dedup(exact), dedup(bridge))
 }
 
 fn fallback_hosts() -> Vec<String> {
@@ -238,8 +264,7 @@ fn parse_dhcp_leases(text: &str, want_mac: &str) -> Vec<String> {
                     }
                 }
                 "hw_address" | "identifier" => {
-                    let raw = val.trim().split_once(',').map_or(val.trim(), |(_, m)| m);
-                    if is_hex_mac(raw) && normalize_mac(raw) == want_mac {
+                    if lease_mac(val).as_deref() == Some(want_mac) {
                         mac_ok = true;
                     }
                 }
@@ -314,11 +339,25 @@ fn bridge_subnets(ifconfig: &str) -> Vec<(String, String)> {
     subnets
 }
 
-fn port_open(host: &str, port: u16, timeout: Duration) -> bool {
+enum PortState {
+    Open,
+    Refused,
+    Unreachable,
+}
+
+fn check_port(host: &str, port: u16, timeout: Duration) -> PortState {
     let Ok(ip) = host.parse::<IpAddr>() else {
-        return false;
+        return PortState::Unreachable;
     };
-    TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout).is_ok()
+    match TcpStream::connect_timeout(&SocketAddr::new(ip, port), timeout) {
+        Ok(_) => PortState::Open,
+        Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => PortState::Refused,
+        Err(_) => PortState::Unreachable,
+    }
+}
+
+fn port_open(host: &str, port: u16, timeout: Duration) -> bool {
+    matches!(check_port(host, port, timeout), PortState::Open)
 }
 
 /// Probe TCP port in parallel batches using scoped threads and channels (no mutexes).
@@ -342,6 +381,19 @@ fn open_ssh_hosts(hosts: &[String], port: u16, timeout: Duration) -> Vec<String>
         });
     }
     open
+}
+
+fn lease_mac(val: &str) -> Option<String> {
+    let raw = val.trim().split_once(',').map_or(val.trim(), |(_, m)| m);
+    let parts: Vec<&str> = raw.split(':').collect();
+    if parts.len() < 6
+        || !parts
+            .iter()
+            .all(|h| !h.is_empty() && h.len() <= 2 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(normalize_mac(&parts[parts.len() - 6..].join(":")))
 }
 
 fn is_hex_mac(part: &str) -> bool {
@@ -485,7 +537,7 @@ mod tests {
 {
 \tname=debian
 \tip_address=192.168.65.12
-\thw_address=1,2:56:4d:4d:9:35
+\thw_address=ff,4d:4d:9:35:0:1:0:1:32:a2:65:4b:2:56:4d:4d:9:35
 }
 ";
         assert_eq!(

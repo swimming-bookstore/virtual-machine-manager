@@ -5,6 +5,7 @@ mod disk;
 mod hardware;
 mod pause;
 mod preseed;
+mod seed;
 mod snapshot;
 mod ssh;
 mod verify;
@@ -202,9 +203,13 @@ fn wrote(dir: &Path, cache: &Path, id: &str) -> bool {
         "sshkey" => ["id_ed25519", "id_ed25519.pub", preseed::AUTHORIZED]
             .iter()
             .all(|name| dir.join("ssh").join(name).is_file()),
-        "preseed" => dir.join(preseed::DIR).join(preseed::FILE).is_file(),
-        "disk" => dir.join(preseed::SNAPSHOT).join(preseed::DISK).is_file(),
-        "patch" => dir.join(preseed::DIR).join(preseed::BOOT).is_file(),
+        "preseed" => preseed::preseed_ready(dir),
+        "disk" => {
+            let guest = dir.join(preseed::SNAPSHOT);
+            guest.join(preseed::DISK).is_file()
+                && seed::ready(dir, &guest, "snapshot", preseed::MACHINE)
+        }
+        "patch" => preseed::boot_ready(dir),
         _ => false,
     }
 }
@@ -549,6 +554,12 @@ fn run(dir: &Path, order: &mut Order) -> Result<()> {
         })?;
     }
     order.step("verify", "done")?;
+
+    let snap = dir.join(preseed::SNAPSHOT);
+    if (!wrote(dir, &cache, "preseed") || !wrote(dir, &cache, "patch")) && !snapshot::is_ready(&snap)
+    {
+        let _ = fs::remove_dir_all(&snap);
+    }
 
     for id in ["sshkey", "preseed", "disk", "patch"] {
         order.step(id, "now")?;

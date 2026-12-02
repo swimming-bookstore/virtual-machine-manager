@@ -62,6 +62,10 @@ enum Guest {
             devices.append(try usb(url, readOnly: true))
         }
         devices.append(try guestDisk(disk))
+        let seed = disk.deletingLastPathComponent().appendingPathComponent("cidata.img")
+        if FileManager.default.fileExists(atPath: seed.path) {
+            devices.append(try virtioReadOnly(seed))
+        }
         config.storageDevices = devices
         let graphics = VZVirtioGraphicsDeviceConfiguration()
         graphics.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: scanout.width, heightInPixels: scanout.height)]
@@ -111,6 +115,11 @@ enum Guest {
 
     private static func guestDisk(_ url: URL) throws -> VZVirtioBlockDeviceConfiguration {
         let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: false)
+        return VZVirtioBlockDeviceConfiguration(attachment: attachment)
+    }
+
+    private static func virtioReadOnly(_ url: URL) throws -> VZVirtioBlockDeviceConfiguration {
+        let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: true)
         return VZVirtioBlockDeviceConfiguration(attachment: attachment)
     }
 }

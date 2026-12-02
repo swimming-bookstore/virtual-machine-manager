@@ -19,6 +19,8 @@ final class LibraryModel: ObservableObject {
         didSet {
             if let disk = selected {
                 detailSlot.select(session(for: disk))
+            } else {
+                detailSlot.select(GuestSession())
             }
         }
     }
@@ -191,7 +193,9 @@ final class LibraryModel: ObservableObject {
     /// Drop the session before the folder goes. refresh also stops a guest whose disk is already gone.
     private func release(_ disk: String) {
         let key = sessionKey(for: disk)
+        windowSlots.removeValue(forKey: key)
         guard let session = sessions.removeValue(forKey: key) else { return }
+        session.releaseScreen()
         session.stop()
     }
 
