@@ -27,7 +27,10 @@ struct VirtualMachinesApp: App {
             Welcome(library: library, wizard: quickStart.wizard)
         }
         .windowResizability(.automatic)
-        .defaultSize(width: WindowMetrics.library.width, height: WindowMetrics.library.height)
+        .defaultSize(
+            width: (library.snapshotReady || !library.machines.isEmpty) ? WindowMetrics.library.width : WindowMetrics.splashWidth,
+            height: (library.snapshotReady || !library.machines.isEmpty) ? WindowMetrics.library.height : 260
+        )
         .commands {
             CommandGroup(after: .newItem) {
                 Button("Rebuild Golden Image") {

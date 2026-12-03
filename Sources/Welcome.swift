@@ -38,8 +38,34 @@ final class LibraryModel: ObservableObject {
     @Published var snapshotReady = SupportDir.goldenReady
     /// The wizard asked to open the main window. That window may not exist yet, so the notification can be missed.
     private static var pendingFirstName = false
+    static var hasPendingFirstName: Bool { pendingFirstName }
     /// Running clones. The detail view is one machine; this keeps the others alive.
     private var sessions: [String: GuestSession] = [:]
+    private var libraryObserver: NSObjectProtocol?
+
+    init() {
+        libraryObserver = NotificationCenter.default.addObserver(
+            forName: .libraryDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, let disk = note.object as? String else { return }
+            self.refresh()
+            if disk == "prepare" {
+                // Pre-loads snapshotReady = true before opening the main window so Welcome never flashes again.
+            } else if disk == "name" {
+                self.askFromWizard()
+            } else {
+                self.selected = disk
+            }
+        }
+    }
+
+    deinit {
+        if let libraryObserver {
+            NotificationCenter.default.removeObserver(libraryObserver)
+        }
+    }
 
     func appear() {
         refresh()
@@ -305,13 +331,100 @@ enum AppWindow {
     }
 
     static func isMain(_ window: NSWindow) -> Bool {
-        window.identifier?.rawValue == "main"
+        let id = window.identifier?.rawValue ?? ""
+        return id == "main"
+            || id.hasPrefix("main-")
             || window.title == "Virtual Machine Manager"
             || window.title == "Welcome"
     }
 
     static func isQuickStart(_ window: NSWindow) -> Bool {
-        window.identifier?.rawValue == "quick-start" || window.title == "Quick start"
+        let id = window.identifier?.rawValue ?? ""
+        return id == "quick-start"
+            || id.hasPrefix("quick-start-")
+            || window.title == "Quick start"
+    }
+
+    static func prepareSplashFrame(_ window: NSWindow, recenter: Bool = true) {
+        window.title = "Welcome"
+        window.titleVisibility = .visible
+        window.styleMask.remove(.resizable)
+        window.isRestorable = false
+        window.contentView?.layoutSubtreeIfNeeded()
+        let height = max(window.contentView?.fittingSize.height ?? 0, 248)
+        let contentSize = NSSize(width: WindowMetrics.splashWidth, height: height)
+        let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        if recenter {
+            let screen = WindowMetrics.visibleFrame(for: window)
+            let frame = NSRect(
+                x: round(screen.minX + (screen.width - frameSize.width) / 2),
+                y: round(screen.minY + (screen.height - frameSize.height) / 2),
+                width: frameSize.width,
+                height: frameSize.height
+            )
+            if window.frame != frame {
+                window.setFrame(frame, display: window.isVisible)
+            }
+        } else if abs(window.frame.width - frameSize.width) > 0.5 || abs(window.frame.height - frameSize.height) > 0.5 {
+            let frame = NSRect(
+                x: round(window.frame.midX - frameSize.width / 2),
+                y: round(window.frame.midY - frameSize.height / 2),
+                width: frameSize.width,
+                height: frameSize.height
+            )
+            window.setFrame(frame, display: window.isVisible)
+        }
+    }
+
+    static func prepareLibraryFrame(_ window: NSWindow, fillScreen: Bool = false) {
+        window.title = "Virtual Machine Manager"
+        window.titleVisibility = .visible
+        window.styleMask.insert(.resizable)
+        window.isRestorable = false
+        let screen = WindowMetrics.visibleFrame(for: window)
+        let minW = min(WindowMetrics.libraryMin.width, screen.width)
+        let minH = min(WindowMetrics.libraryMin.height, screen.height)
+        let tooSmall = window.frame.width < minW || window.frame.height < minH
+        guard (fillScreen && window.attachedSheet == nil) || tooSmall else { return }
+        if window.frame != screen {
+            window.setFrame(screen, display: window.isVisible)
+        }
+    }
+
+    static func prepareQuickStartFrame(_ window: NSWindow, fillScreen: Bool = false) {
+        window.title = "Quick start"
+        window.titleVisibility = .visible
+        window.styleMask.insert(.resizable)
+        window.isRestorable = false
+        window.tabbingMode = .disallowed
+        let visible = WindowMetrics.visibleFrame(for: window)
+        let contentRect = window.contentRect(forFrameRect: visible)
+        let minSize = NSSize(
+            width: min(WindowMetrics.quickStartWidth, visible.width),
+            height: min(WindowMetrics.quickStartMinHeight, visible.height)
+        )
+        let maxSize = NSSize(
+            width: max(minSize.width, visible.width),
+            height: max(minSize.height, contentRect.height)
+        )
+        if window.contentMinSize != minSize { window.contentMinSize = minSize }
+        if window.contentMaxSize != maxSize { window.contentMaxSize = maxSize }
+        if fillScreen {
+            if window.frame != visible {
+                window.setFrame(visible, display: window.isVisible)
+            }
+            return
+        }
+        var frame = window.frame
+        if frame.height > visible.height { frame.size.height = visible.height }
+        if frame.width > visible.width { frame.size.width = visible.width }
+        if frame.maxY > visible.maxY { frame.origin.y -= frame.maxY - visible.maxY }
+        if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        if frame.maxX > visible.maxX { frame.origin.x -= frame.maxX - visible.maxX }
+        if frame != window.frame {
+            window.setFrame(frame, display: window.isVisible)
+        }
     }
 }
 
@@ -320,6 +433,7 @@ struct Welcome: View {
     @Environment(\.dismissWindow) private var dismissWindow
     @ObservedObject var library: LibraryModel
     @ObservedObject var wizard: Wizard
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
 
     init(library: LibraryModel, wizard: Wizard = Wizard()) {
         self.library = library
@@ -350,31 +464,39 @@ struct Welcome: View {
         .onAppear {
             wizard.bindSceneActions(
                 openMain: { openWindow(id: "main") },
-                openQuickStart: { openWindow(id: "quick-start") },
-                dismissQuickStart: { dismissWindow(id: "quick-start") }
+                dismissQuickStart: {
+                    dismissWindow(id: "quick-start")
+                    AppWindow.closeQuickStart()
+                }
             )
-            library.offerFirstName()
+            library.appear()
+            if showsLibrary {
+                columnVisibility = .all
+            }
+            if LibraryModel.hasPendingFirstName {
+                DispatchQueue.main.async {
+                    library.offerFirstName()
+                }
+            }
             if !wizard.isActive {
                 AppWindow.closeQuickStart()
             }
         }
         .onChange(of: showsLibrary) { _, shown in
-            if shown && !wizard.isActive {
-                AppWindow.closeQuickStart()
+            if shown {
+                columnVisibility = .all
+                if !wizard.isActive {
+                    AppWindow.closeQuickStart()
+                }
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             library.appear()
         }
         .onReceive(NotificationCenter.default.publisher(for: .libraryDidChange)) { note in
-            // Pause, stop, and start post this with no disk. Do not rebuild the left list for those.
             guard let disk = note.object as? String else { return }
-            library.refresh()
-            // "name" is the wizard finishing. Opening the main window from there prompts for the first machine.
-            if disk == "name" {
-                library.askFromWizard()
-            } else {
-                library.selected = disk
+            if disk == "prepare" || disk == "name" {
+                columnVisibility = .all
             }
             if (library.snapshotReady || !library.machines.isEmpty) && !wizard.isActive {
                 AppWindow.closeQuickStart()
@@ -414,7 +536,7 @@ struct Welcome: View {
     }
 
     private var librarySplit: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: $library.selected) {
                 ForEach(library.machines) { machine in
                     Text(machine.name)
@@ -651,10 +773,60 @@ private struct MainWindowChrome: NSViewRepresentable {
 /// viewDidMoveToWindow runs before the window is shown. The old async apply hid the title after launch.
 private final class ChromeView: NSView {
     var splash = false
+    private weak var configuredWindow: NSWindow?
+    private var configuredSplash: Bool?
+    private var initialShowPending = false
+    private var closeObserver: NSObjectProtocol?
+    private var keyObserver: NSObjectProtocol?
+    private var closed = false
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        closeObserver = nil
+        keyObserver = nil
+        closed = false
+        if let window {
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.closed = true
+                self?.configuredWindow = nil
+                self?.configuredSplash = nil
+                self?.initialShowPending = true
+            }
+            keyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                if self.closed {
+                    self.closed = false
+                    self.apply()
+                } else if self.initialShowPending, let window = self.window {
+                    self.initialShowPending = false
+                    self.applyModeFrame(window, force: true)
+                }
+            }
+        }
         apply()
+    }
+
+    deinit {
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+    }
+
+    private func applyModeFrame(_ window: NSWindow, force: Bool) {
+        if splash {
+            AppWindow.prepareSplashFrame(window, recenter: force)
+        } else {
+            AppWindow.prepareLibraryFrame(window, fillScreen: force)
+        }
     }
 
     func apply() {
@@ -670,31 +842,21 @@ private final class ChromeView: NSView {
                 toolbar.allowsDisplayModeCustomization = false
             }
         }
-        if splash {
-            window.title = "Welcome"
-            window.titleVisibility = .visible
-            window.styleMask.remove(.resizable)
-            let height = max(window.contentView?.fittingSize.height ?? 0, 248)
-            let size = NSSize(width: WindowMetrics.splashWidth, height: height)
-            if window.contentView?.frame.size != size {
-                window.setContentSize(size)
-            }
-        } else {
-            window.title = "Virtual Machine Manager"
-            // Keep the title up. Hiding it left the bar empty until a later layout, which is the jump.
-            window.titleVisibility = .visible
-            window.styleMask.insert(.resizable)
-            guard window.frame.width < WindowMetrics.libraryMin.width || window.frame.height < WindowMetrics.libraryMin.height else { return }
-            let screen = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: WindowMetrics.library.width, height: WindowMetrics.library.height)
-            var frame = window.frame
-            frame.size.width = min(WindowMetrics.library.width, screen.width)
-            frame.size.height = min(WindowMetrics.library.height, screen.height)
-            if frame.maxY > screen.maxY { frame.origin.y = screen.maxY - frame.height }
-            if frame.minY < screen.minY { frame.origin.y = screen.minY }
-            if frame.maxX > screen.maxX { frame.origin.x = screen.maxX - frame.width }
-            if frame.minX < screen.minX { frame.origin.x = screen.minX }
-            if frame != window.frame {
-                window.setFrame(frame, display: true)
+        let modeChanged = (configuredWindow !== window) || (configuredSplash != splash)
+        configuredWindow = window
+        configuredSplash = splash
+        if modeChanged {
+            initialShowPending = !window.isVisible
+        }
+        applyModeFrame(window, force: modeChanged)
+        if modeChanged {
+            let targetSplash = splash
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window, self.splash == targetSplash else { return }
+                self.applyModeFrame(window, force: true)
+                if window.isVisible {
+                    self.initialShowPending = false
+                }
             }
         }
     }

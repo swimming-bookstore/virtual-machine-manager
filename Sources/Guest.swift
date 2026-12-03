@@ -8,10 +8,24 @@ enum WindowMetrics {
     static let pagePad: CGFloat = 24
     static let quickStartWidth: CGFloat = 440
     static let quickStartMinHeight: CGFloat = 360
-    static let quickStart = CGSize(width: quickStartWidth, height: 640)
     static let splashWidth: CGFloat = 380
-    static let library = CGSize(width: 1100, height: 720)
     static let libraryMin = CGSize(width: 900, height: 560)
+    private static let fallbackStage = CGSize(width: 1280, height: 800)
+
+    /// Usable desktop area excluding the menu bar and the Dock.
+    static func visibleFrame(for window: NSWindow? = nil) -> NSRect {
+        window?.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSScreen.screens.first?.visibleFrame
+            ?? NSRect(origin: .zero, size: fallbackStage)
+    }
+
+    static var defaultStage: CGSize {
+        visibleFrame().size
+    }
+
+    static var quickStart: CGSize { defaultStage }
+    static var library: CGSize { defaultStage }
 }
 
 /// Boots the patched netinst, then the disk the installer writes.

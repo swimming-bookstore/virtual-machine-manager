@@ -1,6 +1,7 @@
 #!/bin/sh
 # Record an isolated, window-only demo video of Virtual Machine Manager:
-# Welcome -> Quick start -> full-size Installer (60x time-lapse) -> Create first machine -> Start VM -> login as debian/debian.
+# Welcome -> Quick start -> full-size Installer (60x time-lapse) -> SSH verify & snapshot
+# -> Create first machine -> Start VM & login as debian/debian -> Create & start two extra VMs -> Click all 3 top-to-bottom.
 #
 # Requirements: macOS 14+, Screen Recording & Accessibility permissions for the terminal.
 # Usage: ./scripts/record-demo.sh [output.mp4]
@@ -21,12 +22,14 @@ TIMELINE_JSON="/tmp/vmm-demo-timeline.json"
 mkdir -p "$BUILD_DIR"
 
 echo "Compiling demo recorder and video processor..."
-swiftc -disable-sandbox -parse-as-library -module-cache-path /tmp/swift-module-cache \
+swiftc -disable-sandbox -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+  -module-cache-path /tmp/swift-module-cache \
   -framework AppKit -framework CoreGraphics -framework ScreenCaptureKit \
   -framework AVFoundation -framework ApplicationServices \
   "$REPO_DIR/scripts/demo_recorder.swift" -o "$BUILD_DIR/demo_recorder"
 
-swiftc -disable-sandbox -parse-as-library -module-cache-path /tmp/swift-module-cache \
+swiftc -disable-sandbox -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+  -module-cache-path /tmp/swift-module-cache \
   -framework AppKit -framework AVFoundation -framework CoreGraphics -framework CoreImage \
   "$REPO_DIR/scripts/polish_video.swift" -o "$BUILD_DIR/polish_video"
 

@@ -7,14 +7,31 @@ import ApplicationServices
 
 // MARK: - Timeline Metadata (shared with polish_video.swift)
 
+struct PixelRect: Codable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    var cgRect: CGRect {
+        CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
 struct DemoTimeline: Codable {
     var quickStartClicked: Double = 0
     var quickStartSettled: Double = 0
     var installerClicked: Double = 0
     var installerSettled: Double = 0
     var installerClosed: Double = 0
+    var snapshotSettled: Double = 0
     var mainAppeared: Double = 0
     var mainSettled: Double = 0
+    var stagePixelRect: PixelRect? = nil
+    var quickStartPixelRect: PixelRect? = nil
+    var installerPixelRect: PixelRect? = nil
+    var snapshotPixelRect: PixelRect? = nil
+    var mainPixelRect: PixelRect? = nil
 }
 
 // MARK: - Accessibility Helpers
@@ -38,18 +55,16 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
-func axSetPosition(_ el: AXUIElement, _ pt: CGPoint) {
-    var p = pt
-    if let val = AXValueCreate(.cgPoint, &p) {
-        AXUIElementSetAttributeValue(el, kAXPositionAttribute as CFString, val)
-    }
-}
-
-func axSetSize(_ el: AXUIElement, _ sz: CGSize) {
-    var s = sz
-    if let val = AXValueCreate(.cgSize, &s) {
-        AXUIElementSetAttributeValue(el, kAXSizeAttribute as CFString, val)
-    }
+func toPixelRect(_ win: AXUIElement, in canvas: CGRect, fallback: PixelRect) -> PixelRect {
+    guard let f = axFrame(win), f.width > 200, f.height > 200 else { return fallback }
+    var w = Int(round(f.width * 2));  if w % 2 != 0 { w -= 1 }
+    var h = Int(round(f.height * 2)); if h % 2 != 0 { h -= 1 }
+    return PixelRect(
+        x: Double(max(0, round((f.minX - canvas.minX) * 2))),
+        y: Double(max(0, round((f.minY - canvas.minY) * 2))),
+        width: Double(w),
+        height: Double(h)
+    )
 }
 
 func axWindows(pid: pid_t) -> [AXUIElement] {
@@ -58,7 +73,7 @@ func axWindows(pid: pid_t) -> [AXUIElement] {
 }
 
 func findAX(in root: AXUIElement, depth: Int = 0, matching: (AXUIElement) -> Bool) -> AXUIElement? {
-    if depth > 10 { return nil }
+    if depth > 12 { return nil }
     if matching(root) { return root }
     if let children = axAttr(root, kAXChildrenAttribute) as? [AXUIElement] {
         for c in children {
@@ -77,18 +92,45 @@ func findAX(in root: AXUIElement, depth: Int = 0, matching: (AXUIElement) -> Boo
     return nil
 }
 
-func centerWindow(_ win: AXUIElement, in canvas: CGRect, maxMargin: CGFloat = 20) {
-    guard var frame = axFrame(win) else { return }
-    let maxW = canvas.width - maxMargin * 2
-    let maxH = canvas.height - maxMargin * 2
-    if frame.width > maxW || frame.height > maxH {
-        axSetSize(win, CGSize(width: min(frame.width, maxW), height: min(frame.height, maxH)))
-        usleep(100_000)
-        if let updated = axFrame(win) { frame = updated }
+func findAllAX(in root: AXUIElement, depth: Int = 0, matching: (AXUIElement) -> Bool, into out: inout [AXUIElement]) {
+    if depth > 12 { return }
+    if matching(root) { out.append(root) }
+    if let children = axAttr(root, kAXChildrenAttribute) as? [AXUIElement] {
+        for c in children {
+            findAllAX(in: c, depth: depth + 1, matching: matching, into: &out)
+        }
     }
-    let x = canvas.minX + (canvas.width - frame.width) / 2
-    let y = canvas.minY + (canvas.height - frame.height) / 2
-    axSetPosition(win, CGPoint(x: round(x), y: round(y)))
+}
+
+func sidebarOutline(in win: AXUIElement) -> AXUIElement? {
+    findAX(in: win) { el in
+        let role = axString(el, kAXRoleAttribute)
+        return role == "AXOutline" || role == "AXTable"
+    }
+}
+
+func ensureSidebarOpen(in win: AXUIElement) async {
+    if let outline = sidebarOutline(in: win),
+       let ofr = axFrame(outline),
+       let wfr = axFrame(win),
+       ofr.width >= 150 && ofr.maxX > wfr.minX + 150 {
+        return
+    }
+    if let toggleBtn = findAX(in: win, matching: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let desc = axString(el, kAXDescriptionAttribute).lowercased()
+        let help = axString(el, kAXHelpAttribute).lowercased()
+        let title = axString(el, kAXTitleAttribute).lowercased()
+        return desc.contains("sidebar") || help.contains("sidebar") || title.contains("sidebar")
+    }), let tf = axFrame(toggleBtn) {
+        log("Sidebar was collapsed; toggling sidebar open at (\(Int(tf.midX)), \(Int(tf.midY)))")
+        CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: CGPoint(x: tf.midX, y: tf.midY), mouseButton: .left)?
+            .post(tap: .cghidEventTap)
+        usleep(60_000)
+        CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: CGPoint(x: tf.midX, y: tf.midY), mouseButton: .left)?
+            .post(tap: .cghidEventTap)
+        try? await Task.sleep(nanoseconds: 350_000_000)
+    }
 }
 
 // MARK: - Smooth Mouse & Keyboard Helpers
@@ -127,21 +169,32 @@ func smoothClick(at target: CGPoint, moveDuration: Double = 0.45) {
 
 let keyCodes: [Character: CGKeyCode] = [
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
-    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "i": 34, "n": 45, "m": 46,
+    "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17,
+    "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "9": 25, "7": 26, "8": 28, "0": 29,
+    "o": 31, "u": 32, "i": 34, "p": 35, "l": 37, "j": 38, "k": 40, "n": 45, "m": 46,
+    " ": 49,
 ]
 
-func sendKey(_ code: CGKeyCode, delayMs: UInt32 = 90) {
-    let src = CGEventSource(stateID: .hidSystemState)
-    CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true)?.post(tap: .cghidEventTap)
+func sendKey(_ code: CGKeyCode, flags: CGEventFlags = [], delayMs: UInt32 = 90) {
+    let src = CGEventSource(stateID: .privateState)
+    if let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true) {
+        down.flags = flags
+        down.post(tap: .cghidEventTap)
+    }
     usleep(40_000)
-    CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)?.post(tap: .cghidEventTap)
+    if let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+        up.flags = flags
+        up.post(tap: .cghidEventTap)
+    }
     usleep(delayMs * 1000)
 }
 
-func typeString(_ s: String) {
+func typeString(_ s: String, delayMs: UInt32 = 85) {
     for ch in s {
-        if let code = keyCodes[ch] {
-            sendKey(code, delayMs: 95)
+        let lower = Character(String(ch).lowercased())
+        if let code = keyCodes[lower] {
+            let flags: CGEventFlags = ch.isUppercase ? .maskShift : []
+            sendKey(code, flags: flags, delayMs: delayMs)
         }
     }
 }
@@ -166,7 +219,7 @@ final class AppWindowRecorder: NSObject, SCStreamOutput, SCStreamDelegate, @unch
     private var savedHeight = 0
 
     override init() {
-        self.bgColor = CGColor(srgbRed: 0.91, green: 0.92, blue: 0.94, alpha: 1.0)
+        self.bgColor = CGColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
         super.init()
     }
 
@@ -315,6 +368,134 @@ func log(_ msg: String) {
     fflush(stdout)
 }
 
+func findCreateButton(in win: AXUIElement) -> AXUIElement? {
+    findAX(in: win) { el in
+        axString(el, kAXRoleAttribute) == "AXButton" &&
+        (axString(el, kAXTitleAttribute) == "Create" || axString(el, kAXDescriptionAttribute) == "Create")
+    }
+}
+
+func findNewVMButton(in win: AXUIElement) -> AXUIElement? {
+    findAX(in: win) { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let title = axString(el, kAXTitleAttribute)
+        let desc = axString(el, kAXDescriptionAttribute)
+        let help = axString(el, kAXHelpAttribute)
+        return title.contains("New virtual machine")
+            || desc.contains("New virtual machine")
+            || help.contains("New virtual machine")
+    }
+}
+
+func findStartButton(in win: AXUIElement) -> AXUIElement? {
+    findAX(in: win) { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let help = axString(el, kAXHelpAttribute)
+        let desc = axString(el, kAXDescriptionAttribute)
+        let title = axString(el, kAXTitleAttribute)
+        return help == "Start" || desc == "Start" || desc == "Play" || title == "Start"
+    }
+}
+
+func waitSheetDismissed(in win: AXUIElement) async throws {
+    for _ in 0..<30 {
+        try await Task.sleep(nanoseconds: 250_000_000)
+        if findCreateButton(in: win) == nil {
+            return
+        }
+    }
+}
+
+func findNameTextField(in win: AXUIElement) -> AXUIElement? {
+    if let sheets = axAttr(win, "AXSheets") as? [AXUIElement] {
+        for s in sheets {
+            if let tf = findAX(in: s, matching: { axString($0, kAXRoleAttribute) == "AXTextField" }) {
+                return tf
+            }
+        }
+    }
+    if let sheet = findAX(in: win, matching: { axString($0, kAXRoleAttribute) == "AXSheet" }),
+       let tf = findAX(in: sheet, matching: { axString($0, kAXRoleAttribute) == "AXTextField" }) {
+        return tf
+    }
+    let wfr = axFrame(win)
+    return findAX(in: win) { el in
+        guard axString(el, kAXRoleAttribute) == "AXTextField" else { return false }
+        if let wfr, let f = axFrame(el) {
+            return f.minY >= wfr.minY && f.maxY <= wfr.maxY
+        }
+        return true
+    }
+}
+
+func enterVMName(_ name: String, in mw: AXUIElement) async throws {
+    if let field = findNameTextField(in: mw), let ff = axFrame(field) {
+        log("Naming VM '\(name)' in text field at (\(Int(ff.midX)), \(Int(ff.midY)))")
+        smoothClick(at: CGPoint(x: ff.midX, y: ff.midY), moveDuration: 0.35)
+        try await Task.sleep(nanoseconds: 120_000_000)
+    } else {
+        log("Naming VM '\(name)' via focused sheet field")
+    }
+    sendKey(0, flags: .maskCommand, delayMs: 80) // Cmd+A
+    sendKey(51, delayMs: 100)                    // Backspace
+    typeString(name, delayMs: 70)
+    try await Task.sleep(nanoseconds: 450_000_000)
+}
+
+func addExtraVM(in mw: AXUIElement, name: String, postStartWaitSeconds: Double) async throws {
+    guard let plusBtn = findNewVMButton(in: mw), let pf = axFrame(plusBtn) else {
+        log("WARNING: Could not find '+' (New virtual machine) button for '\(name)'")
+        return
+    }
+    log("Clicking '+' to add '\(name)' at (\(Int(pf.midX)), \(Int(pf.midY)))")
+    smoothClick(at: CGPoint(x: pf.midX, y: pf.midY), moveDuration: 0.5)
+
+    var createBtn: AXUIElement?
+    for _ in 0..<24 {
+        try await Task.sleep(nanoseconds: 250_000_000)
+        if let btn = findCreateButton(in: mw) {
+            createBtn = btn
+            break
+        }
+    }
+    guard createBtn != nil else {
+        log("WARNING: Create sheet did not appear for '\(name)'")
+        return
+    }
+    // Wait briefly for auto-suggested name to settle before replacing it
+    try await Task.sleep(nanoseconds: 550_000_000)
+    try await enterVMName(name, in: mw)
+
+    if let freshCreate = findCreateButton(in: mw), let cf = axFrame(freshCreate) {
+        log("Clicking Create for '\(name)' at (\(Int(cf.midX)), \(Int(cf.midY)))")
+        smoothClick(at: CGPoint(x: cf.midX, y: cf.midY), moveDuration: 0.45)
+    }
+    try await waitSheetDismissed(in: mw)
+    try await Task.sleep(nanoseconds: 800_000_000)
+
+    // Press Start (Play) so the newly created VM is booting/running before we cycle through all 3 VMs
+    var startBtn: AXUIElement?
+    for _ in 0..<20 {
+        if let btn = findStartButton(in: mw),
+           (axAttr(btn, kAXEnabledAttribute) as? Bool) != false {
+            startBtn = btn
+            break
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+    }
+    if let btn = startBtn, let sf = axFrame(btn) {
+        log("Clicking Start (Play) for '\(name)' at (\(Int(sf.midX)), \(Int(sf.midY)))")
+        smoothClick(at: CGPoint(x: sf.midX, y: sf.midY), moveDuration: 0.45)
+        if postStartWaitSeconds > 0 {
+            log("Waiting \(String(format: "%.1f", postStartWaitSeconds))s after starting '\(name)'...")
+            try await Task.sleep(nanoseconds: UInt64(postStartWaitSeconds * 1_000_000_000))
+        }
+    } else {
+        log("WARNING: Could not find enabled Start (Play) button for '\(name)'")
+        try await Task.sleep(nanoseconds: 500_000_000)
+    }
+}
+
 @main
 struct DemoRecorder {
     static func main() async throws {
@@ -360,7 +541,7 @@ struct DemoRecorder {
         log("Launching Virtual Machine Manager with VMM_DIR=\(tmpDir)")
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: appExecutable)
-        proc.arguments = ["-ApplePersistenceIgnoreState", "YES"]
+        proc.arguments = ["-ApplePersistenceIgnoreState", "YES", "-NSQuitAlwaysKeepsWindows", "NO"]
         var env = ProcessInfo.processInfo.environment
         env["VMM_DIR"] = tmpDir
         proc.environment = env
@@ -409,20 +590,35 @@ struct DemoRecorder {
                 exit(1)
             }
 
-            let menuBarHeight: CGFloat = 25
-            let canvas = CGRect(x: 0, y: menuBarHeight, width: CGFloat(display.width), height: CGFloat(display.height) - menuBarHeight)
-            log("Display \(display.width)x\(display.height), capture canvas=\(canvas)")
+            // Compute visible screen area in top-down CG points (excluding both menu bar and Dock)
+            let displayH = CGFloat(display.height)
+            let displayW = CGFloat(display.width)
+            let nsVisible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 54, width: displayW, height: displayH - 80)
+            let safeTop = max(25, displayH - nsVisible.maxY)
+            let safeBounds = CGRect(x: nsVisible.minX, y: safeTop, width: nsVisible.width, height: nsVisible.height)
+            let canvas = safeBounds
+            let stageRect = safeBounds
+
+            var stageW = Int(round(stageRect.width * 2));  if stageW % 2 != 0 { stageW -= 1 }
+            var stageH = Int(round(stageRect.height * 2)); if stageH % 2 != 0 { stageH -= 1 }
+            let defaultStagePx = PixelRect(
+                x: 0,
+                y: 0,
+                width: Double(stageW),
+                height: Double(stageH)
+            )
+            timeline.stagePixelRect = defaultStagePx
+            log("Display \(Int(displayW))x\(Int(displayH)), visibleFrame stage=\(stageRect)")
 
             NSRunningApplication(processIdentifier: pid)?.activate(options: [.activateAllWindows])
             try await Task.sleep(nanoseconds: 400_000_000)
 
             if let welcomeWin = axWindows(pid: pid).first(where: { axString($0, kAXTitleAttribute) == "Welcome" }) ?? axWindows(pid: pid).first {
-                centerWindow(welcomeWin, in: canvas)
-                try await Task.sleep(nanoseconds: 300_000_000)
+                log("Welcome natural frame=\(String(describing: axFrame(welcomeWin)))")
             }
 
-            // Start mouse at the exact center of the recording canvas
-            smoothMove(to: CGPoint(x: round(canvas.midX), y: round(canvas.midY)), duration: 0.05)
+            // Start mouse at the exact center of the stage
+            smoothMove(to: CGPoint(x: round(stageRect.midX), y: round(stageRect.midY)), duration: 0.05)
             try await Task.sleep(nanoseconds: 100_000_000)
 
             // Start isolated app-only recording
@@ -447,7 +643,7 @@ struct DemoRecorder {
             smoothClick(at: CGPoint(x: qsFrame.midX, y: qsFrame.midY), moveDuration: 0.5)
             timeline.quickStartClicked = recorder.elapsedSeconds
 
-            // 2. Wait for Quick start window
+            // 2. Wait for Quick start window (natively sized to visibleFrame)
             var qsWindow: AXUIElement?
             for _ in 0..<40 {
                 try await Task.sleep(nanoseconds: 250_000_000)
@@ -461,11 +657,10 @@ struct DemoRecorder {
                 await cleanup()
                 exit(1)
             }
-            try await Task.sleep(nanoseconds: 400_000_000)
-            centerWindow(qsWin, in: canvas)
-            try await Task.sleep(nanoseconds: 200_000_000)
+            try await Task.sleep(nanoseconds: 250_000_000)
+            timeline.quickStartPixelRect = toPixelRect(qsWin, in: canvas, fallback: defaultStagePx)
             timeline.quickStartSettled = recorder.elapsedSeconds
-            log("Quick start window settled at t=\(String(format: "%.2f", timeline.quickStartSettled))s")
+            log("Quick start window settled at t=\(String(format: "%.2f", timeline.quickStartSettled))s, frame=\(String(describing: axFrame(qsWin)))")
 
             // 3. Wait for Installer thumbnail button
             var installerBtn: AXUIElement?
@@ -495,8 +690,8 @@ struct DemoRecorder {
             }
 
             if installerBtn != nil {
-                log("Waiting 8s before expanding Installer preview...")
-                try await Task.sleep(nanoseconds: 8_000_000_000)
+                log("Waiting 6s on Quick start thumbnail before expanding Installer preview...")
+                try await Task.sleep(nanoseconds: 6_000_000_000)
 
                 if let currentQS = axWindows(pid: pid).first(where: { axString($0, kAXTitleAttribute) == "Quick start" }),
                    let freshBtn = findAX(in: currentQS, matching: { el in
@@ -512,7 +707,7 @@ struct DemoRecorder {
 
                     var instWin: AXUIElement?
                     for _ in 0..<40 {
-                        try await Task.sleep(nanoseconds: 250_000_000)
+                        try await Task.sleep(nanoseconds: 200_000_000)
                         if let w = axWindows(pid: pid).first(where: { axString($0, kAXTitleAttribute) == "Installer" }) {
                             instWin = w
                             break
@@ -520,58 +715,58 @@ struct DemoRecorder {
                     }
 
                     if let instWin {
-                        try await Task.sleep(nanoseconds: 150_000_000)
-                        if let ifr = axFrame(instWin) {
-                            let x = max(canvas.minX, round(canvas.minX + (canvas.width - ifr.width) / 2))
-                            let y = max(canvas.minY, round(canvas.minY + (canvas.height - ifr.height) / 2))
-                            axSetPosition(instWin, CGPoint(x: x, y: y))
-                            try await Task.sleep(nanoseconds: 200_000_000)
-                        }
+                        try await Task.sleep(nanoseconds: 200_000_000)
+                        timeline.installerPixelRect = toPixelRect(instWin, in: canvas, fallback: defaultStagePx)
                         timeline.installerSettled = recorder.elapsedSeconds
-                        log("Installer expanded at full size, settled at t=\(String(format: "%.2f", timeline.installerSettled))s")
+                        log("Installer settled at t=\(String(format: "%.2f", timeline.installerSettled))s, frame=\(String(describing: axFrame(instWin)))")
                     }
                 }
             }
 
-            // 4. Wait for Wizard to finish -> Main "Virtual Machine Manager" window + Create popup
-            log("Waiting for Debian install, SSH verify (debian), and snapshot...")
+            // 4. Wait for Debian install -> SSH verify -> Quick start ("Saving snapshot") -> Main window + Create popup
+            log("Waiting for Debian install, SSH verify, snapshot handoff, and main library window...")
             var mainWin: AXUIElement?
             var createBtn: AXUIElement?
             for tick in 0..<1800 {
-                try await Task.sleep(nanoseconds: 500_000_000)
+                try await Task.sleep(nanoseconds: 300_000_000)
                 let wins = axWindows(pid: pid)
+
+                // Detect when SSH verify succeeds: Installer closes and Quick start reappears for snapshot saving
                 if timeline.installerClosed == 0,
                    timeline.installerSettled > 0,
                    !wins.contains(where: { axString($0, kAXTitleAttribute) == "Installer" }) {
                     timeline.installerClosed = recorder.elapsedSeconds
-                    log("Installer window auto-closed at t=\(String(format: "%.2f", timeline.installerClosed))s")
+                    try await Task.sleep(nanoseconds: 150_000_000)
+                    if let reopenedQS = wins.first(where: { axString($0, kAXTitleAttribute) == "Quick start" }) {
+                        timeline.snapshotPixelRect = toPixelRect(reopenedQS, in: canvas, fallback: timeline.quickStartPixelRect ?? defaultStagePx)
+                    }
+                    timeline.snapshotSettled = recorder.elapsedSeconds
+                    log("SSH verify succeeded -> Quick start saving snapshot at t=\(String(format: "%.2f", timeline.snapshotSettled))s")
                 }
+
                 if let mw = wins.first(where: { axString($0, kAXTitleAttribute) == "Virtual Machine Manager" }) {
                     if mainWin == nil {
                         mainWin = mw
                         timeline.mainAppeared = recorder.elapsedSeconds
                         if timeline.installerClosed == 0 {
                             timeline.installerClosed = timeline.mainAppeared
+                            timeline.snapshotSettled = timeline.mainAppeared
                         }
-                        log("Virtual Machine Manager appeared at t=\(String(format: "%.2f", timeline.mainAppeared))s; centering...")
-                        let targetW = min(CGFloat(1080), canvas.width - 36)
-                        let targetH = min(CGFloat(680), canvas.height - 30)
-                        axSetSize(mw, CGSize(width: targetW, height: targetH))
-                        try await Task.sleep(nanoseconds: 150_000_000)
-                        centerWindow(mw, in: canvas, maxMargin: 15)
-                        try await Task.sleep(nanoseconds: 200_000_000)
-                        timeline.mainSettled = recorder.elapsedSeconds
+                        log("Virtual Machine Manager appeared at t=\(String(format: "%.2f", timeline.mainAppeared))s, frame=\(String(describing: axFrame(mw)))")
+                        await ensureSidebarOpen(in: mw)
                     }
-                    if let btn = findAX(in: mw, matching: { el in
-                        axString(el, kAXRoleAttribute) == "AXButton" &&
-                        (axString(el, kAXTitleAttribute) == "Create" || axString(el, kAXDescriptionAttribute) == "Create")
-                    }) {
+                    if let btn = findCreateButton(in: mw) {
                         createBtn = btn
+                        // Let sheet slide-in animation and suggested VM name settle
+                        try await Task.sleep(nanoseconds: 650_000_000)
+                        timeline.mainPixelRect = toPixelRect(mw, in: canvas, fallback: defaultStagePx)
+                        timeline.mainSettled = recorder.elapsedSeconds
+                        log("Main window + Create sheet + sidebar settled at t=\(String(format: "%.2f", timeline.mainSettled))s, frame=\(String(describing: axFrame(mw)))")
                         break
                     }
                 }
-                if tick > 0 && tick % 60 == 0 {
-                    log("Still installing / verifying SSH / saving snapshot... (\(tick / 2)s elapsed)")
+                if tick > 0 && tick % 100 == 0 {
+                    log("Still installing / verifying SSH / saving snapshot... (\(Int(Double(tick) * 0.3))s elapsed)")
                 }
             }
 
@@ -581,47 +776,41 @@ struct DemoRecorder {
                 exit(1)
             }
 
-            log("Showing Create popup for 2.5s...")
-            try await Task.sleep(nanoseconds: 2_500_000_000)
+            log("Showing Create popup for first VM...")
+            try await Task.sleep(nanoseconds: 800_000_000)
+            try await enterVMName("My Debian 1", in: mw)
 
-            if let freshCreate = findAX(in: mw, matching: { el in
-                axString(el, kAXRoleAttribute) == "AXButton" &&
-                (axString(el, kAXTitleAttribute) == "Create" || axString(el, kAXDescriptionAttribute) == "Create")
-            }), let cf = axFrame(freshCreate) {
+            if let freshCreate = findCreateButton(in: mw), let cf = axFrame(freshCreate) {
                 log("Clicking Create at (\(Int(cf.midX)), \(Int(cf.midY)))")
                 smoothClick(at: CGPoint(x: cf.midX, y: cf.midY), moveDuration: 0.5)
             }
+            try await waitSheetDismissed(in: mw)
+            log("First machine created!")
+            try await Task.sleep(nanoseconds: 1_000_000_000)
 
-            for _ in 0..<30 {
-                try await Task.sleep(nanoseconds: 500_000_000)
-                let stillHasCreate = findAX(in: mw, matching: { el in
-                    axString(el, kAXRoleAttribute) == "AXButton" &&
-                    (axString(el, kAXTitleAttribute) == "Create" || axString(el, kAXDescriptionAttribute) == "Create")
-                }) != nil
-                if !stillHasCreate {
-                    log("Create sheet dismissed — first machine created!")
-                    break
-                }
-            }
-
-            // 5. Click Start (Play) button, boot into Debian 13, and log in with debian / debian!
-            try await Task.sleep(nanoseconds: 1_500_000_000)
-            if let playBtn = findAX(in: mw, matching: { el in
-                axString(el, kAXRoleAttribute) == "AXButton" &&
-                (axString(el, kAXHelpAttribute) == "Start" ||
-                 axString(el, kAXDescriptionAttribute) == "Start" ||
-                 axString(el, kAXDescriptionAttribute) == "Play" ||
-                 axString(el, kAXTitleAttribute) == "Start")
-            }), let pf = axFrame(playBtn) {
+            // 5. Click Start (Play) button, boot into Debian 13, and log in with debian / debian
+            if let playBtn = findStartButton(in: mw), let pf = axFrame(playBtn) {
                 log("Clicking Start (Play) at (\(Int(pf.midX)), \(Int(pf.midY)))")
                 smoothClick(at: CGPoint(x: pf.midX, y: pf.midY), moveDuration: 0.5)
                 log("Waiting 16s for Debian 13 graphical login screen...")
                 try await Task.sleep(nanoseconds: 16_000_000_000)
 
                 if let mfr = axFrame(mw) {
+                    let sidebarW: CGFloat
+                    if let outline = sidebarOutline(in: mw), let ofr = axFrame(outline), ofr.width > 100 {
+                        sidebarW = max(200, ofr.maxX - mfr.minX)
+                    } else {
+                        sidebarW = 240
+                    }
+                    let detailX = mfr.minX + sidebarW
+                    let detailW = mfr.width - sidebarW
+                    let detailY = mfr.minY + 52
+                    let detailH = min(detailW / 1.6, mfr.height - 52)
+                    let vmW = min(detailW, detailH * 1.6)
+                    let vmX = detailX + (detailW - vmW) / 2
                     let userFieldPt = CGPoint(
-                        x: mfr.minX + 240 + (mfr.width - 240) * 0.57,
-                        y: mfr.minY + 52 + 525 * 0.44
+                        x: round(vmX + vmW * 0.53),
+                        y: round(detailY + detailH * 0.47)
                     )
                     log("Clicking username field at (\(Int(userFieldPt.x)), \(Int(userFieldPt.y))) and logging in as debian / debian")
                     smoothClick(at: userFieldPt, moveDuration: 0.55)
@@ -633,8 +822,30 @@ struct DemoRecorder {
                     sendKey(36, delayMs: 200) // Return
                 }
 
-                log("Waiting 8s for Debian 13 XFCE desktop to load...")
-                try await Task.sleep(nanoseconds: 8_000_000_000)
+                log("Waiting 7s for Debian 13 XFCE desktop to load...")
+                try await Task.sleep(nanoseconds: 7_000_000_000)
+            }
+
+            // 6. Create and start My Debian 2 (wait until login screen) and My Debian 3 (booting), then click all 3 top-to-bottom
+            try await addExtraVM(in: mw, name: "My Debian 2", postStartWaitSeconds: 16.0)
+            try await addExtraVM(in: mw, name: "My Debian 3", postStartWaitSeconds: 2.0)
+
+            if let outline = sidebarOutline(in: mw) {
+                var rows: [AXUIElement] = []
+                findAllAX(in: outline, matching: { axString($0, kAXRoleAttribute) == "AXRow" }, into: &rows)
+                let sortedRows = rows.compactMap { row -> (AXUIElement, CGRect)? in
+                    guard let frame = axFrame(row) else { return nil }
+                    return (row, frame)
+                }.sorted { $0.1.minY < $1.1.minY }
+                log("Clicking all \(sortedRows.count) sidebar VM rows from top to bottom")
+                for (idx, (_, frame)) in sortedRows.enumerated() {
+                    log("Selecting sidebar row #\(idx + 1) at (\(Int(frame.midX)), \(Int(frame.midY)))")
+                    smoothClick(at: CGPoint(x: frame.midX, y: frame.midY), moveDuration: 0.45)
+                    let pauseNs: UInt64 = (idx == sortedRows.count - 1) ? 10_000_000_000 : 2_000_000_000
+                    try await Task.sleep(nanoseconds: pauseNs)
+                }
+            } else {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
             }
 
             let data = try JSONEncoder().encode(timeline)

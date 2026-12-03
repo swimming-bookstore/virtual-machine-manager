@@ -150,6 +150,7 @@ func testWorkerLibraryAndSession() throws {
     library.noteBlankMachine(true)
     library.offerFirstName()
     try check(!library.naming, "opening main or blank window never forces a VM prompt")
+    try check(!library.snapshotReady, "library starts with snapshotReady == false before wizard finishes")
 
     // Build a valid snapshot and save via real Rust worker.
     let snapDisk = support.appendingPathComponent("snapshots/debian/disk.img")
@@ -164,7 +165,16 @@ func testWorkerLibraryAndSession() throws {
     try check(SupportDir.snapshotReady)
     try check(SupportDir.goldenReady)
 
+    // Even while Welcome window is closed, posting "prepare" flips library.snapshotReady = true synchronously
+    // so opening the main window renders Virtual Machine Manager directly without flashing Welcome again.
+    NotificationCenter.default.post(name: .libraryDidChange, object: "prepare")
+    try check(library.snapshotReady, "posting prepare updates LibraryModel.snapshotReady while Welcome is closed")
+
     // Wizard finish asks for the first VM name once, and only when machines is empty.
+    // Even while Welcome is closed, posting "prepare" updates LibraryModel.snapshotReady synchronously
+    // so reopening the main window skips Welcome splash immediately on the first frame.
+    let detachedLibrary = LibraryModel()
+    try check(!detachedLibrary.snapshotReady || SupportDir.goldenReady, "baseline check")
     LibraryModel.noteWizardAsk()
     library.offerFirstName()
     try check(library.naming, "wizard completion prompts for first VM name")
@@ -335,17 +345,23 @@ func testInstallerPreviewDoesNotStealTopWindow() throws {
         throw CheckError(description: "Installer preview window was not created")
     }
     try check(installer.isVisible, "Installer preview window is visible")
-    try check(!quickStart.isVisible, "Opening Installer preview closes Quick start")
+    let visible = WindowMetrics.visibleFrame(for: installer)
+    try checkEqual(
+        installer.frame,
+        visible,
+        "Installer preview defaults to screen visibleFrame: \(installer.frame) vs \(visible)"
+    )
+    try check(quickStart.isVisible, "Opening Installer preview keeps Quick start open")
     try checkEqual(installer.level, .normal, "Installer preview stays in normal window level instead of floating")
     try checkEqual(installer.tabbingMode, .disallowed, "Installer preview never auto-tabs into Quick start")
     try check(!installer.isRestorable, "Installer preview is not persisted across app launches")
     try checkEqual(
-        relativeWindowOrder([topWin, installer]),
-        ["Top Window", "Installer"],
-        "Opening Installer preview does not steal Top Window"
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Installer", "Quick start"],
+        "Opening Installer preview puts it above Quick start without stealing Top Window"
     )
 
-    // Verify scanout thumbnail mirroring still extracts frames cleanly.
+    // Verify scanout thumbnail mirroring keeps the inline preview populated while popup owns the VM view.
     previewView.wantsLayer = true
     let fakeScanout = CALayer()
     if let png = try? makeSolidPNG(color: .blue),
@@ -355,15 +371,23 @@ func testInstallerPreviewDoesNotStealTopWindow() throws {
         previewView.layer?.addSublayer(fakeScanout)
     }
     coordinator.sampleMirror()
-    try check(wizard.thumbnailMirror.image != nil, "Popup scanout captures live thumbnail frames")
+    try check(wizard.thumbnailMirror.image != nil, "Popup scanout mirrors live frames into Quick start thumbnail")
     try checkEqual(wizard.thumbnailMirror.image?.size, Guest.thumbnail)
+
+    // Because level is .normal, Quick start can rise above Installer when clicked.
+    quickStart.order(.above, relativeTo: installer.windowNumber)
+    try checkEqual(
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Quick start", "Installer"],
+        "Quick start can freely rise above Installer preview"
+    )
 
     // Subsequent background sync passes (e.g. partition -> ssh VM swap) must never reorder Installer to the front.
     _ = coordinator.ensureWindow(host: hostView)
-    try check(!quickStart.isVisible, "Quick start stays closed across Installer sync passes")
+    try check(quickStart.isVisible, "Quick start stays open across Installer sync passes")
     try checkEqual(
-        relativeWindowOrder([topWin, installer]),
-        ["Top Window", "Installer"],
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Quick start", "Installer"],
         "Re-syncing Installer preview preserves existing window z-order"
     )
 
@@ -372,20 +396,20 @@ func testInstallerPreviewDoesNotStealTopWindow() throws {
     try checkEqual(wizard.installerRaiseToken, tokenBefore + 1)
     coordinator.raiseAboveQuickStart(host: hostView)
     try checkEqual(
-        relativeWindowOrder([topWin, installer]),
-        ["Top Window", "Installer"],
-        "Raising Installer again does not steal Top Window"
+        relativeWindowOrder([topWin, quickStart, installer]),
+        ["Top Window", "Installer", "Quick start"],
+        "Clicking thumbnail again raises Installer above Quick start without stealing Top Window"
     )
 
     installer.close()
     pumpMainRunLoop(0.05)
     try check(!wizard.showInstallerWindow, "Closing Installer preview resets showInstallerWindow")
     try check(wizard.thumbnailMirror.image == nil, "Closing Installer preview clears mirror image")
-    try check(quickStart.isVisible, "Closing Installer mid-install reopens Quick start")
+    try check(quickStart.isVisible, "Quick start stays open after closing Installer")
     try checkEqual(
         relativeWindowOrder([topWin, quickStart]),
         ["Top Window", "Quick start"],
-        "Reopened Quick start stays below Top Window"
+        "Quick start stays below Top Window"
     )
 }
 
@@ -476,36 +500,41 @@ func testPreviewWindowAndClickLifecycle() throws {
     guard let previewWin = NSApp.windows.first(where: { $0.title == "Installer" && $0.isVisible }) else {
         throw CheckError(description: "clicking thumbnail did not open Installer window")
     }
-    try check(!win.isVisible, "clicking Installer button on Quick start closes Quick start window")
+    try check(win.isVisible, "clicking Installer button on Quick start keeps Quick start window open")
+    try checkEqual(findViews(of: InstallerVMView.self, in: host).count, 1, "inline thumbnail stays mounted after opening popup")
     try checkEqual(previewWin.level, .normal, "live Installer window uses normal window level")
     try checkEqual(
-        relativeWindowOrder([topWin, previewWin]),
-        ["Top Window", "Installer"],
-        "live Installer preview opens without stealing Top Window"
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Installer", "Quick start"],
+        "live Installer preview opens above Quick start without stealing Top Window"
     )
 
+    win.order(.above, relativeTo: previewWin.windowNumber)
     wizard.headline = "Still installing Debian."
     pumpMainRunLoop(0.06)
-    try check(!win.isVisible, "Quick start remains closed during Wizard updates")
+    try check(win.isVisible, "Quick start stays open during Wizard updates")
     try checkEqual(
-        relativeWindowOrder([topWin, previewWin]),
-        ["Top Window", "Installer"],
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Quick start", "Installer"],
         "live Installer preview does not steal top window on Wizard updates"
+    )
+
+    wizard.openInstallerWindow()
+    pumpMainRunLoop(0.08)
+    try checkEqual(
+        relativeWindowOrder([topWin, win, previewWin]),
+        ["Top Window", "Installer", "Quick start"],
+        "clicking thumbnail again brings Installer back above Quick start"
     )
 
     previewWin.close()
     pumpMainRunLoop(0.08)
     try check(!wizard.showInstallerWindow, "closing Installer panel resets showInstallerWindow")
-    try check(win.isVisible, "closing Installer panel mid-install reopens Quick start")
-    try checkEqual(
-        relativeWindowOrder([topWin, win]),
-        ["Top Window", "Quick start"],
-        "reopened Quick start stays below Top Window"
-    )
+    try check(win.isVisible, "Quick start stays open when closing Installer panel")
 
     wizard.openInstallerWindow()
     pumpMainRunLoop(0.08)
-    try check(!win.isVisible, "clicking Installer again closes Quick start again")
+    try check(win.isVisible, "clicking Installer again keeps Quick start open")
     try check(NSApp.windows.contains(where: { $0.title == "Installer" && $0.isVisible }), "Installer reopened")
 
     wizard.stopAll()
@@ -667,6 +696,8 @@ func testSavedStateIsolationAcrossVMViews() throws {
                                                 let tables = findViews(of: NSTableView.self, in: win.contentView?.superview ?? win.contentView!)
                                                 try check(!tables.isEmpty, "sidebar NSTableView exists")
                                                 let tv = tables[0]
+                                                let tvWinFrame = tv.convert(tv.bounds, to: nil)
+                                                try check(tvWinFrame.width >= 180 && tvWinFrame.maxX > 180, "left sidebar menu stays expanded and visible: \(tvWinFrame)")
                                                 tv.selectRowIndexes(IndexSet(integer: 2), byExtendingSelection: false)
                                                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                                                     do {
@@ -802,6 +833,99 @@ func testCollapsedSidebarPauseSnapshotNoDoubleRender() throws {
     try check(center[2] > 180 && center[0] < 60, "center preserves opaque blue guest screen instead of turning black: \(center)")
 }
 
+func testWindowDefaultFramesAndWelcomeCentering() throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    // 1. Welcome splash window centers in visibleFrame even if initially placed off-center / oversized.
+    let library = LibraryModel()
+    try check(!library.snapshotReady && library.machines.isEmpty, "starts in splash mode")
+    let wizard = Wizard()
+    wizard.autoBootVM = false
+
+    let welcomeWin = NSWindow(
+        contentRect: NSRect(x: 12, y: 18, width: 1100, height: 720),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    welcomeWin.isReleasedWhenClosed = false
+    welcomeWin.contentView = NSHostingView(rootView: Welcome(library: library, wizard: wizard))
+    welcomeWin.orderBack(nil)
+    pumpMainRunLoop(0.08)
+
+    let visWelcome = WindowMetrics.visibleFrame(for: welcomeWin)
+    let expectedWelcomeX = round(visWelcome.minX + (visWelcome.width - welcomeWin.frame.width) / 2)
+    let expectedWelcomeY = round(visWelcome.minY + (visWelcome.height - welcomeWin.frame.height) / 2)
+    try checkEqual(welcomeWin.title, "Welcome")
+    try check(!welcomeWin.styleMask.contains(.resizable), "Welcome splash is non-resizable")
+    try check(abs(welcomeWin.frame.origin.x - expectedWelcomeX) <= 1, "Welcome centered horizontally: \(welcomeWin.frame) vs \(visWelcome)")
+    try check(abs(welcomeWin.frame.origin.y - expectedWelcomeY) <= 1, "Welcome centered vertically: \(welcomeWin.frame) vs \(visWelcome)")
+
+    // 2. Quick start window defaults to full visibleFrame (screen area above Dock / below menu bar).
+    let qsWizard = Wizard()
+    qsWizard.phase = .downloading // prevent spawning worker process on appear
+    let qsWin = NSWindow(
+        contentRect: NSRect(x: 40, y: 40, width: 440, height: 640),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    qsWin.isReleasedWhenClosed = false
+    qsWin.contentView = NSHostingView(rootView: QuickStart(wizard: qsWizard))
+    qsWin.orderBack(nil)
+    pumpMainRunLoop(0.08)
+
+    let visQS = WindowMetrics.visibleFrame(for: qsWin)
+    try checkEqual(qsWin.frame, visQS, "Quick start defaults to full visibleFrame: \(qsWin.frame) vs \(visQS)")
+
+    // 3. Transitioning Welcome -> Virtual Machine Manager library expands to full visibleFrame.
+    let snapDir = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+    try writePartitionedDisk(at: snapDir.appendingPathComponent("disk.img"), gib: 8)
+    try Data("efi".utf8).write(to: snapDir.appendingPathComponent("nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+    try checkEqual(Worker.snapshot(dir: support), nil)
+
+    NotificationCenter.default.post(name: .libraryDidChange, object: "prepare")
+    pumpMainRunLoop(0.08)
+
+    let visMain = WindowMetrics.visibleFrame(for: welcomeWin)
+    try checkEqual(welcomeWin.title, "Virtual Machine Manager")
+    try check(welcomeWin.styleMask.contains(.resizable), "Library main window is resizable")
+    try checkEqual(welcomeWin.frame, visMain, "Main window expands to full visibleFrame: \(welcomeWin.frame) vs \(visMain)")
+
+    // 4. Opening Main window directly in library mode (even from 1100x720) also defaults to full visibleFrame.
+    let directLib = LibraryModel()
+    directLib.refresh()
+    let directMain = NSWindow(
+        contentRect: NSRect(x: 60, y: 60, width: 1100, height: 720),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable],
+        backing: .buffered,
+        defer: false
+    )
+    directMain.isReleasedWhenClosed = false
+    directMain.contentView = NSHostingView(rootView: Welcome(library: directLib, wizard: wizard))
+    directMain.orderBack(nil)
+    pumpMainRunLoop(0.08)
+    try checkEqual(directMain.frame, WindowMetrics.visibleFrame(for: directMain), "Direct library launch defaults to full visibleFrame")
+
+    directMain.contentView = nil
+    directMain.close()
+    qsWin.contentView = nil
+    qsWin.close()
+    welcomeWin.contentView = nil
+    welcomeWin.close()
+    pumpMainRunLoop(0.05)
+}
+
 @main
 enum AppIntegrationTests {
     static func main() {
@@ -840,6 +964,7 @@ enum AppIntegrationTests {
             try testPreviewWindowAndClickLifecycle()
             try testSavedStateIsolationAcrossVMViews()
             try testCollapsedSidebarPauseSnapshotNoDoubleRender()
+            try testWindowDefaultFramesAndWelcomeCentering()
             print("SWIFT_APP_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))

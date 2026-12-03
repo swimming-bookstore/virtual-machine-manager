@@ -182,18 +182,14 @@ final class Wizard: ObservableObject {
     lazy var installerCoordinator = InstallerPreviewPanel.Coordinator(wizard: self)
 
     private var openMainWindow: (() -> Void)?
-    private var openQuickStartWindow: (() -> Void)?
     private var dismissQuickStartWindow: (() -> Void)?
-    private weak var lastQuickStartWindow: NSWindow?
     private var didPresentLibrary = false
 
     func bindSceneActions(
         openMain: @escaping () -> Void,
-        openQuickStart: @escaping () -> Void,
         dismissQuickStart: @escaping () -> Void
     ) {
         openMainWindow = openMain
-        openQuickStartWindow = openQuickStart
         dismissQuickStartWindow = dismissQuickStart
     }
 
@@ -213,58 +209,34 @@ final class Wizard: ObservableObject {
         }
     }
 
-    fileprivate func closeQuickStartForInstaller(anchor: NSWindow?) {
-        if let anchor, AppWindow.isQuickStart(anchor) {
-            lastQuickStartWindow = anchor
-        } else if let current = NSApp.windows.first(where: { AppWindow.isQuickStart($0) && $0.isVisible }) {
-            lastQuickStartWindow = current
-        }
-        dismissQuickStartWindow?()
-        if let anchor, AppWindow.isQuickStart(anchor), anchor.isVisible {
-            anchor.close()
-        }
-        AppWindow.closeQuickStart()
-    }
-
-    func reopenQuickStartWindow() {
-        let candidate = lastQuickStartWindow
-            ?? installerCoordinator.hostView?.window
-            ?? NSApp.windows.last(where: { AppWindow.isQuickStart($0) })
-        if let existing = candidate {
-            guard !existing.isVisible else { return }
-            let visibleAppWindows = (NSWindow.windowNumbers(options: []) ?? [])
-                .compactMap { NSApp.window(withWindowNumber: $0.intValue) }
-                .filter { $0 !== existing && $0.isVisible && !$0.isMiniaturized }
-            if NSApp.isActive, visibleAppWindows.isEmpty {
-                openQuickStartWindow?()
-                if !existing.isVisible {
-                    existing.makeKeyAndOrderFront(nil)
-                }
-            } else if let front = visibleAppWindows.first, front.windowNumber > 0 {
-                existing.order(.below, relativeTo: front.windowNumber)
-            } else {
-                existing.orderBack(nil)
-            }
-        } else {
-            openQuickStartWindow?()
-        }
-    }
-
     func presentLibraryAndCloseWizard() {
         guard !didPresentLibrary else { return }
         didPresentLibrary = true
-        let hasMainScene = openMainWindow != nil || NSApp.windows.contains(where: { AppWindow.isMain($0) })
-        if hasMainScene {
-            LibraryModel.noteWizardAsk()
-            NotificationCenter.default.post(name: .libraryDidChange, object: "name")
-            if let window = NSApp.windows.first(where: { AppWindow.isMain($0) }) {
-                window.makeKeyAndOrderFront(nil)
-            } else {
-                openMainWindow?()
-            }
+        showInstallerWindow = false
+        installerCoordinator.close()
+        let allMains = NSApp.windows.filter { AppWindow.isMain($0) }
+        let visibleMain = allMains.first { $0.isVisible }
+        guard visibleMain != nil || openMainWindow != nil else { return }
+
+        LibraryModel.noteWizardAsk()
+        // Synchronously refreshes LibraryModel.snapshotReady = true BEFORE opening the main window,
+        // so Welcome splash never renders again and the window opens directly at full library size.
+        NotificationCenter.default.post(name: .libraryDidChange, object: "prepare")
+        for win in allMains {
+            AppWindow.prepareLibraryFrame(win, fillScreen: true)
         }
+
+        if let window = visibleMain {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindow?()
+        }
+
         DispatchQueue.main.async { [weak self] in
-            self?.showInstallerWindow = false
+            for win in NSApp.windows where AppWindow.isMain(win) {
+                AppWindow.prepareLibraryFrame(win, fillScreen: true)
+            }
+            NotificationCenter.default.post(name: .libraryDidChange, object: "name")
             self?.dismissQuickStartWindow?()
             AppWindow.closeQuickStart()
         }
@@ -644,6 +616,8 @@ final class Wizard: ObservableObject {
         probingSSH = false
         GuestSSH.stop()
         phase = .savingSnapshot
+        showInstallerWindow = false
+        installerCoordinator.close()
         error = nil
         applyState("partition", state: "done")
         applyState("ssh", state: "done")
@@ -747,15 +721,12 @@ final class Wizard: ObservableObject {
     }
 
     private func failStep(_ id: String, _ message: String, headline: String) {
-        let wasShowingInstaller = showInstallerWindow
         showInstallerWindow = false
+        installerCoordinator.close()
         error = message
         self.headline = headline
         phase = .failed
         applyState(id, state: "fail")
-        if wasShowingInstaller {
-            reopenQuickStartWindow()
-        }
     }
 
     private func failCurrent() {
@@ -1327,11 +1298,19 @@ struct InstallerPreviewPanel: NSViewRepresentable {
                 _ = window
                 return previewView
             }
-            let preview = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.scanoutSize))
+            let anchor = anchorWindow(host: host)
+            let visible = WindowMetrics.visibleFrame(for: anchor)
+            let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+            let contentRect = NSWindow.contentRect(forFrameRect: visible, styleMask: styleMask)
+            let contentSize = NSSize(
+                width: max(Guest.installerMin.width, contentRect.width),
+                height: max(Guest.installerMin.height, contentRect.height)
+            )
+            let preview = InstallerVMView(frame: NSRect(origin: .zero, size: contentSize))
             preview.autoresizingMask = [.width, .height]
             let window = NSWindow(
-                contentRect: preview.frame,
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                contentRect: NSRect(origin: .zero, size: contentSize),
+                styleMask: styleMask,
                 backing: .buffered,
                 defer: false
             )
@@ -1343,20 +1322,16 @@ struct InstallerPreviewPanel: NSViewRepresentable {
             window.tabbingMode = .disallowed
             window.hidesOnDeactivate = false
             window.level = .normal
-            window.contentMinSize = Guest.installerMin
+            window.contentMinSize = NSSize(
+                width: min(Guest.installerMin.width, visible.width),
+                height: min(Guest.installerMin.height, visible.height)
+            )
             window.contentView = preview
             window.delegate = self
-
-            let anchor = anchorWindow(host: host)
-            if let visible = (anchor?.screen ?? NSScreen.main)?.visibleFrame {
-                let x = max(visible.minX, round(visible.minX + (visible.width - window.frame.width) / 2))
-                let y = max(visible.minY, round(visible.minY + (visible.height - window.frame.height) / 2))
-                window.setFrameOrigin(NSPoint(x: x, y: y))
-            }
+            window.setFrame(visible, display: false)
             self.previewView = preview
             self.window = window
             raiseAboveQuickStart(host: host)
-            wizard?.closeQuickStartForInstaller(anchor: anchor)
             return preview
         }
 
@@ -1379,9 +1354,6 @@ struct InstallerPreviewPanel: NSViewRepresentable {
                 window.order(.below, relativeTo: frontAppWindow.windowNumber)
             } else {
                 window.orderBack(nil)
-            }
-            if anchor != nil {
-                wizard?.closeQuickStartForInstaller(anchor: anchor)
             }
         }
 
@@ -1429,14 +1401,7 @@ struct InstallerPreviewPanel: NSViewRepresentable {
             previewView = nil
             window = nil
             DispatchQueue.main.async { [weak wizard] in
-                guard let wizard else { return }
-                let reopenQuickStart = wizard.showInstallerWindow
-                    && wizard.isActive
-                    && wizard.phase != .savingSnapshot
-                wizard.showInstallerWindow = false
-                if reopenQuickStart {
-                    wizard.reopenQuickStartWindow()
-                }
+                wizard?.showInstallerWindow = false
             }
         }
 
@@ -1452,34 +1417,80 @@ private struct FitWindowHeight: NSViewRepresentable {
     func updateNSView(_ nsView: FitView, context: Context) { nsView.fitIfNeeded() }
 
     final class FitView: NSView {
+        private weak var configuredWindow: NSWindow?
+        private var initialShowPending = false
+        private var closeObserver: NSObjectProtocol?
+        private var keyObserver: NSObjectProtocol?
+        private var closed = false
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            fitIfNeeded()
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+            closeObserver = nil
+            keyObserver = nil
+            closed = false
+            if let window {
+                closeObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.closed = true
+                    self?.configuredWindow = nil
+                    self?.initialShowPending = true
+                }
+                keyObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didBecomeKeyNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    if self.closed {
+                        self.closed = false
+                        self.applyInitialIfNeeded()
+                    } else if self.initialShowPending, let window = self.window {
+                        self.initialShowPending = false
+                        AppWindow.prepareQuickStartFrame(window, fillScreen: true)
+                    }
+                }
+            }
+            applyInitialIfNeeded()
+        }
+
+        deinit {
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
         }
 
         func fitIfNeeded() {
-            guard window != nil else { return }
-            DispatchQueue.main.async { [weak self] in self?.apply() }
+            guard let window else { return }
+            if configuredWindow !== window {
+                applyInitialIfNeeded()
+                return
+            }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                AppWindow.prepareQuickStartFrame(window, fillScreen: false)
+            }
         }
 
-        private func apply() {
-            guard let window, let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
-            let contentRect = window.contentRect(forFrameRect: window.frame)
-            let chrome = window.frame.height - contentRect.height
-            let maxContent = max(WindowMetrics.quickStartMinHeight, visible.height - chrome)
-            let minSize = NSSize(width: WindowMetrics.quickStartWidth, height: WindowMetrics.quickStartMinHeight)
-            let maxSize = NSSize(width: max(WindowMetrics.quickStartWidth, visible.width), height: maxContent)
-            if window.contentMinSize != minSize { window.contentMinSize = minSize }
-            if window.contentMaxSize != maxSize { window.contentMaxSize = maxSize }
-            var frame = window.frame
-            if frame.height > visible.height { frame.size.height = visible.height }
-            if frame.width > visible.width { frame.size.width = visible.width }
-            if frame.maxY > visible.maxY { frame.origin.y -= frame.maxY - visible.maxY }
-            if frame.minY < visible.minY { frame.origin.y = visible.minY }
-            if frame.minX < visible.minX { frame.origin.x = visible.minX }
-            if frame.maxX > visible.maxX { frame.origin.x -= frame.maxX - visible.maxX }
-            if frame != window.frame {
-                window.setFrame(frame, display: true)
+        private func applyInitialIfNeeded() {
+            guard let window else { return }
+            let needsInitialFill = (configuredWindow !== window)
+            configuredWindow = window
+            if needsInitialFill {
+                initialShowPending = !window.isVisible
+            }
+            AppWindow.prepareQuickStartFrame(window, fillScreen: needsInitialFill)
+            if needsInitialFill {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, self.window === window else { return }
+                    AppWindow.prepareQuickStartFrame(window, fillScreen: true)
+                    if window.isVisible {
+                        self.initialShowPending = false
+                    }
+                }
             }
         }
     }
@@ -1497,8 +1508,10 @@ struct QuickStart: View {
             .onAppear {
                 wizard.bindSceneActions(
                     openMain: { openWindow(id: "main") },
-                    openQuickStart: { openWindow(id: "quick-start") },
-                    dismissQuickStart: { dismissWindow(id: "quick-start") }
+                    dismissQuickStart: {
+                        dismissWindow(id: "quick-start")
+                        AppWindow.closeQuickStart()
+                    }
                 )
                 wizard.start()
             }
@@ -1550,7 +1563,7 @@ struct QuickStart: View {
         .padding(WindowMetrics.pagePad)
         .frame(
             minWidth: WindowMetrics.quickStartWidth,
-            idealWidth: WindowMetrics.quickStartWidth,
+            idealWidth: WindowMetrics.quickStart.width,
             maxWidth: .infinity,
             minHeight: WindowMetrics.quickStartMinHeight,
             idealHeight: WindowMetrics.quickStart.height,
