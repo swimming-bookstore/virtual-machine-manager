@@ -76,7 +76,7 @@ pub fn preseed_cfg(example: &str) -> Result<String> {
 /// shows `/dev/sda` as a comment, so the disk and the boot device are named here.
 /// The example already uses LVM and the atomic recipe. This file does not set
 /// `partman-auto/method`, because an older copy forced regular and that overrode it.
-/// The account is debian / debian. The host key is still copied in late_command.
+/// The account is debian / debian; cloud-init (`cidata.img`) sets the hostname and SSH key on boot.
 /// tasksel installs only the XFCE desktop task.
 /// `tasksel/first` names `xfce-desktop` directly, so the GNOME default behind
 /// `desktop` is never read. pkgsel/include installs openssh-server, spice-vdagent, and git.
@@ -115,6 +115,26 @@ pub fn write_preseed(support: &Path) -> Result<()> {
     crate::write_atomic(&installer_dir(support)?.join(FILE), &image(&example)?)
 }
 
+pub fn preseed_ready(support: &Path) -> bool {
+    let Ok(example) = read_example(support) else {
+        return false;
+    };
+    let Ok(want) = image(&example) else {
+        return false;
+    };
+    fs::read(support.join(DIR).join(FILE)).ok().as_ref() == Some(&want)
+}
+
+pub fn boot_ready(support: &Path) -> bool {
+    let Ok(key) = read_key(&support.join("ssh").join(AUTHORIZED)) else {
+        return false;
+    };
+    let Ok(example) = read_example(support) else {
+        return false;
+    };
+    already_patched(&support.join(DIR).join(BOOT), &key, &example)
+}
+
 fn installer_dir(support: &Path) -> Result<PathBuf> {
     let dir = support.join(DIR);
     fs::create_dir_all(&dir).map_err(|err| anyhow!("cannot create {}: {err}", dir.display()))?;
@@ -130,6 +150,7 @@ pub fn write_guest_disk(support: &Path) -> Result<(PathBuf, bool)> {
     fs::create_dir_all(&guest)
         .map_err(|err| anyhow!("cannot create {}: {err}", guest.display()))?;
     let disk = guest.join(DISK);
+    crate::seed::write(support, &guest, "snapshot", MACHINE)?;
     if disk.is_file() {
         return Ok((disk, false));
     }
@@ -939,6 +960,103 @@ fn put_u32(out: &mut [u8], n: u32) {
     out[..4].copy_from_slice(&n.to_le_bytes());
 }
 
+/// Fixed-size FAT12 image with a volume label root entry and VFAT LFN slots.
+pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let bps = 512usize;
+    let mut disk = vec![0u8; size];
+    let sectors = u16::try_from(size / bps).map_err(|_| anyhow!("vfat image is too large"))?;
+    disk[0] = 0xeb;
+    disk[1] = 0x3c;
+    disk[2] = 0x90;
+    disk[3..11].copy_from_slice(b"MSWIN4.1");
+    put_u16(&mut disk[11..], bps as u16);
+    disk[13] = 1;
+    put_u16(&mut disk[14..], 1);
+    disk[16] = 1;
+    put_u16(&mut disk[17..], 32);
+    put_u16(&mut disk[19..], sectors);
+    disk[21] = 0xf8;
+    put_u16(&mut disk[22..], 1);
+    put_u16(&mut disk[24..], 32);
+    put_u16(&mut disk[26..], 2);
+    disk[36] = 0x80;
+    disk[38] = 0x29;
+    disk[39..43].copy_from_slice(&0x5630_4d4du32.to_le_bytes());
+    let mut vol = [b' '; 11];
+    for (i, b) in label.bytes().take(11).enumerate() {
+        vol[i] = b.to_ascii_uppercase();
+    }
+    disk[43..54].copy_from_slice(&vol);
+    disk[54..62].copy_from_slice(b"FAT12   ");
+    disk[510] = 0x55;
+    disk[511] = 0xaa;
+
+    let fat = bps;
+    disk[fat] = 0xf8;
+    disk[fat + 1] = 0xff;
+    disk[fat + 2] = 0xff;
+    let root = fat + bps;
+    let data = root + 1024;
+    disk[root..root + 11].copy_from_slice(&vol);
+    disk[root + 11] = 0x08;
+    let mut slot_idx = 1usize;
+    let mut cluster = 2u16;
+
+    for (idx, (name, body)) in files.iter().enumerate() {
+        let mut short = [b' '; 11];
+        let clean: Vec<u8> = name
+            .bytes()
+            .filter(|b| b.is_ascii_alphanumeric())
+            .map(|b| b.to_ascii_uppercase())
+            .collect();
+        let take = clean.len().min(6);
+        short[..take].copy_from_slice(&clean[..take]);
+        short[take] = b'~';
+        short[take + 1] = b'0' + ((idx + 1).min(9) as u8);
+        let sum = short.iter().fold(0u8, |acc, &b| acc.rotate_right(1).wrapping_add(b));
+
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let slots = utf16.len().div_ceil(13).max(1);
+        if slot_idx + slots + 1 > 32 {
+            bail!("vfat directory is full");
+        }
+        for rev in (0..slots).rev() {
+            let at = root + slot_idx * 32;
+            disk[at] = (rev + 1) as u8 | if rev + 1 == slots { 0x40 } else { 0 };
+            disk[at + 11] = 0x0f;
+            disk[at + 13] = sum;
+            for (k, &off) in [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].iter().enumerate() {
+                let pos = rev * 13 + k;
+                let ch = if pos < utf16.len() { utf16[pos] } else if pos == utf16.len() { 0 } else { 0xffff };
+                put_u16(&mut disk[at + off..], ch);
+            }
+            slot_idx += 1;
+        }
+        let at = root + slot_idx * 32;
+        disk[at..at + 11].copy_from_slice(&short);
+        disk[at + 11] = 0x20;
+        put_u16(&mut disk[at + 26..], if body.is_empty() { 0 } else { cluster });
+        put_u32(&mut disk[at + 28..], body.len() as u32);
+        slot_idx += 1;
+
+        let mut left = *body;
+        while !left.is_empty() {
+            let file_at = data + (cluster as usize - 2) * bps;
+            if file_at + bps > disk.len() {
+                bail!("vfat image does not fit");
+            }
+            let n = left.len().min(bps);
+            disk[file_at..file_at + n].copy_from_slice(&left[..n]);
+            left = &left[n..];
+            let current = cluster;
+            cluster += 1;
+            let next = if left.is_empty() { 0x0fff } else { cluster };
+            chain(&mut disk, fat, current, next)?;
+        }
+    }
+    Ok(disk)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,11 +1085,14 @@ mod tests {
         assert!(!answers.contains("expert_recipe"));
         assert!(!answers.contains("tmp.mount"));
         assert!(!answers.contains("size=8G"));
-        assert!(answers.contains(&format!("/home/{USER}/")));
+        assert!(answers.contains("passwd/root-login boolean false"));
+        assert!(answers.contains("passwd/user-fullname string debian"));
+        assert!(answers.contains("passwd/username string debian"));
         assert!(answers.contains("passwd/user-password password debian"));
         assert!(answers.contains("passwd/user-password-again password debian"));
         assert!(!answers.contains("user-password-crypted"));
         assert!(!answers.contains("preseed/early_command"));
+        assert!(!answers.contains("preseed/late_command"));
         assert!(!answers.contains("keyboard-configuration"));
         assert!(!answers.contains('#'));
         assert_eq!(boot_args(), "auto=true priority=critical");
@@ -986,19 +1107,12 @@ mod tests {
         assert!(!answers.contains("tasksel/desktop"));
         assert!(!answers.contains("task-xfce-desktop"));
         assert!(!answers.contains("debian-installer/locale"));
-        assert!(answers.contains("d-i pkgsel/include string openssh-server spice-vdagent git"));
+        assert!(answers.contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
+        assert!(answers.contains("cloud-init cloud-init/datasources multiselect NoCloud, None"));
         assert!(!answers.contains("apt-install"));
-        assert!(answers.contains("cp /authorized_keys"));
         assert!(!answers.contains("systemctl enable ssh"));
-        assert!(answers.contains("sync && poweroff"));
+        assert!(!answers.contains("exit/poweroff"));
         assert!(!answers.contains('#'));
-        assert_eq!(
-            answers
-                .lines()
-                .filter(|line| line.contains("late_command"))
-                .count(),
-            1
-        );
         assert!(!disk.windows(b"PRESEED/".len()).any(|w| w == b"PRESEED/"));
         let gzip = preseed_gzip(PUB, &example())?;
         assert!(

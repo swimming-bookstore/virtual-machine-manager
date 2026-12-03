@@ -8,10 +8,24 @@ enum WindowMetrics {
     static let pagePad: CGFloat = 24
     static let quickStartWidth: CGFloat = 440
     static let quickStartMinHeight: CGFloat = 360
-    static let quickStart = CGSize(width: quickStartWidth, height: 640)
     static let splashWidth: CGFloat = 380
-    static let library = CGSize(width: 1100, height: 720)
     static let libraryMin = CGSize(width: 900, height: 560)
+    private static let fallbackStage = CGSize(width: 1280, height: 800)
+
+    /// Usable desktop area excluding the menu bar and the Dock.
+    static func visibleFrame(for window: NSWindow? = nil) -> NSRect {
+        window?.screen?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSScreen.screens.first?.visibleFrame
+            ?? NSRect(origin: .zero, size: fallbackStage)
+    }
+
+    static var defaultStage: CGSize {
+        visibleFrame().size
+    }
+
+    static var quickStart: CGSize { defaultStage }
+    static var library: CGSize { defaultStage }
 }
 
 /// Boots the patched netinst, then the disk the installer writes.
@@ -62,6 +76,10 @@ enum Guest {
             devices.append(try usb(url, readOnly: true))
         }
         devices.append(try guestDisk(disk))
+        let seed = disk.deletingLastPathComponent().appendingPathComponent("cidata.img")
+        if FileManager.default.fileExists(atPath: seed.path) {
+            devices.append(try virtioReadOnly(seed))
+        }
         config.storageDevices = devices
         let graphics = VZVirtioGraphicsDeviceConfiguration()
         graphics.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: scanout.width, heightInPixels: scanout.height)]
@@ -111,6 +129,11 @@ enum Guest {
 
     private static func guestDisk(_ url: URL) throws -> VZVirtioBlockDeviceConfiguration {
         let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: false)
+        return VZVirtioBlockDeviceConfiguration(attachment: attachment)
+    }
+
+    private static func virtioReadOnly(_ url: URL) throws -> VZVirtioBlockDeviceConfiguration {
+        let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: true)
         return VZVirtioBlockDeviceConfiguration(attachment: attachment)
     }
 }

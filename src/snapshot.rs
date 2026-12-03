@@ -99,6 +99,7 @@ pub fn clone_machine(support: &Path, name: Option<&str>) -> Result<Saved> {
         .and_then(|()| crate::write_atomic(&stage.join(MACHINE_ID), &new_machine_id()))
         .and_then(|()| crate::write_atomic(&stage.join(MACHINE_KEY), format!("{key}\n").as_bytes()))
         .and_then(|()| crate::write_atomic(&stage.join(MAC_FILE), format!("{mac}\n").as_bytes()))
+        .and_then(|()| crate::seed::write(support, &stage, &key, &name).map(|_| ()))
         .and_then(|()| fs::rename(&stage, &dest).map_err(Into::into));
     if let Err(err) = staged {
         let _ = fs::remove_dir_all(&stage);
@@ -126,6 +127,11 @@ pub fn rename_machine(support: &Path, disk: &Path, name: &str) -> Result<Saved> 
             dest.display()
         )
     })?;
+    if !pause::is_paused(&dest.join(DISK)) {
+        let key = ensure_machine_key(&dest);
+        let slug = crate::seed::hostname_for(&name);
+        let _ = crate::seed::write(support, &dest, &format!("{key}-{slug}"), &name);
+    }
     Ok(saved(&dest))
 }
 

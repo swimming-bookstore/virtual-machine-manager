@@ -1,0 +1,353 @@
+import Foundation
+import AppKit
+import AVFoundation
+import CoreGraphics
+import CoreImage
+
+struct PixelRect: Codable {
+    var x: Double
+    var y: Double
+    var width: Double
+    var height: Double
+
+    var cgRect: CGRect {
+        CGRect(x: x, y: y, width: width, height: height)
+    }
+}
+
+struct DemoTimeline: Codable {
+    var quickStartClicked: Double = 0
+    var quickStartSettled: Double = 0
+    var installerClicked: Double = 0
+    var installerSettled: Double = 0
+    var installerClosed: Double = 0
+    var snapshotSettled: Double = 0
+    var mainAppeared: Double = 0
+    var mainSettled: Double = 0
+    var stagePixelRect: PixelRect? = nil
+    var quickStartPixelRect: PixelRect? = nil
+    var installerPixelRect: PixelRect? = nil
+    var snapshotPixelRect: PixelRect? = nil
+    var mainPixelRect: PixelRect? = nil
+}
+
+struct Segment {
+    let start: Double
+    let end: Double
+    let speed: Double // 0 means skip
+}
+
+func mapTime(_ src: Double, segments: [Segment]) -> Double? {
+    var out = 0.0
+    for seg in segments {
+        if seg.end <= seg.start { continue }
+        if src < seg.start { break }
+        if src >= seg.start && src < seg.end && seg.speed == 0.0 {
+            return nil
+        }
+        let clamped = min(src, seg.end)
+        if seg.speed > 0 {
+            out += (clamped - seg.start) / seg.speed
+        }
+        if src <= seg.end { break }
+    }
+    return out
+}
+
+func isDIInstallerBlue(_ cg: CGImage) -> Bool {
+    let rep = NSBitmapImageRep(cgImage: cg)
+    let w = cg.width, h = cg.height
+    let probes = [(0.5, 0.2), (0.5, 0.8), (0.3, 0.2), (0.7, 0.8)]
+    var hits = 0
+    for (fx, fy) in probes {
+        guard let c = rep.colorAt(x: Int(Double(w) * fx), y: Int(Double(h) * fy))?.usingColorSpace(.sRGB) else {
+            continue
+        }
+        let r = c.redComponent * 255.0
+        let g = c.greenComponent * 255.0
+        let b = c.blueComponent * 255.0
+        if b > 140 && r < 40 && (b - g) > 100 {
+            hits += 1
+        }
+    }
+    return hits >= 2
+}
+
+func findPostInstallBootStart(asset: AVURLAsset, from startSec: Double, to endSec: Double) async -> Double {
+    guard endSec > startSec + 3.0 else { return endSec }
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.requestedTimeToleranceBefore = CMTime(seconds: 0.1, preferredTimescale: 600)
+    gen.requestedTimeToleranceAfter = CMTime(seconds: 0.1, preferredTimescale: 600)
+
+    let floorSec = max(startSec, endSec - 45.0)
+    var sec = endSec - 0.25
+    while sec >= floorSec {
+        if let (cg, actual) = try? await gen.image(at: CMTime(seconds: sec, preferredTimescale: 600)),
+           isDIInstallerBlue(cg) {
+            let bootStart = min(endSec, CMTimeGetSeconds(actual) + 0.15)
+            print(String(format: "  SSHBoot:     %.2fs (warm reboot + SSH verify over %.1fs raw)", bootStart, endSec - bootStart))
+            return bootStart
+        }
+        sec -= 0.25
+    }
+    return endSec
+}
+
+func resolveStageCrop(_ candidate: CGRect?, stage: CGRect) -> CGRect {
+    guard let c = candidate, c.width > 400, c.height > 400 else { return stage }
+    let stageAspect = stage.width / stage.height
+    let candAspect = c.width / c.height
+    // If window matches stage aspect ratio closely, crop exact window bounds; otherwise show centered on white stage at 1:1
+    if abs(candAspect - stageAspect) < 0.12 {
+        return c
+    }
+    return stage
+}
+
+func cropAndRender(
+    _ srcPB: CVPixelBuffer,
+    cropTopDown: CGRect,
+    into pool: CVPixelBufferPool,
+    ciContext: CIContext,
+    outW: Int,
+    outH: Int
+) -> CVPixelBuffer? {
+    var outPB: CVPixelBuffer?
+    guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &outPB) == kCVReturnSuccess, let dst = outPB else {
+        return nil
+    }
+    let srcW = CGFloat(CVPixelBufferGetWidth(srcPB))
+    let srcH = CGFloat(CVPixelBufferGetHeight(srcPB))
+    let clampedW = min(cropTopDown.width, srcW - max(0, cropTopDown.minX))
+    let clampedH = min(cropTopDown.height, srcH - max(0, cropTopDown.minY))
+    guard clampedW > 10, clampedH > 10 else { return nil }
+
+    let ciCrop = CGRect(
+        x: max(0, cropTopDown.minX),
+        y: max(0, srcH - (max(0, cropTopDown.minY) + clampedH)),
+        width: clampedW,
+        height: clampedH
+    )
+    let outRect = CGRect(x: 0, y: 0, width: CGFloat(outW), height: CGFloat(outH))
+    let bg = CIImage(color: CIColor.white).cropped(to: outRect)
+
+    let cropped = CIImage(cvPixelBuffer: srcPB)
+        .cropped(to: ciCrop)
+        .transformed(by: CGAffineTransform(translationX: -ciCrop.minX, y: -ciCrop.minY))
+
+    let renderedImage: CIImage
+    if abs(ciCrop.width - CGFloat(outW)) <= 2 && abs(ciCrop.height - CGFloat(outH)) <= 2 {
+        let dx = round((CGFloat(outW) - ciCrop.width) / 2)
+        let dy = round((CGFloat(outH) - ciCrop.height) / 2)
+        renderedImage = cropped.transformed(by: CGAffineTransform(translationX: dx, y: dy))
+    } else {
+        let s = min(CGFloat(outW) / ciCrop.width, CGFloat(outH) / ciCrop.height)
+        let sw = ciCrop.width * s
+        let sh = ciCrop.height * s
+        let dx = round((CGFloat(outW) - sw) / 2)
+        let dy = round((CGFloat(outH) - sh) / 2)
+        renderedImage = cropped
+            .transformed(by: CGAffineTransform(scaleX: s, y: s))
+            .transformed(by: CGAffineTransform(translationX: dx, y: dy))
+    }
+
+    let composed = renderedImage.composited(over: bg).cropped(to: outRect)
+    ciContext.render(composed, to: dst, bounds: outRect, colorSpace: CGColorSpaceCreateDeviceRGB())
+    return dst
+}
+
+@main
+struct PolishVideo {
+    static func main() async throws {
+        guard CommandLine.arguments.count >= 4 else {
+            print("Usage: polish_video <raw-input.mp4> <timeline.json> <output.mp4>")
+            exit(1)
+        }
+        let inURL = URL(fileURLWithPath: CommandLine.arguments[1])
+        let timelineURL = URL(fileURLWithPath: CommandLine.arguments[2])
+        let outURL = URL(fileURLWithPath: CommandLine.arguments[3])
+        try? FileManager.default.removeItem(at: outURL)
+
+        let tl = try JSONDecoder().decode(DemoTimeline.self, from: Data(contentsOf: timelineURL))
+        let asset = AVURLAsset(url: inURL)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            print("No video track")
+            exit(1)
+        }
+        let srcSize = try await track.load(.naturalSize)
+
+        let fallbackStage = CGRect(
+            x: 0,
+            y: 0,
+            width: srcSize.width,
+            height: srcSize.height
+        )
+        let rectMain = tl.mainPixelRect?.cgRect ?? tl.stagePixelRect?.cgRect ?? fallbackStage
+        var outW = Int(round(rectMain.width));  if outW % 2 != 0 { outW -= 1 }
+        var outH = Int(round(rectMain.height)); if outH % 2 != 0 { outH -= 1 }
+
+        let rectStage = CGRect(
+            x: rectMain.minX,
+            y: rectMain.minY,
+            width: CGFloat(outW),
+            height: CGFloat(outH)
+        )
+        let rectWelcome    = rectStage
+        let rectQuickStart = resolveStageCrop(tl.quickStartPixelRect?.cgRect, stage: rectStage)
+        let rectInstaller  = resolveStageCrop(tl.installerPixelRect?.cgRect, stage: rectStage)
+        let rectSnapshot   = resolveStageCrop(tl.snapshotPixelRect?.cgRect ?? tl.quickStartPixelRect?.cgRect, stage: rectStage)
+
+        print("Stage & window rects (pixels):")
+        print("  Welcome:     \(rectWelcome)")
+        print("  QuickStart:  \(rectQuickStart)")
+        print("  Installer:   \(rectInstaller)")
+        print("  SnapshotQS:  \(rectSnapshot)")
+        print("  Main:        \(rectStage)")
+        print("  Output:      \(outW)x\(outH)")
+
+        let qsCutStart   = max(0, tl.quickStartClicked - 0.05)
+        let qsCutEnd     = max(qsCutStart, tl.quickStartSettled)
+        let instCutStart = max(qsCutEnd, tl.installerClicked - 0.05)
+        let instCutEnd   = max(instCutStart, tl.installerSettled)
+        let instFastStart = instCutEnd + 1.2
+
+        let rawInstClose = tl.installerClosed > instFastStart ? tl.installerClosed : max(instFastStart, tl.mainAppeared - 0.2)
+        let snapCutStart = max(instFastStart, rawInstClose - 0.06)
+        let snapCutEnd   = max(snapCutStart, tl.snapshotSettled > 0 ? tl.snapshotSettled : rawInstClose)
+        let sshBootStart = await findPostInstallBootStart(asset: asset, from: instFastStart, to: snapCutStart)
+
+        let mainCutStart = max(snapCutEnd, tl.mainAppeared > 0 ? tl.mainAppeared - 0.06 : snapCutEnd)
+        let mainCutEnd   = max(mainCutStart, tl.mainSettled)
+
+        let segments: [Segment] = [
+            Segment(start: 0.0,           end: qsCutStart,    speed: 1.0),  // Welcome + click Quick start
+            Segment(start: qsCutStart,    end: qsCutEnd,      speed: 0.0),  // Skip Quick start spawn/resize
+            Segment(start: qsCutEnd,      end: instCutStart,  speed: 1.0),  // Quick start + click Installer thumbnail
+            Segment(start: instCutStart,  end: instCutEnd,    speed: 0.0),  // Skip Installer spawn/resize
+            Segment(start: instCutEnd,    end: instFastStart, speed: 1.0),  // Installer opens (real time)
+            Segment(start: instFastStart, end: sshBootStart,  speed: 60.0), // 60x time-lapse of Debian installer
+            Segment(start: sshBootStart,  end: snapCutStart,  speed: 2.5),  // Crisp post-install warm reboot + SSH verify
+            Segment(start: snapCutStart,  end: snapCutEnd,    speed: 0.0),  // Skip Installer -> Quick start handoff frame
+            Segment(start: snapCutEnd,    end: mainCutStart,  speed: 1.0),  // 1x Quick start: "SSH login succeeded. Saving snapshot."
+            Segment(start: mainCutStart,  end: mainCutEnd,    speed: 0.0),  // Skip main window + Create sheet slide-in
+            Segment(start: mainCutEnd,    end: 99999.0,       speed: 1.0),  // 1x Create VM #1 + login + 2 extra VMs + sidebar switch
+        ]
+
+        let reader = try AVAssetReader(asset: asset)
+        let readerOut = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        readerOut.alwaysCopiesSampleData = false
+        reader.add(readerOut)
+
+        let writer = try AVAssetWriter(outputURL: outURL, fileType: .mp4)
+        let writerIn = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: outW,
+            AVVideoHeightKey: outH,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 8_000_000,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+                AVVideoMaxKeyFrameIntervalKey: 60,
+            ]
+        ])
+        writerIn.expectsMediaDataInRealTime = false
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: writerIn, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: outW,
+            kCVPixelBufferHeightKey as String: outH,
+        ])
+        writer.add(writerIn)
+
+        reader.startReading()
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        let minFrameGap = 1.0 / 30.0
+        var lastOutSec = -1.0
+        var timeOffset = 0.0
+        var injectedSnapHold = false
+        var lastSnapRendered: CVPixelBuffer? = nil
+        let minSnapDisplayDur = 1.8
+        let rawSnapDur = max(0, mainCutStart - snapCutEnd)
+        var written = 0
+
+        while let sample = readerOut.copyNextSampleBuffer() {
+            guard let pb = CMSampleBufferGetImageBuffer(sample) else { continue }
+            let srcSec = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+            guard let baseOutSec = mapTime(srcSec, segments: segments) else { continue }
+
+            if !injectedSnapHold && srcSec >= mainCutEnd && rawSnapDur > 0.05 && rawSnapDur < minSnapDisplayDur,
+               let holdPB = lastSnapRendered {
+                let extra = minSnapDisplayDur - rawSnapDur
+                var holdT = lastOutSec + minFrameGap
+                let targetEnd = lastOutSec + extra
+                while holdT <= targetEnd {
+                    while !writerIn.isReadyForMoreMediaData { usleep(2_000) }
+                    let pts = CMTime(seconds: holdT, preferredTimescale: 600)
+                    if adaptor.append(holdPB, withPresentationTime: pts) {
+                        lastOutSec = holdT
+                        written += 1
+                    }
+                    holdT += minFrameGap
+                }
+                timeOffset += extra
+                injectedSnapHold = true
+            }
+
+            let outSec = baseOutSec + timeOffset
+
+            if lastOutSec >= 0 && (outSec - lastOutSec) < (minFrameGap * 0.85) {
+                continue
+            }
+
+            while !writerIn.isReadyForMoreMediaData {
+                usleep(2_000)
+            }
+
+            let cropRect: CGRect
+            let isSnapSegment: Bool
+            if srcSec < qsCutStart {
+                cropRect = rectWelcome
+                isSnapSegment = false
+            } else if srcSec < instCutStart {
+                cropRect = rectQuickStart
+                isSnapSegment = false
+            } else if srcSec < snapCutStart {
+                cropRect = rectInstaller
+                isSnapSegment = false
+            } else if srcSec < mainCutStart {
+                cropRect = rectSnapshot
+                isSnapSegment = true
+            } else {
+                cropRect = rectStage
+                isSnapSegment = false
+            }
+
+            guard let pool = adaptor.pixelBufferPool,
+                  let rendered = cropAndRender(pb, cropTopDown: cropRect, into: pool, ciContext: ciContext, outW: outW, outH: outH) else {
+                continue
+            }
+
+            if isSnapSegment {
+                lastSnapRendered = rendered
+            }
+
+            let outPTS = CMTime(seconds: outSec, preferredTimescale: 600)
+            if adaptor.append(rendered, withPresentationTime: outPTS) {
+                lastOutSec = outSec
+                written += 1
+            }
+        }
+
+        writerIn.markAsFinished()
+        await writer.finishWriting()
+        print("Done! Written \(written) frames, final duration: \(String(format: "%.1fs", lastOutSec)), status: \(writer.status.rawValue)")
+        if let err = writer.error {
+            print("Writer error: \(err)")
+            exit(1)
+        }
+    }
+}

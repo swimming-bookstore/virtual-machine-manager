@@ -7,24 +7,46 @@ import IOSurface
 import Virtualization
 
 /// Constant-identity observable wrapper so `Install` and `GuestView` never swap `@ObservedObject` references in place.
+/// Forwards session updates over a bounded `AsyncStream` channel with zero lock re-entrancy.
 final class GuestSlot: ObservableObject {
-    @Published private(set) var session: GuestSession
+    private(set) var session: GuestSession
+    private let channel: AsyncStream<Void>.Continuation
+    private var reader: Task<Void, Never>?
     private var sub: AnyCancellable?
 
     init(_ initial: GuestSession = GuestSession()) {
         self.session = initial
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.channel = continuation
+        self.reader = Task { @MainActor [weak self] in
+            for await _ in stream {
+                self?.objectWillChange.send()
+            }
+        }
         watch(initial)
+    }
+
+    deinit {
+        sub?.cancel()
+        channel.finish()
+        reader?.cancel()
     }
 
     func select(_ next: GuestSession) {
         guard session !== next else { return }
+        sub?.cancel()
+        sub = nil
+        let previous = session
         session = next
         watch(next)
+        channel.yield(())
+        _ = previous
     }
 
     private func watch(_ target: GuestSession) {
-        sub = target.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
+        let channel = self.channel
+        sub = target.objectWillChange.sink { _ in
+            channel.yield(())
         }
     }
 }
@@ -823,7 +845,11 @@ final class GuestSession: ObservableObject {
 
     deinit {
         let running = machine
-        dropMachine()
+        machine = nil
+        running?.delegate = nil
+        if let pane = activePane, pane.boundSession === self, pane.screen.virtualMachine === running {
+            pane.screen.virtualMachine = nil
+        }
         running?.stop { _ in }
     }
 

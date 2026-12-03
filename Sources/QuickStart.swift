@@ -155,10 +155,16 @@ final class Wizard: ObservableObject {
     @Published var diskPath: String?
     @Published var cancelled = false
     @Published var downloading = false
-    @Published var phase: WizardPhase = .idle
-    @Published private(set) var machine: VZVirtualMachine?
+    @Published var phase: WizardPhase = .idle {
+        didSet { syncInstallerWindow() }
+    }
+    @Published private(set) var machine: VZVirtualMachine? {
+        didSet { syncInstallerWindow() }
+    }
     let thumbnailMirror = InstallerMirrorModel()
-    @Published private(set) var installerRaiseToken = 0
+    @Published private(set) var installerRaiseToken = 0 {
+        didSet { syncInstallerWindow() }
+    }
     @Published var showInstallerWindow = false {
         didSet {
             if showInstallerWindow && !oldValue {
@@ -169,15 +175,70 @@ final class Wizard: ObservableObject {
             } else if !showInstallerWindow {
                 thumbnailMirror.image = nil
             }
+            syncInstallerWindow()
         }
     }
     @Published var finishedToLibrary = false
+    lazy var installerCoordinator = InstallerPreviewPanel.Coordinator(wizard: self)
+
+    private var openMainWindow: (() -> Void)?
+    private var dismissQuickStartWindow: (() -> Void)?
+    private var didPresentLibrary = false
+
+    func bindSceneActions(
+        openMain: @escaping () -> Void,
+        dismissQuickStart: @escaping () -> Void
+    ) {
+        openMainWindow = openMain
+        dismissQuickStartWindow = dismissQuickStart
+    }
+
+    private func syncInstallerWindow() {
+        installerCoordinator.scheduleSync(wizard: self, host: installerCoordinator.hostView)
+    }
 
     func openInstallerWindow() {
+        guard phase != .failed else {
+            showInstallerWindow = false
+            return
+        }
         if !showInstallerWindow {
             showInstallerWindow = true
         } else {
             installerRaiseToken += 1
+        }
+    }
+
+    func presentLibraryAndCloseWizard() {
+        guard !didPresentLibrary else { return }
+        didPresentLibrary = true
+        showInstallerWindow = false
+        installerCoordinator.close()
+        let allMains = NSApp.windows.filter { AppWindow.isMain($0) }
+        let visibleMain = allMains.first { $0.isVisible }
+        guard visibleMain != nil || openMainWindow != nil else { return }
+
+        LibraryModel.noteWizardAsk()
+        // Synchronously refreshes LibraryModel.snapshotReady = true BEFORE opening the main window,
+        // so Welcome splash never renders again and the window opens directly at full library size.
+        NotificationCenter.default.post(name: .libraryDidChange, object: "prepare")
+        for win in allMains {
+            AppWindow.prepareLibraryFrame(win, fillScreen: true)
+        }
+
+        if let window = visibleMain {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openMainWindow?()
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            for win in NSApp.windows where AppWindow.isMain(win) {
+                AppWindow.prepareLibraryFrame(win, fillScreen: true)
+            }
+            NotificationCenter.default.post(name: .libraryDidChange, object: "name")
+            self?.dismissQuickStartWindow?()
+            AppWindow.closeQuickStart()
         }
     }
 
@@ -235,6 +296,7 @@ final class Wizard: ObservableObject {
         readyPath = nil
         diskPath = nil
         finishedToLibrary = false
+        didPresentLibrary = false
         rebuildingThisRun = rebuild
         passedRebuild = rebuild
         rebuild = false
@@ -401,11 +463,11 @@ final class Wizard: ObservableObject {
         applyState("partition", state: "done")
         applyState("ssh", state: "done")
         applyState("snapshot", state: "done")
-        showInstallerWindow = false
         phase = .done
         error = nil
         headline = "Debian is installed and shut down. A snapshot is saved for new machines."
         finishedToLibrary = true
+        presentLibraryAndCloseWizard()
     }
 
     private func bootInstaller(iso: String, disk: String) {
@@ -423,6 +485,8 @@ final class Wizard: ObservableObject {
                 preseed: installer.appendingPathComponent("preseed.img"),
                 disk: target
             )
+        } onStarted: { [weak self] in
+            self?.startSSHPolling()
         }
     }
 
@@ -474,6 +538,8 @@ final class Wizard: ObservableObject {
         guard token == vmGeneration else { return }
         switch phase {
         case .installing:
+            sshTimer?.invalidate()
+            sshTimer = nil
             dropMachine()
             if let message {
                 failStep("partition", message, headline: "Installer failed")
@@ -486,6 +552,10 @@ final class Wizard: ObservableObject {
                     "The installer stopped before partitioning the guest disk.",
                     headline: "Installer failed"
                 )
+                return
+            }
+            if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+                saveSnapshot(disk: disk)
                 return
             }
             bootForSSH(disk: disk)
@@ -507,6 +577,11 @@ final class Wizard: ObservableObject {
                     headline: "SSH verification failed"
                 )
             }
+        case .savingSnapshot:
+            dropMachine()
+            if let disk = diskPath {
+                runSnapshotWorker(disk: disk)
+            }
         default:
             break
         }
@@ -521,13 +596,14 @@ final class Wizard: ObservableObject {
     }
 
     private func pollSSH() {
-        guard phase == .verifyingSSH, !probingSSH, let disk = diskPath else { return }
+        guard phase == .installing || phase == .verifyingSSH, !probingSSH, let disk = diskPath else { return }
         probingSSH = true
         let token = vmGeneration
         GuestSSH.probe(beside: URL(fileURLWithPath: disk)) { [weak self] ok in
             guard let self else { return }
             self.probingSSH = false
-            guard self.phase == .verifyingSSH, token == self.vmGeneration else { return }
+            guard self.phase == .installing || self.phase == .verifyingSSH,
+                  token == self.vmGeneration else { return }
             if ok {
                 self.saveSnapshot(disk: disk)
             }
@@ -541,12 +617,29 @@ final class Wizard: ObservableObject {
         GuestSSH.stop()
         phase = .savingSnapshot
         showInstallerWindow = false
+        installerCoordinator.close()
         error = nil
         applyState("partition", state: "done")
         applyState("ssh", state: "done")
         applyState("snapshot", state: "now")
         headline = "SSH login succeeded. Saving snapshot."
 
+        guard let running = machine else {
+            runSnapshotWorker(disk: disk)
+            return
+        }
+        if running.canRequestStop, (try? running.requestStop()) != nil {
+            let token = vmGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+                guard let self, self.phase == .savingSnapshot, token == self.vmGeneration else { return }
+                self.forceStopForSnapshot(disk: disk)
+            }
+        } else {
+            forceStopForSnapshot(disk: disk)
+        }
+    }
+
+    private func forceStopForSnapshot(disk: String) {
         let running = machine
         dropMachine()
         if let running {
@@ -604,6 +697,7 @@ final class Wizard: ObservableObject {
         phase = .idle
         showInstallerWindow = false
         finishedToLibrary = false
+        didPresentLibrary = false
         rebuildingThisRun = false
         sshBoots = 0
     }
@@ -627,6 +721,8 @@ final class Wizard: ObservableObject {
     }
 
     private func failStep(_ id: String, _ message: String, headline: String) {
+        showInstallerWindow = false
+        installerCoordinator.close()
         error = message
         self.headline = headline
         phase = .failed
@@ -1132,22 +1228,27 @@ struct InstallerPreviewPanel: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView(frame: .zero)
+        context.coordinator.hostView = view
         context.coordinator.scheduleSync(wizard: wizard, host: view)
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        context.coordinator.hostView = nsView
         context.coordinator.scheduleSync(wizard: wizard, host: nsView)
     }
 
     static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
-        coordinator.close()
+        if coordinator.hostView === nsView {
+            coordinator.hostView = nil
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(wizard: wizard) }
+    func makeCoordinator() -> Coordinator { wizard.installerCoordinator }
 
     final class Coordinator: NSObject, NSWindowDelegate {
-        let wizard: Wizard
+        weak var wizard: Wizard?
+        weak var hostView: NSView?
         var window: NSWindow?
         var previewView: InstallerVMView?
         private var appliedRaiseToken = 0
@@ -1161,25 +1262,34 @@ struct InstallerPreviewPanel: NSViewRepresentable {
             mirrorTimer?.invalidate()
         }
 
-        func scheduleSync(wizard: Wizard, host: NSView) {
-            DispatchQueue.main.async { [weak self, weak host] in
-                self?.sync(wizard: wizard, host: host)
+        func scheduleSync(wizard: Wizard, host: NSView?) {
+            DispatchQueue.main.async { [weak self, weak wizard, weak host] in
+                guard let self, let wizard else { return }
+                self.sync(wizard: wizard, host: host ?? self.hostView)
             }
         }
 
         func sync(wizard: Wizard, host: NSView?) {
-            guard wizard.showInstallerWindow, let vm = wizard.machine else {
+            guard wizard.showInstallerWindow else {
                 close()
                 return
             }
-            let created = window == nil
-            let preview = ensureWindow(host: host)
-            preview.targetMachine = vm
-            startMirroring()
-            if !created && appliedRaiseToken != wizard.installerRaiseToken {
-                raiseAboveQuickStart(host: host)
+            if let vm = wizard.machine {
+                let created = window == nil
+                let preview = ensureWindow(host: host)
+                preview.targetMachine = vm
+                startMirroring()
+                if !created && appliedRaiseToken != wizard.installerRaiseToken {
+                    raiseAboveQuickStart(host: host)
+                }
+                appliedRaiseToken = wizard.installerRaiseToken
+            } else if wizard.phase == .savingSnapshot {
+                mirrorTimer?.invalidate()
+                mirrorTimer = nil
+                previewView?.detach()
+            } else {
+                close()
             }
-            appliedRaiseToken = wizard.installerRaiseToken
         }
 
         @discardableResult
@@ -1188,11 +1298,19 @@ struct InstallerPreviewPanel: NSViewRepresentable {
                 _ = window
                 return previewView
             }
-            let preview = InstallerVMView(frame: NSRect(origin: .zero, size: Guest.scanoutSize))
+            let anchor = anchorWindow(host: host)
+            let visible = WindowMetrics.visibleFrame(for: anchor)
+            let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+            let contentRect = NSWindow.contentRect(forFrameRect: visible, styleMask: styleMask)
+            let contentSize = NSSize(
+                width: max(Guest.installerMin.width, contentRect.width),
+                height: max(Guest.installerMin.height, contentRect.height)
+            )
+            let preview = InstallerVMView(frame: NSRect(origin: .zero, size: contentSize))
             preview.autoresizingMask = [.width, .height]
             let window = NSWindow(
-                contentRect: preview.frame,
-                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                contentRect: NSRect(origin: .zero, size: contentSize),
+                styleMask: styleMask,
                 backing: .buffered,
                 defer: false
             )
@@ -1204,25 +1322,13 @@ struct InstallerPreviewPanel: NSViewRepresentable {
             window.tabbingMode = .disallowed
             window.hidesOnDeactivate = false
             window.level = .normal
-            window.contentMinSize = Guest.installerMin
+            window.contentMinSize = NSSize(
+                width: min(Guest.installerMin.width, visible.width),
+                height: min(Guest.installerMin.height, visible.height)
+            )
             window.contentView = preview
             window.delegate = self
-
-            let anchor = anchorWindow(host: host)
-            if let anchor {
-                var origin = anchor.frame.origin
-                origin.x += anchor.frame.width + 16
-                if let visible = (anchor.screen ?? NSScreen.main)?.visibleFrame {
-                    if origin.x + window.frame.width > visible.maxX {
-                        origin.x = max(visible.minX, visible.maxX - window.frame.width)
-                    }
-                    if origin.y + window.frame.height > visible.maxY {
-                        origin.y = visible.maxY - window.frame.height
-                    }
-                    if origin.y < visible.minY { origin.y = visible.minY }
-                }
-                window.setFrameOrigin(origin)
-            }
+            window.setFrame(visible, display: false)
             self.previewView = preview
             self.window = window
             raiseAboveQuickStart(host: host)
@@ -1273,7 +1379,7 @@ struct InstallerPreviewPanel: NSViewRepresentable {
                   let shot = scanoutThumbnailImage(from: previewView, targetSize: Guest.thumbnail) else {
                 return
             }
-            wizard.thumbnailMirror.image = shot
+            wizard?.thumbnailMirror.image = shot
         }
 
         func close() {
@@ -1311,34 +1417,80 @@ private struct FitWindowHeight: NSViewRepresentable {
     func updateNSView(_ nsView: FitView, context: Context) { nsView.fitIfNeeded() }
 
     final class FitView: NSView {
+        private weak var configuredWindow: NSWindow?
+        private var initialShowPending = false
+        private var closeObserver: NSObjectProtocol?
+        private var keyObserver: NSObjectProtocol?
+        private var closed = false
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            fitIfNeeded()
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+            closeObserver = nil
+            keyObserver = nil
+            closed = false
+            if let window {
+                closeObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.closed = true
+                    self?.configuredWindow = nil
+                    self?.initialShowPending = true
+                }
+                keyObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didBecomeKeyNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    if self.closed {
+                        self.closed = false
+                        self.applyInitialIfNeeded()
+                    } else if self.initialShowPending, let window = self.window {
+                        self.initialShowPending = false
+                        AppWindow.prepareQuickStartFrame(window, fillScreen: true)
+                    }
+                }
+            }
+            applyInitialIfNeeded()
+        }
+
+        deinit {
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
         }
 
         func fitIfNeeded() {
-            guard window != nil else { return }
-            DispatchQueue.main.async { [weak self] in self?.apply() }
+            guard let window else { return }
+            if configuredWindow !== window {
+                applyInitialIfNeeded()
+                return
+            }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
+                AppWindow.prepareQuickStartFrame(window, fillScreen: false)
+            }
         }
 
-        private func apply() {
-            guard let window, let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
-            let contentRect = window.contentRect(forFrameRect: window.frame)
-            let chrome = window.frame.height - contentRect.height
-            let maxContent = max(WindowMetrics.quickStartMinHeight, visible.height - chrome)
-            let minSize = NSSize(width: WindowMetrics.quickStartWidth, height: WindowMetrics.quickStartMinHeight)
-            let maxSize = NSSize(width: max(WindowMetrics.quickStartWidth, visible.width), height: maxContent)
-            if window.contentMinSize != minSize { window.contentMinSize = minSize }
-            if window.contentMaxSize != maxSize { window.contentMaxSize = maxSize }
-            var frame = window.frame
-            if frame.height > visible.height { frame.size.height = visible.height }
-            if frame.width > visible.width { frame.size.width = visible.width }
-            if frame.maxY > visible.maxY { frame.origin.y -= frame.maxY - visible.maxY }
-            if frame.minY < visible.minY { frame.origin.y = visible.minY }
-            if frame.minX < visible.minX { frame.origin.x = visible.minX }
-            if frame.maxX > visible.maxX { frame.origin.x -= frame.maxX - visible.maxX }
-            if frame != window.frame {
-                window.setFrame(frame, display: true)
+        private func applyInitialIfNeeded() {
+            guard let window else { return }
+            let needsInitialFill = (configuredWindow !== window)
+            configuredWindow = window
+            if needsInitialFill {
+                initialShowPending = !window.isVisible
+            }
+            AppWindow.prepareQuickStartFrame(window, fillScreen: needsInitialFill)
+            if needsInitialFill {
+                DispatchQueue.main.async { [weak self, weak window] in
+                    guard let self, let window, self.window === window else { return }
+                    AppWindow.prepareQuickStartFrame(window, fillScreen: true)
+                    if window.isVisible {
+                        self.initialShowPending = false
+                    }
+                }
             }
         }
     }
@@ -1347,14 +1499,24 @@ private struct FitWindowHeight: NSViewRepresentable {
 struct QuickStart: View {
     @ObservedObject var wizard: Wizard
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         page
             .background { InstallerPreviewPanel(wizard: wizard) }
             .background { FitWindowHeight() }
-            .onAppear { wizard.start() }
+            .onAppear {
+                wizard.bindSceneActions(
+                    openMain: { openWindow(id: "main") },
+                    dismissQuickStart: {
+                        dismissWindow(id: "quick-start")
+                        AppWindow.closeQuickStart()
+                    }
+                )
+                wizard.start()
+            }
             .onChange(of: wizard.finishedToLibrary) { _, finished in
-                if finished { showLibrary() }
+                if finished { wizard.presentLibraryAndCloseWizard() }
             }
     }
 
@@ -1401,7 +1563,7 @@ struct QuickStart: View {
         .padding(WindowMetrics.pagePad)
         .frame(
             minWidth: WindowMetrics.quickStartWidth,
-            idealWidth: WindowMetrics.quickStartWidth,
+            idealWidth: WindowMetrics.quickStart.width,
             maxWidth: .infinity,
             minHeight: WindowMetrics.quickStartMinHeight,
             idealHeight: WindowMetrics.quickStart.height,
@@ -1516,17 +1678,6 @@ struct QuickStart: View {
             .accessibilityLabel("Installer")
             .accessibilityHint("Opens a resizable preview at the original size")
         }
-    }
-
-    private func showLibrary() {
-        LibraryModel.noteWizardAsk()
-        NotificationCenter.default.post(name: .libraryDidChange, object: "name")
-        if let window = NSApp.windows.first(where: { AppWindow.isMain($0) }) {
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            openWindow(id: "main")
-        }
-        AppWindow.closeQuickStart()
     }
 
     private func icon(_ state: String) -> String {
