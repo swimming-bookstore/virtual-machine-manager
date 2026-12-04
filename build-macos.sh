@@ -13,8 +13,20 @@ fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
 APP="virtual-machine-manager.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
+if [ ! -f Resources/AppIcon.icns ] || [ ! -f Resources/AppIcon.png ] || [ scripts/generate_icon.swift -nt Resources/AppIcon.icns ]; then
+  swiftc -parse-as-library -O \
+    -target "$(uname -m)-apple-macosx14.0" \
+    -framework SwiftUI \
+    -framework AppKit \
+    -framework CoreGraphics \
+    -o "$APP/Contents/MacOS/generate-icon" \
+    scripts/generate_icon.swift
+  "$APP/Contents/MacOS/generate-icon" Resources/AppIcon.icns
+  rm -f "$APP/Contents/MacOS/generate-icon"
+fi
+cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 swiftc -parse-as-library -O \
   -target "$(uname -m)-apple-macosx14.0" \
   -framework SwiftUI \
