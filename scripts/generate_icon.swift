@@ -362,9 +362,8 @@ enum GenerateIconMain {
             try icnsData.write(to: outURL, options: .atomic)
 
             let pngURL = outURL.deletingPathExtension().appendingPathExtension("png")
-            if let readmePNG = cache["256x256"] {
-                try readmePNG.write(to: pngURL, options: .atomic)
-            }
+            let readmePNG = try renderPNGData(pixelSize: 1024, pointSize: 1024)
+            try readmePNG.write(to: pngURL, options: .atomic)
 
             guard let loaded = NSImage(contentsOf: outURL), loaded.representations.count >= 6 else {
                 throw NSError(domain: "IconGen", code: 3, userInfo: [NSLocalizedDescriptionKey: "AppKit failed to validate generated .icns"])
