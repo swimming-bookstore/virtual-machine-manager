@@ -926,6 +926,25 @@ func testWindowDefaultFramesAndWelcomeCentering() throws {
     pumpMainRunLoop(0.05)
 }
 
+func testAppIconAssetAndPlist() throws {
+    let plistURL = URL(fileURLWithPath: "Info.plist")
+    if FileManager.default.fileExists(atPath: plistURL.path) {
+        let data = try Data(contentsOf: plistURL)
+        let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        try checkEqual(plist?["CFBundleIconFile"] as? String, "AppIcon", "Info.plist sets CFBundleIconFile")
+    }
+    let icnsURL = URL(fileURLWithPath: "Resources/AppIcon.icns")
+    if FileManager.default.fileExists(atPath: icnsURL.path) {
+        guard let icon = NSImage(contentsOf: icnsURL) else {
+            throw CheckError(description: "NSImage could not load Resources/AppIcon.icns")
+        }
+        let maxPixels = icon.representations.map { max($0.pixelsWide, $0.pixelsHigh) }.max() ?? 0
+        let minPixels = icon.representations.map { min($0.pixelsWide, $0.pixelsHigh) }.min() ?? 0
+        try checkEqual(maxPixels, 1024, "AppIcon.icns includes 1024x1024 representation")
+        try checkEqual(minPixels, 16, "AppIcon.icns includes 16x16 representation")
+    }
+}
+
 @main
 enum AppIntegrationTests {
     static func main() {
@@ -965,6 +984,7 @@ enum AppIntegrationTests {
             try testSavedStateIsolationAcrossVMViews()
             try testCollapsedSidebarPauseSnapshotNoDoubleRender()
             try testWindowDefaultFramesAndWelcomeCentering()
+            try testAppIconAssetAndPlist()
             print("SWIFT_APP_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))

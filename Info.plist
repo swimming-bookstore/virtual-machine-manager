@@ -10,6 +10,8 @@
 	<string>app.virtual-machine-manager</string>
 	<key>CFBundleExecutable</key>
 	<string>virtual-machine-manager</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleVersion</key>

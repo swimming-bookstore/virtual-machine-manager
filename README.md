@@ -1,3 +1,5 @@
+<img src="Resources/AppIcon.png" width="104" height="104" alt="Virtual Machine Manager">
+
 # Virtual Machine Manager
 
 Mac app that installs Debian in a virtual machine.

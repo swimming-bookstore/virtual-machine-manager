@@ -504,15 +504,33 @@ struct Welcome: View {
         }
     }
 
+    private static let appIcon: NSImage? = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        if let image = NSImage(contentsOfFile: "Resources/AppIcon.icns") {
+            return image
+        }
+        return nil
+    }()
+
     /// Same splash as master. Quick start is how a first snapshot is made.
     private var splash: some View {
         VStack(spacing: 0) {
-            Spacer(minLength: 28)
-            Image(systemName: "desktopcomputer")
-                .font(.system(size: 28, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(width: 64, height: 64)
-                .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.blue.gradient))
+            Spacer(minLength: 24)
+            if let icon = Self.appIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 76, height: 76)
+            } else {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 64, height: 64)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.blue.gradient))
+            }
             Text("Welcome")
                 .font(.title2.weight(.semibold))
                 .padding(.top, 16)
