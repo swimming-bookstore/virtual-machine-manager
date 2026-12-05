@@ -33,7 +33,7 @@ swiftc -parse-as-library -O \
   -framework Combine \
   -framework Virtualization \
   -o "$APP/Contents/MacOS/virtual-machine-manager" \
-  Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift
+  Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift Sources/Shell.swift
 chmod +x "$APP/Contents/MacOS/virtual-machine-manager"
 WORKER=""
 for candidate in target/release/virtual-machine-worker target/debug/virtual-machine-worker; do

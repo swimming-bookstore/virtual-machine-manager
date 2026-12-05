@@ -19,13 +19,17 @@ final class LibraryModel: ObservableObject {
         didSet {
             if let disk = selected {
                 detailSlot.select(session(for: disk))
+                detailShellSlot.select(shellSession(for: disk))
             } else {
                 detailSlot.select(GuestSession())
+                detailShellSlot.select(ShellSession())
             }
         }
     }
     let detailSlot = GuestSlot()
+    let detailShellSlot = ShellSlot()
     private var windowSlots: [String: GuestSlot] = [:]
+    private var windowShellSlots: [String: ShellSlot] = [:]
     @Published var error: String?
     @Published var cloning = false
     @Published var naming = false
@@ -41,6 +45,7 @@ final class LibraryModel: ObservableObject {
     static var hasPendingFirstName: Bool { pendingFirstName }
     /// Running clones. The detail view is one machine; this keeps the others alive.
     private var sessions: [String: GuestSession] = [:]
+    private var shellSessions: [String: ShellSession] = [:]
     private var libraryObserver: NSObjectProtocol?
 
     init() {
@@ -220,6 +225,8 @@ final class LibraryModel: ObservableObject {
     private func release(_ disk: String) {
         let key = sessionKey(for: disk)
         windowSlots.removeValue(forKey: key)
+        windowShellSlots.removeValue(forKey: key)
+        shellSessions.removeValue(forKey: key)?.disconnect()
         guard let session = sessions.removeValue(forKey: key) else { return }
         session.releaseScreen()
         session.stop()
@@ -273,8 +280,14 @@ final class LibraryModel: ObservableObject {
             sessions.removeValue(forKey: key)
             windowSlots.removeValue(forKey: key)
         }
+        for key in shellSessions.keys.filter({ !liveKeys.contains($0) }) {
+            shellSessions[key]?.disconnect()
+            shellSessions.removeValue(forKey: key)
+            windowShellSlots.removeValue(forKey: key)
+        }
         for item in status.machines {
             let key = item.key ?? item.disk
+            shellSessions[key]?.retarget(item.disk)
             if let existing = sessions[key] {
                 existing.retarget(item.disk)
                 existing.syncIdleFromWorker(
@@ -294,6 +307,7 @@ final class LibraryModel: ObservableObject {
             selected = found.first?.disk
         } else if let disk = selected {
             detailSlot.select(session(for: disk))
+            detailShellSlot.select(shellSession(for: disk))
         }
     }
 
@@ -308,6 +322,17 @@ final class LibraryModel: ObservableObject {
         return slot
     }
 
+    func windowShellSlot(for machineKey: String, disk: String) -> ShellSlot {
+        let current = shellSession(for: disk)
+        if let slot = windowShellSlots[machineKey] {
+            slot.select(current)
+            return slot
+        }
+        let slot = ShellSlot(current)
+        windowShellSlots[machineKey] = slot
+        return slot
+    }
+
     /// Same guest after the sidebar selects another row. Keyed by Rust's persistent machine id so rename never drops or aliases a session.
     func session(for disk: String) -> GuestSession {
         let key = sessionKey(for: disk)
@@ -317,6 +342,17 @@ final class LibraryModel: ObservableObject {
         }
         let created = GuestSession(disk: disk)
         sessions[key] = created
+        return created
+    }
+
+    func shellSession(for disk: String) -> ShellSession {
+        let key = sessionKey(for: disk)
+        if let existing = shellSessions[key] {
+            existing.retarget(disk)
+            return existing
+        }
+        let created = ShellSession(disk: disk)
+        shellSessions[key] = created
         return created
     }
 }
@@ -616,6 +652,7 @@ private struct LibraryDetail: View {
                 Install(
                     disk: disk,
                     slot: library.detailSlot,
+                    shellSlot: library.detailShellSlot,
                     onDelete: { library.askDelete(disk) },
                     deleteDisabled: library.cloning || library.naming || library.renaming || library.deleting,
                     onOpen: {
@@ -730,7 +767,8 @@ struct MachineWindow: View {
                 Install(
                     disk: machine.disk,
                     windowed: true,
-                    slot: library.windowSlot(for: machine.key, disk: machine.disk)
+                    slot: library.windowSlot(for: machine.key, disk: machine.disk),
+                    shellSlot: library.windowShellSlot(for: machine.key, disk: machine.disk)
                 )
                 .navigationTitle(machine.name)
             } else if looked {

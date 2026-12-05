@@ -50,6 +50,7 @@ pub fn mark(disk: &Path) -> Result<()> {
     if !is_paused(disk) {
         bail!("pause files are missing");
     }
+    crate::ssh::clear_beside(disk);
     Ok(())
 }
 
@@ -60,6 +61,7 @@ pub fn clear(disk: &Path) -> Result<()> {
                 .map_err(|err| anyhow!("cannot remove {}: {err}", path.display()))?;
         }
     }
+    crate::ssh::clear_beside(disk);
     Ok(())
 }
 

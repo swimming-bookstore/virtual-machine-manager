@@ -6,6 +6,7 @@ mod hardware;
 mod pause;
 mod preseed;
 mod seed;
+mod shell;
 mod snapshot;
 mod ssh;
 mod verify;
@@ -70,6 +71,10 @@ struct Event<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     mac: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    ip: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "sshReady")]
+    ssh_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cpu: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "memoryGB")]
     memory_gb: Option<u32>,
@@ -103,6 +108,13 @@ fn emit(event: Event) {
         let _ = writeln!(out);
     }
     let _ = out.flush();
+}
+
+pub(crate) fn emit_shell(state: &str, ip: Option<String>, detail: Option<String>) {
+    let mut event = ev("shell", None, Some(state));
+    event.ip = ip;
+    event.detail = detail;
+    emit(event);
 }
 
 fn ev<'a>(event: &'a str, step: Option<&'a str>, state: Option<&'a str>) -> Event<'a> {
@@ -656,6 +668,27 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         disk: PathBuf,
     },
+    /// Discover a guest's IPv4 address from DHCP leases / ARP and check if SSH port 22 is open.
+    Ip {
+        /// Guest disk of the machine.
+        #[arg(long, value_name = "PATH")]
+        disk: PathBuf,
+    },
+    /// Open a persistent interactive SSH shell session over JSON lines.
+    Shell {
+        /// Guest disk of the machine.
+        #[arg(long, value_name = "PATH")]
+        disk: PathBuf,
+        /// Optional known IPv4 address to skip rediscovery.
+        #[arg(long, value_name = "IP")]
+        ip: Option<String>,
+        /// Initial terminal width in columns.
+        #[arg(long)]
+        cols: Option<u16>,
+        /// Initial terminal height in rows.
+        #[arg(long)]
+        rows: Option<u16>,
+    },
     /// Record a pause save already written beside the guest disk.
     Pause {
         /// Guest disk that was paused.
@@ -746,6 +779,29 @@ fn main() {
                 Err(err) => die(err),
             }
         }
+        Command::Ip { disk } => {
+            let mut event = ev("ip", None, Some("wait"));
+            event.disk = Some(disk.display().to_string());
+            event.mac = Some(ssh::mac_string(&disk));
+            if let Some(addr) = ssh::discover_ip(&disk) {
+                event.state = Some("done");
+                event.ip = Some(addr.ip);
+                event.ssh_ready = Some(addr.ready);
+            } else {
+                event.ssh_ready = Some(false);
+            }
+            emit(event);
+        }
+        Command::Shell {
+            disk,
+            ip,
+            cols,
+            rows,
+        } => {
+            if let Err(err) = shell::run(&disk, ip.as_deref(), cols, rows) {
+                die(err);
+            }
+        }
         Command::Pause { disk } => match pause::mark(&disk) {
             Ok(()) => {
                 let mut event = ev("pause", None, Some("done"));
@@ -810,6 +866,7 @@ fn main() {
                 event.disk = Some(disk.display().to_string());
                 event.key = snapshot::machine_key_for_disk(&disk);
                 event.mac = Some(ssh::mac_string(&disk));
+                event.ip = if paused { None } else { ssh::leased_ip(&disk) };
                 event.logged_in = Some(ssh::logged_in_beside(&disk).unwrap_or(false));
                 event.installed = Some(disk::is_installed(&disk));
                 event.paused = Some(paused);

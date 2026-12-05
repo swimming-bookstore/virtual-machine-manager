@@ -54,19 +54,23 @@ final class GuestSlot: ObservableObject {
 /// Cloned virtual machine view and toolbar (library detail pane or dedicated guest window).
 struct Install: View {
     let disk: String
-    /// Dedicated guest window mode. When true, omits the scrollable Settings pane below the display.
+    /// Dedicated guest window mode. When true, omits the scrollable Shell and Settings panes below the display.
     var windowed = false
     var onDelete: (() -> Void)? = nil
     var deleteDisabled = false
     var onOpen: (() -> Void)? = nil
     @ObservedObject private var slot: GuestSlot
+    @ObservedObject private var shellSlot: ShellSlot
     @State private var pointerInGuest = false
     @State private var viewport: CGSize = .zero
+    @State private var shellExpanded = false
+    @State private var copiedToolbarIP = false
 
     init(
         disk: String,
         windowed: Bool = false,
         slot: GuestSlot? = nil,
+        shellSlot: ShellSlot? = nil,
         session: GuestSession? = nil,
         onDelete: (() -> Void)? = nil,
         deleteDisabled: Bool = false,
@@ -82,11 +86,18 @@ struct Install: View {
         } else {
             self.slot = GuestSlot(session ?? GuestSession(disk: disk))
         }
+        if let shellSlot {
+            self.shellSlot = shellSlot
+        } else {
+            self.shellSlot = ShellSlot(ShellSession(disk: disk))
+        }
     }
 
     private var guest: GuestSession { slot.session }
 
-    private var captureActive: Bool { !guest.stopped && !guest.pausing }
+    private var captureActive: Bool { !guest.stopped && !guest.paused && !guest.pausing }
+
+    private var isGuestRunning: Bool { !guest.stopped && !guest.paused && !guest.pausing }
 
     var body: some View {
         Group {
@@ -101,13 +112,28 @@ struct Install: View {
                                 .id("vm")
                                 .frame(
                                     height: viewport.width > 1 && viewport.height > 1
-                                        ? min(viewport.width / Guest.aspect, viewport.height)
+                                        ? min(viewport.width / Guest.aspect, max(320, viewport.height - 44))
                                         : max(WindowMetrics.libraryMin.height - 52, Guest.cloneGuest.height)
                                 )
+                            MachineShellView(
+                                disk: disk,
+                                running: isGuestRunning,
+                                paused: guest.paused || guest.pausing,
+                                ip: guest.ip,
+                                sshReady: guest.sshReady,
+                                expanded: $shellExpanded,
+                                slot: shellSlot,
+                                onExpand: {
+                                    withAnimation { proxy.scrollTo("shell", anchor: .top) }
+                                }
+                            )
+                            .id("shell")
+                            Divider()
                             MachineSettings(
                                 disk: disk,
                                 running: !guest.stopped,
-                                paused: guest.paused || guest.pausing
+                                paused: guest.paused || guest.pausing,
+                                ip: isGuestRunning ? guest.ip : nil
                             )
                             .id("settings")
                         }
@@ -129,7 +155,13 @@ struct Install: View {
         }
         .onChange(of: disk) { _, next in
             pointerInGuest = false
+            copiedToolbarIP = false
             guest.holdClone(next)
+        }
+        .onChange(of: isGuestRunning) { _, running in
+            if !running {
+                shellSlot.session.stopForGuestHalt()
+            }
         }
     }
 
@@ -188,6 +220,37 @@ struct Install: View {
 
     @ToolbarContentBuilder
     private var windowedToolbar: some ToolbarContent {
+        if isGuestRunning {
+            ToolbarItem(placement: .automatic) {
+                if let ip = guest.ip, !ip.isEmpty {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(ip, forType: .string)
+                        copiedToolbarIP = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedToolbarIP = false
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 7, height: 7)
+                            Text(ip)
+                                .font(.system(.callout, design: .monospaced))
+                            Image(systemName: copiedToolbarIP ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(copiedToolbarIP ? .green : .secondary)
+                        }
+                    }
+                    .help("Copy IP address")
+                } else {
+                    Text("Waiting for IP…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                }
+            }
+        }
         ToolbarItemGroup(placement: .primaryAction) {
             Button { guest.bootDisk(disk, pointer: true) } label: {
                 Image(systemName: "play.fill")
@@ -216,6 +279,13 @@ struct Install: View {
                 Image(systemName: "arrow.up.to.line")
             }
             .help("Scroll to top")
+            Button {
+                shellExpanded = true
+                withAnimation { scroll.scrollTo("shell", anchor: .top) }
+            } label: {
+                Image(systemName: "apple.terminal")
+            }
+            .help("Shell")
             Button {
                 withAnimation { scroll.scrollTo("settings", anchor: .top) }
             } label: {
@@ -260,6 +330,8 @@ private struct MachineSettings: View {
     let disk: String
     var running: Bool
     var paused: Bool
+    var ip: String? = nil
+    @State private var copiedIP = false
     @State private var cpu = GuestHardware.defaultCPU
     @State private var memory = GuestHardware.defaultMemoryGB
     @State private var error: String?
@@ -287,6 +359,7 @@ private struct MachineSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Settings").font(.title3.weight(.semibold))
+            ipRow
             row("CPU", cpu, 1...maxCPU, cpu == 1 ? "core" : "cores", set: { cpu = $0 }, commit: store)
             row("Memory", memory, 1...maxMemory, "GB", set: { memory = $0 }, commit: store)
             diskRow
@@ -296,7 +369,10 @@ private struct MachineSettings: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.background)
         .onAppear { load() }
-        .onChange(of: disk) { _, _ in load() }
+        .onChange(of: disk) { _, _ in
+            copiedIP = false
+            load()
+        }
         .onChange(of: running) { _, isRunning in
             if isRunning {
                 settleReads = 0
@@ -319,6 +395,41 @@ private struct MachineSettings: View {
     private var locked: Bool { running || paused }
     private var diskLower: Int { max(8, minDiskGB) }
     private var diskUpper: Int { max(diskLower, maxDiskGB) }
+
+    private var ipRow: some View {
+        HStack(spacing: 6) {
+            Text("IP Address")
+            Spacer()
+            if running && !paused {
+                if let ip, !ip.isEmpty {
+                    Text(ip)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(ip, forType: .string)
+                        copiedIP = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedIP = false
+                        }
+                    } label: {
+                        Image(systemName: copiedIP ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(copiedIP ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy IP address")
+                } else {
+                    Text("Waiting for IP…")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Text(paused ? "Paused" : "Stopped")
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
 
     private var diskRow: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -789,6 +900,14 @@ final class MachineDelegate: NSObject, VZVirtualMachineDelegate {
         deliver(token, error.localizedDescription)
     }
 
+    func virtualMachine(_ vm: VZVirtualMachine, networkDevice: VZNetworkDevice, attachmentWasDisconnectedWithError _: Error) {
+        let current = token
+        let session = session
+        DispatchQueue.main.async {
+            session?.reattachDisconnectedNetwork(current, vm: vm, device: networkDevice)
+        }
+    }
+
     private func deliver(_ token: Int, _ message: String?) {
         let session = session
         DispatchQueue.main.async {
@@ -808,6 +927,10 @@ final class GuestSession: ObservableObject {
     /// Set immediately on Pause click until state saving completes or fails, preventing double-clicks.
     @Published private(set) var pausing = false
     @Published var pausePreview: NSImage?
+    /// Resolved guest IPv4 address, polled independently of SSH while the machine is running.
+    @Published private(set) var ip: String?
+    /// Whether TCP port 22 on the guest is currently accepting connections.
+    @Published private(set) var sshReady = false
 
     weak var activePane: GuestPane?
     private let callbacks = MachineDelegate()
@@ -816,6 +939,10 @@ final class GuestSession: ObservableObject {
     private var diskURL: URL?
     private var started = false
     private var loadedPreviewPath: String?
+    private var ipTimer: Timer?
+    private var ipProbeInFlight = false
+    private var ipEpoch = 0
+    private var restoredNetRetryPolls = 0
 
     init(paused: Bool = false) {
         self.paused = paused
@@ -844,6 +971,7 @@ final class GuestSession: ObservableObject {
     }
 
     deinit {
+        ipTimer?.invalidate()
         let running = machine
         machine = nil
         running?.delegate = nil
@@ -880,6 +1008,7 @@ final class GuestSession: ObservableObject {
     func syncIdleFromWorker(disk: String, paused isPaused: Bool, previewPath: String?) {
         if started && (!stopped || pausing) { return }
         if paused, machine != nil, diskURL?.path == disk { return }
+        stopIPMonitoring()
         diskURL = URL(fileURLWithPath: disk)
         started = true
         if pausing { pausing = false }
@@ -911,6 +1040,7 @@ final class GuestSession: ObservableObject {
         started = true
         let target = URL(fileURLWithPath: path)
         diskURL = target
+        stopIPMonitoring(clear: true)
         stopped = false
         error = nil
         if paused, let vm = machine {
@@ -922,6 +1052,7 @@ final class GuestSession: ObservableObject {
             return
         }
         paused = false
+        restoredNetRetryPolls = 0
         loadedPreviewPath = nil
         pausePreview = nil
         headline = "Starting Debian."
@@ -931,6 +1062,7 @@ final class GuestSession: ObservableObject {
     func pauseGuest() {
         guard !stopped, !paused, !pausing, let vm = machine, let disk = diskURL else { return }
         pausing = true
+        stopIPMonitoring()
         headline = "Pausing Debian."
         let token = generation
         let earlier = currentPane?.screen.snapshot()
@@ -964,6 +1096,7 @@ final class GuestSession: ObservableObject {
         guard !stopped || paused || pausing else { return }
         let wasPausing = pausing
         stopped = true
+        stopIPMonitoring()
         headline = "Debian stopped. The guest disk is the installed system."
         let running = machine
         dropMachine()
@@ -989,6 +1122,7 @@ final class GuestSession: ObservableObject {
     func stop() {
         stopped = true
         pausing = false
+        stopIPMonitoring()
         let running = machine
         dropMachine()
         running?.stop { _ in }
@@ -1000,6 +1134,7 @@ final class GuestSession: ObservableObject {
         paused = false
         loadedPreviewPath = nil
         pausePreview = nil
+        stopIPMonitoring()
         dropMachine()
         if let message, error == nil {
             fail(message)
@@ -1023,6 +1158,7 @@ final class GuestSession: ObservableObject {
             }
         } catch {
             stopped = true
+            stopIPMonitoring()
             fail(error.localizedDescription)
         }
     }
@@ -1031,12 +1167,14 @@ final class GuestSession: ObservableObject {
         guard token == generation, machine != nil else { return }
         if let message {
             stopped = true
+            stopIPMonitoring()
             dropMachine()
             fail(message)
             return
         }
         stopped = false
         headline = "Debian is running from the guest disk."
+        startIPMonitoring()
     }
 
     private func resumePaused(_ vm: VZVirtualMachine, disk: URL) {
@@ -1065,6 +1203,7 @@ final class GuestSession: ObservableObject {
         } catch {
             paused = true
             stopped = true
+            stopIPMonitoring()
             fail(error.localizedDescription)
             headline = "Debian is paused."
             return
@@ -1075,7 +1214,9 @@ final class GuestSession: ObservableObject {
             DispatchQueue.main.async { self?.restoreFailed(token, message) }
         }
         let resumed: (String?) -> Void = { [weak self] message in
-            DispatchQueue.main.async { self?.resumeFinished(token, disk: disk, message: message) }
+            DispatchQueue.main.async {
+                self?.resumeFinished(token, disk: disk, restoredFromFile: true, message: message)
+            }
         }
         vm.restoreMachineStateFrom(url: GuestPause.state(beside: disk)) { (error: Error?) in
             if let message = failureText(error) {
@@ -1104,19 +1245,27 @@ final class GuestSession: ObservableObject {
         guard token == generation else { return }
         paused = true
         stopped = true
+        stopIPMonitoring()
         dropMachine()
         error = message
         headline = "Debian is paused."
     }
 
-    private func resumeFinished(_ token: Int, disk: URL, message: String?) {
+    private func resumeFinished(_ token: Int, disk: URL, restoredFromFile: Bool = false, message: String?) {
         guard token == generation, machine != nil else { return }
         if let message {
             paused = true
             stopped = true
+            stopIPMonitoring()
             error = message
             headline = "Debian is paused."
             return
+        }
+        if restoredFromFile {
+            restoredNetRetryPolls = 4
+            rebindNetworkAttachment(token)
+        } else {
+            restoredNetRetryPolls = 0
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let err = Worker.clearPaused(disk: disk)
@@ -1128,7 +1277,33 @@ final class GuestSession: ObservableObject {
                 self.pausePreview = nil
                 self.stopped = false
                 self.headline = "Debian is running from the guest disk."
+                self.startIPMonitoring()
                 self.publishLibrary()
+            }
+        }
+    }
+
+    fileprivate func reattachDisconnectedNetwork(_ token: Int, vm: VZVirtualMachine, device: VZNetworkDevice) {
+        guard token == generation, machine === vm, !stopped, !pausing else { return }
+        device.attachment = VZNATNetworkDeviceAttachment()
+    }
+
+    /// Re-seats `VZNATNetworkDeviceAttachment` after `restoreMachineStateFrom` so `vmnet` binds
+    /// a fresh host port and VirtIO link-down/link-up prompts the Linux guest to renew DHCP + ARP.
+    private func rebindNetworkAttachment(_ token: Int) {
+        guard token == generation, let vm = machine else { return }
+        let devices = vm.networkDevices
+        guard !devices.isEmpty else { return }
+        for device in devices {
+            device.attachment = nil
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak vm] in
+            guard let self, let vm, token == self.generation, self.machine === vm, !self.pausing else { return }
+            for device in vm.networkDevices {
+                device.attachment = VZNATNetworkDeviceAttachment()
+            }
+            if !self.stopped && !self.paused {
+                self.refreshIP()
             }
         }
     }
@@ -1138,6 +1313,7 @@ final class GuestSession: ObservableObject {
         pausing = false
         error = message
         headline = "Debian is running from the guest disk."
+        startIPMonitoring()
     }
 
     private func writePause(_ token: Int, disk: URL, frame: NSImage?) {
@@ -1169,6 +1345,7 @@ final class GuestSession: ObservableObject {
                 pane.syncMachine()
             }
             vm.resume { _ in }
+            startIPMonitoring()
             return
         }
         let shot = [frame, pausePreview, currentPane?.screen.cachedPixels()].compactMap { $0 }.first(where: visiblePixels)
@@ -1193,24 +1370,37 @@ final class GuestSession: ObservableObject {
                         pane.syncMachine()
                     }
                     self.machine?.resume { _ in }
+                    self.startIPMonitoring()
                     _ = try? FileManager.default.removeItem(at: url)
                     _ = try? FileManager.default.removeItem(at: previewURL)
                     return
                 }
-                self.paused = true
-                self.stopped = true
+                let resolvedPreview = shot ?? previewData.flatMap { NSImage(data: $0) }
                 self.loadedPreviewPath = previewData != nil ? previewURL.path : nil
-                self.pausePreview = shot ?? previewData.flatMap { NSImage(data: $0) }
+                self.pausePreview = resolvedPreview
                 if let pane = self.currentPane {
-                    pane.show(self.pausePreview)
+                    pane.show(resolvedPreview)
                     pane.syncMachine()
                 }
-                self.headline = "Debian is paused."
-                self.publishLibrary()
-                if self.pausePreview != nil {
-                    let running = self.machine
-                    self.dropMachine()
-                    running?.stop { _ in }
+                if resolvedPreview != nil, let running = self.machine {
+                    self.dropMachine(keepPausing: true)
+                    let stopToken = self.generation
+                    running.stop { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self, stopToken == self.generation else { return }
+                            self.pausing = false
+                            self.paused = true
+                            self.stopped = true
+                            self.headline = "Debian is paused."
+                            self.publishLibrary()
+                        }
+                    }
+                } else {
+                    self.pausing = false
+                    self.paused = true
+                    self.stopped = true
+                    self.headline = "Debian is paused."
+                    self.publishLibrary()
                 }
             }
         }
@@ -1228,10 +1418,13 @@ final class GuestSession: ObservableObject {
         }
     }
 
-    private func dropMachine() {
+    private func dropMachine(keepPausing: Bool = false) {
         generation += 1
         callbacks.token = generation
-        pausing = false
+        if !keepPausing {
+            pausing = false
+        }
+        restoredNetRetryPolls = 0
         let running = machine
         machine = nil
         running?.delegate = nil
@@ -1244,6 +1437,66 @@ final class GuestSession: ObservableObject {
         error = message
         headline = "The virtual machine did not start."
         started = false
+    }
+
+    func applyResolvedAddress(_ resolved: GuestIP) {
+        let cleaned = resolved.ip?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextIP = (cleaned?.isEmpty == false) ? cleaned : nil
+        if ip != nextIP {
+            ip = nextIP
+        }
+        if sshReady != resolved.sshReady {
+            sshReady = resolved.sshReady
+        }
+        if resolved.sshReady {
+            restoredNetRetryPolls = 0
+        } else if restoredNetRetryPolls > 0 {
+            restoredNetRetryPolls -= 1
+            if restoredNetRetryPolls == 0 {
+                rebindNetworkAttachment(generation)
+            }
+        }
+    }
+
+    private func startIPMonitoring() {
+        ipEpoch += 1
+        ipProbeInFlight = false
+        ipTimer?.invalidate()
+        refreshIP()
+        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.refreshIP()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        ipTimer = timer
+    }
+
+    private func stopIPMonitoring(clear: Bool = true) {
+        ipEpoch += 1
+        ipProbeInFlight = false
+        ipTimer?.invalidate()
+        ipTimer = nil
+        if clear {
+            if ip != nil { ip = nil }
+            if sshReady { sshReady = false }
+        }
+    }
+
+    func refreshIP() {
+        guard !stopped, !paused, !pausing, !ipProbeInFlight, let disk = diskURL else { return }
+        ipProbeInFlight = true
+        let token = ipEpoch
+        let path = disk.path
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let resolved = GuestSSH.ip(beside: URL(fileURLWithPath: path))
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if token == self.ipEpoch {
+                    self.ipProbeInFlight = false
+                }
+                guard token == self.ipEpoch, !self.stopped, !self.paused, !self.pausing else { return }
+                self.applyResolvedAddress(resolved)
+            }
+        }
     }
 
     private func publishLibrary() {
@@ -1438,11 +1691,17 @@ final class InstallScreen: VZVirtualMachineView {
     private var pointerWatch: Any?
 
     var capture = false {
-        didSet { applyCapture() }
+        didSet {
+            guard capture != oldValue else { return }
+            applyCapture()
+        }
     }
 
     var keyboard = false {
-        didSet { applyCapture() }
+        didSet {
+            guard keyboard != oldValue else { return }
+            applyCapture()
+        }
     }
 
     var onPointerInGuest: ((Bool) -> Void)?
@@ -1608,12 +1867,14 @@ final class InstallScreen: VZVirtualMachineView {
     }
 
     private func applyCapture() {
-        capturesSystemKeys = capture || keyboard
+        capturesSystemKeys = (capture || keyboard) && !(window?.firstResponder is TerminalCanvasView)
         if capture {
             updateTrackingAreas()
             window?.acceptsMouseMovedEvents = true
             watchPointer()
-            window?.makeFirstResponder(self)
+            if !(window?.firstResponder is TerminalCanvasView) && !(window?.firstResponder is NSTextView) {
+                window?.makeFirstResponder(self)
+            }
             followPointer(nil)
         } else {
             disarm()

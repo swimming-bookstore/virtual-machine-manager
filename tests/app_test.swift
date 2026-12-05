@@ -926,6 +926,126 @@ func testWindowDefaultFramesAndWelcomeCentering() throws {
     pumpMainRunLoop(0.05)
 }
 
+func testTerminalBufferAndPersistentShellSessions() throws {
+    let buf = TerminalBuffer(cols: 40, rows: 6)
+
+    // 1. OSC window title + SGR 256/TrueColor + bold + CR progress overwrite + BS
+    buf.feed("\u{1b}]0;debian@vm: ~/app\u{07}")
+    try checkEqual(buf.windowTitle, "debian@vm: ~/app", "OSC 0 sets terminal window title")
+
+    buf.feed("Progress: 10%\rProgress: \u{1b}[1;38;2;80;220;120m100%\u{1b}[0m!\u{08}?")
+    try checkEqual(buf.plainText(), "Progress: 100%?", "CR overwrite and BS edit line cleanly")
+    try checkEqual(buf.grid[0][10].fg, .rgb(80, 220, 120), "TrueColor foreground parsed")
+    try check(buf.grid[0][10].style.contains(.bold), "Bold SGR parsed")
+
+    // 2. DEC special graphics box-drawing charset (`ESC ( 0` ... `ESC ( B`)
+    buf.feed("\r\n\u{1b}(0lqqk\u{1b}(B")
+    let lines = buf.plainText().components(separatedBy: "\n")
+    try checkEqual(lines.count, 2)
+    try checkEqual(lines[1], "┌──┐", "DEC graphics box-drawing maps lqqk to ┌──┐")
+
+    // 3. Alternate screen (`?1049h` / `?1049l`) + `?1h` app cursor + `?2004h` bracketed paste
+    buf.feed("\u{1b}[?1049h\u{1b}[?1h\u{1b}[?2004h\u{1b}[2;3HALT_TUI")
+    try check(buf.inAltScreen, "entered alternate screen")
+    try check(buf.applicationCursorKeys, "enabled DECCKM application cursor keys")
+    try check(buf.bracketedPaste, "enabled bracketed paste")
+    try check(buf.plainText().contains("ALT_TUI") && !buf.plainText().contains("Progress:"), "alt screen isolates TUI")
+
+    buf.feed("\u{1b}[?2004l\u{1b}[?1l\u{1b}[?1049l")
+    try check(!buf.inAltScreen && !buf.applicationCursorKeys && !buf.bracketedPaste, "exited alt screen and modes")
+    try checkEqual(buf.plainText(), "Progress: 100%?\n┌──┐", "leaving alt screen restores primary screen intact")
+
+    // 4. Scrollback capture & range text selection
+    for i in 1...8 {
+        buf.feed("\r\nrow-\(i)")
+    }
+    try check(buf.scrollback.count >= 4, "scrolling lines pushed into scrollback")
+    let selected = buf.text(from: GridPos(line: 0, col: 0), to: GridPos(line: 0, col: 8))
+    try checkEqual(selected, "Progress", "range selection extracts scrollback slice")
+
+    // 5. Persistent per-machine ShellSession across VM selection & rename in LibraryModel
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    let snapDir = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+    try writePartitionedDisk(at: snapDir.appendingPathComponent("disk.img"), gib: 8)
+    try Data("efi".utf8).write(to: snapDir.appendingPathComponent("nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+    try checkEqual(Worker.snapshot(dir: support), nil)
+
+    guard case .success(let alphaDisk) = Worker.cloneMachine(dir: support, name: "Alpha"),
+          case .success(let betaDisk) = Worker.cloneMachine(dir: support, name: "Beta") else {
+        throw CheckError(description: "failed to clone VMs for shell persistence test")
+    }
+
+    let library = LibraryModel()
+    library.refresh()
+    library.selected = alphaDisk
+    let alphaShell = library.detailShellSlot.session
+    alphaShell.terminal.feed("debian@alpha:~$ uname -r\r\n6.12-arm64")
+
+    library.selected = betaDisk
+    try check(library.detailShellSlot.session !== alphaShell, "selecting Beta switches detailShellSlot to Beta's shell")
+    try checkEqual(library.detailShellSlot.session.terminal.plainText(), "", "Beta shell starts clean")
+
+    library.selected = alphaDisk
+    try check(library.detailShellSlot.session === alphaShell, "returning to Alpha preserves live ShellSession")
+    try check(alphaShell.terminal.plainText().contains("6.12-arm64"), "Alpha terminal scrollback preserved across VM switches")
+
+    guard case .success(let renamedDisk) = Worker.renameMachine(dir: support, disk: alphaDisk, name: "Alpha-Prod") else {
+        throw CheckError(description: "failed to rename Alpha")
+    }
+    library.refresh()
+    try check(library.shellSession(for: renamedDisk) === alphaShell, "renaming VM preserves ShellSession via stable Rust key")
+
+    // 6. Machine IP is tracked on GuestSession and shown independently of whether SSH is available.
+    let alphaGuest = library.session(for: renamedDisk)
+    alphaGuest.stopped = false
+    alphaGuest.applyResolvedAddress(GuestIP(ip: "192.168.64.210", sshReady: false))
+    try checkEqual(alphaGuest.ip, "192.168.64.210", "GuestSession exposes IP before SSH is ready")
+    try checkEqual(alphaGuest.sshReady, false, "GuestSession keeps sshReady false when SSH port is closed")
+
+    alphaShell.error = "Connection refused"
+    alphaShell.syncMachineAddress(disk: renamedDisk, ip: alphaGuest.ip, sshReady: alphaGuest.sshReady, autoConnect: true)
+    try checkEqual(alphaShell.ip, "192.168.64.210", "Machine IP syncs even when SSH cannot connect")
+    try check(!alphaShell.connected && !alphaShell.connecting, "Does not auto-connect SSH when sshReady is false")
+
+    // Once Rust verifies SSH is genuinely ready after VM resume, transient error clears automatically.
+    alphaShell.syncMachineAddress(disk: renamedDisk, ip: "192.168.64.211", sshReady: true, autoConnect: false)
+    try checkEqual(alphaShell.ip, "192.168.64.211", "Updated post-resume IP syncs to ShellSession")
+    try checkEqual(alphaShell.error, nil, "Verified sshReady clears transient pre-resume error")
+
+    // While paused == true (even if stopped == false during restoreMachineStateFrom), refreshIP does not poll.
+    alphaGuest.paused = true
+    alphaGuest.refreshIP()
+    alphaGuest.paused = false
+
+    var shellExpanded = false
+    let host = NSHostingView(
+        rootView: MachineShellView(
+            disk: renamedDisk,
+            running: true,
+            paused: false,
+            ip: alphaGuest.ip,
+            sshReady: false,
+            expanded: Binding(get: { shellExpanded }, set: { shellExpanded = $0 }),
+            slot: library.windowShellSlot(for: "alpha", disk: renamedDisk)
+        )
+    )
+    host.frame = NSRect(x: 0, y: 0, width: 800, height: 60)
+    host.layoutSubtreeIfNeeded()
+    try checkEqual(alphaGuest.ip, "192.168.64.210", "IP remains available while rendered without SSH")
+
+    alphaGuest.halt()
+    try checkEqual(alphaGuest.ip, nil, "Stopping VM clears live IP")
+    try checkEqual(alphaGuest.sshReady, false, "Stopping VM clears sshReady")
+}
+
 func testAppIconAssetAndPlist() throws {
     let plistURL = URL(fileURLWithPath: "Info.plist")
     if FileManager.default.fileExists(atPath: plistURL.path) {
@@ -984,6 +1104,7 @@ enum AppIntegrationTests {
             try testSavedStateIsolationAcrossVMViews()
             try testCollapsedSidebarPauseSnapshotNoDoubleRender()
             try testWindowDefaultFramesAndWelcomeCentering()
+            try testTerminalBufferAndPersistentShellSessions()
             try testAppIconAssetAndPlist()
             print("SWIFT_APP_TESTS_OK")
         } catch {

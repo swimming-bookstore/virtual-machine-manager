@@ -94,6 +94,8 @@ struct WorkerEvent: Decodable {
     var disk: String?
     var key: String?
     var mac: String?
+    var ip: String?
+    var sshReady: Bool?
     var cpu: Int?
     var memoryGB: Int?
     var diskGB: Int?
@@ -785,11 +787,17 @@ struct DirStatus {
 struct DiskStatus {
     var key: String?
     var mac: String?
+    var ip: String?
     var loggedIn = false
     var installed = false
     var paused = false
     var preview: String?
     var machineID = false
+}
+
+struct GuestIP: Equatable {
+    var ip: String?
+    var sshReady = false
 }
 
 enum Worker {
@@ -809,12 +817,19 @@ enum Worker {
         return DiskStatus(
             key: event.key,
             mac: event.mac,
+            ip: event.ip,
             loggedIn: event.loggedIn ?? false,
             installed: event.installed ?? false,
             paused: event.paused ?? false,
             preview: event.preview,
             machineID: event.machineID ?? false
         )
+    }
+
+    static func ip(disk: URL) -> GuestIP {
+        let (code, text) = run(["ip", "--disk", disk.path])
+        guard code == 0, let event = firstEvent(text) else { return GuestIP() }
+        return GuestIP(ip: event.ip, sshReady: event.sshReady ?? false)
     }
 
     static func snapshot(dir: URL) -> String? {
