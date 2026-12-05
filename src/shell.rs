@@ -1,0 +1,726 @@
+//! Persistent interactive SSH PTY bridge over JSON lines.
+//! Allocates a local PTY (`openpty` + `TIOCSWINSZ`) attached to `ssh -tt`, allowing OpenSSH
+//! to propagate cooked PTY modes (`ONLCR`, `ECHO`, `ISIG`) to the remote guest before entering
+//! local raw mode, and forwards keystrokes, resizes (`SIGWINCH`), and UTF-8 / ANSI output
+//! over `std::sync::mpsc` channels (zero mutexes, zero unwrap).
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{self, BufRead, Read, Write};
+use std::net::IpAddr;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::ptr;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use serde::Deserialize;
+
+use crate::preseed::USER;
+use crate::ssh;
+
+const READY_MARKER: &[u8] = b"\x1b]777;vmm-ready\x07";
+const DEFAULT_COLS: u16 = 100;
+const DEFAULT_ROWS: u16 = 28;
+const CONNECT_BUDGET: Duration = Duration::from_secs(12);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
+const RETRY_INTERVAL: Duration = Duration::from_millis(400);
+
+// macOS / Darwin ioctl & signal constants (`<sys/ttycom.h>`, `<signal.h>`).
+const TIOCSWINSZ: usize = 0x8008_7467;
+const SIGTERM: i32 = 15;
+const SIGWINCH: i32 = 28;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WinSize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+extern "C" {
+    fn openpty(
+        amaster: *mut i32,
+        aslave: *mut i32,
+        name: *mut i8,
+        termp: *const c_void,
+        winp: *const WinSize,
+    ) -> i32;
+    fn dup(fildes: i32) -> i32;
+    fn ioctl(fd: i32, request: usize, ...) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum InputOp {
+    Input { data: String },
+    Resize { cols: u16, rows: u16 },
+    CtrlC,
+    Close,
+}
+
+enum StdinMsg {
+    Op(InputOp),
+    Eof,
+}
+
+enum StreamEvent {
+    Pty(Vec<u8>),
+    PtyClosed,
+    Stderr(String),
+}
+
+struct SessionState {
+    op_rx: Receiver<StdinMsg>,
+    cols: u16,
+    rows: u16,
+    pending_writes: Vec<Vec<u8>>,
+}
+
+enum AttemptOutcome {
+    Finished,
+    ClosedByCaller,
+    FailedBeforeReady(SessionState, String),
+}
+
+/// Lossless streaming UTF-8 decoder that preserves multi-byte characters split across `read()`
+/// boundaries and strips the internal SSH readiness handshake marker (`\x1b]777;vmm-ready\x07`).
+#[derive(Default)]
+pub struct StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl StreamDecoder {
+    pub fn push(&mut self, bytes: &[u8]) -> (bool, String) {
+        self.pending.extend_from_slice(bytes);
+        let mut saw_ready = false;
+        while let Some(pos) = find_subslice(&self.pending, READY_MARKER) {
+            saw_ready = true;
+            self.pending.drain(pos..pos + READY_MARKER.len());
+        }
+
+        let hold = marker_prefix_suffix(&self.pending);
+        let emit_end = self.pending.len().saturating_sub(hold);
+        let mut out = String::new();
+        let mut cursor = 0;
+
+        while cursor < emit_end {
+            match std::str::from_utf8(&self.pending[cursor..emit_end]) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    cursor = emit_end;
+                }
+                Err(err) => {
+                    let valid_len = err.valid_up_to();
+                    if valid_len > 0 {
+                        if let Ok(valid) =
+                            std::str::from_utf8(&self.pending[cursor..cursor + valid_len])
+                        {
+                            out.push_str(valid);
+                        }
+                        cursor += valid_len;
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            cursor += bad_len;
+                        }
+                        None => {
+                            // Incomplete multi-byte UTF-8 sequence at `emit_end`.
+                            // Only hold it back if there is no marker suffix holding bytes after it;
+                            // otherwise it precedes `\x1b` and is genuinely truncated.
+                            if hold == 0 {
+                                break;
+                            }
+                            out.push('\u{FFFD}');
+                            cursor = emit_end;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cursor > 0 {
+            self.pending.drain(..cursor);
+        }
+        (saw_ready, out)
+    }
+
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&tail).into_owned()
+    }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn marker_prefix_suffix(buf: &[u8]) -> usize {
+    let max_k = buf.len().min(READY_MARKER.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if buf[buf.len() - k..] == READY_MARKER[..k] {
+            return k;
+        }
+    }
+    0
+}
+
+pub fn parse_input(line: &str) -> InputOp {
+    if let Ok(op) = serde_json::from_str::<InputOp>(line) {
+        return op;
+    }
+    InputOp::Input {
+        data: format!("{line}\r"),
+    }
+}
+
+pub fn validate_host(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let addr: IpAddr = trimmed
+        .parse()
+        .map_err(|_| anyhow!("Invalid guest IP address: {trimmed}"))?;
+    Ok(addr.to_string())
+}
+
+struct PtyPair {
+    master: File,
+    master_fd: i32,
+    slave_in: OwnedFd,
+    slave_out: OwnedFd,
+}
+
+fn open_raw_pty(cols: u16, rows: u16) -> Result<PtyPair> {
+    let ws = WinSize {
+        ws_row: rows.max(2),
+        ws_col: cols.max(10),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let mut master_fd: i32 = -1;
+    let mut slave_fd: i32 = -1;
+    // SAFETY: `master_fd`, `slave_fd`, and `ws` are valid stack pointers; `name` and `termp` may be NULL.
+    let rc = unsafe {
+        openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            ptr::null_mut(),
+            ptr::null(),
+            &ws,
+        )
+    };
+    if rc != 0 || master_fd < 0 || slave_fd < 0 {
+        bail!("openpty failed: {}", io::Error::last_os_error());
+    }
+    // SAFETY: `master_fd` and `slave_fd` are newly allocated file descriptors owned by us.
+    let master = unsafe { File::from_raw_fd(master_fd) };
+    let slave_in = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+
+    // Keep standard cooked termios on `slave_fd` so `ssh -tt` reads `ONLCR | ECHO | ISIG | ICRNL`
+    // for the remote `pty-req` before OpenSSH puts the local tty into raw mode itself.
+    let dup_out = unsafe { dup(slave_fd) };
+    if dup_out < 0 {
+        bail!("dup(slave_fd) failed: {}", io::Error::last_os_error());
+    }
+    let slave_out = unsafe { OwnedFd::from_raw_fd(dup_out) };
+
+    Ok(PtyPair {
+        master,
+        master_fd,
+        slave_in,
+        slave_out,
+    })
+}
+
+fn resize_pty(master_fd: i32, ssh_pid: Option<u32>, cols: u16, rows: u16) {
+    let ws = WinSize {
+        ws_row: rows.max(2),
+        ws_col: cols.max(10),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    unsafe {
+        let _ = ioctl(master_fd, TIOCSWINSZ, &ws as *const WinSize as *const c_void);
+        if let Some(pid) = ssh_pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) {
+            let _ = kill(pid, SIGWINCH);
+        }
+    }
+}
+
+fn kill_ssh(ssh_pid: u32) {
+    if let Ok(pid) = i32::try_from(ssh_pid) {
+        if pid > 0 {
+            unsafe {
+                let _ = kill(pid, SIGTERM);
+            }
+        }
+    }
+}
+
+fn drain_nonblocking(state: &mut SessionState) -> bool {
+    while let Ok(msg) = state.op_rx.try_recv() {
+        match msg {
+            StdinMsg::Op(InputOp::Input { data }) => {
+                state.pending_writes.push(data.into_bytes());
+            }
+            StdinMsg::Op(InputOp::Resize { cols, rows }) => {
+                state.cols = cols.max(10);
+                state.rows = rows.max(2);
+            }
+            StdinMsg::Op(InputOp::CtrlC) => {
+                state.pending_writes.push(vec![0x03]);
+            }
+            StdinMsg::Op(InputOp::Close) | StdinMsg::Eof => {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn wait_before_retry(state: &mut SessionState, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        match state.op_rx.recv_timeout(deadline - now) {
+            Ok(StdinMsg::Op(InputOp::Input { data })) => {
+                state.pending_writes.push(data.into_bytes());
+            }
+            Ok(StdinMsg::Op(InputOp::Resize { cols, rows })) => {
+                state.cols = cols.max(10);
+                state.rows = rows.max(2);
+            }
+            Ok(StdinMsg::Op(InputOp::CtrlC)) => {
+                state.pending_writes.push(vec![0x03]);
+            }
+            Ok(StdinMsg::Op(InputOp::Close) | StdinMsg::Eof)
+            | Err(RecvTimeoutError::Disconnected) => {
+                return true;
+            }
+            Err(RecvTimeoutError::Timeout) => return false,
+        }
+    }
+}
+
+fn attempt_ssh_session(
+    private: &Path,
+    host: &str,
+    mut state: SessionState,
+) -> Result<AttemptOutcome> {
+    let pty = open_raw_pty(state.cols, state.rows)?;
+    let mut master_writer = pty
+        .master
+        .try_clone()
+        .map_err(|err| anyhow!("dup pty master: {err}"))?;
+    let master_reader = pty.master;
+    let master_fd = pty.master_fd;
+
+    let port = ssh::ssh_port().to_string();
+    let remote_cmd =
+        "stty sane 2>/dev/null; printf '\\033]777;vmm-ready\\007'; export TERM=xterm-256color COLORTERM=truecolor; exec bash -l";
+
+    let mut child = Command::new("ssh")
+        .args([
+            "-tt",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "ConnectTimeout=4",
+            "-o",
+            "ConnectionAttempts=1",
+            "-o",
+            "ServerAliveInterval=10",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-p",
+            &port,
+            "-i",
+        ])
+        .arg(private)
+        .args(["-l", USER, "--", host, remote_cmd])
+        .env_remove("SSH_AUTH_SOCK")
+        .stdin(Stdio::from(pty.slave_in))
+        .stdout(Stdio::from(pty.slave_out))
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| anyhow!("Could not start ssh: {err}"))?;
+
+    let ssh_pid = child.id();
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("ssh stderr is unavailable"))?;
+
+    let (tx, rx) = mpsc::channel::<StreamEvent>();
+    let pty_tx = tx.clone();
+    thread::spawn(move || {
+        let mut reader = master_reader;
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = pty_tx.send(StreamEvent::PtyClosed);
+                    break;
+                }
+                Ok(n) => {
+                    if pty_tx.send(StreamEvent::Pty(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    thread::spawn(move || {
+        let mut reader = child_stderr;
+        let mut err_text = String::new();
+        if reader.read_to_string(&mut err_text).is_ok() && !err_text.trim().is_empty() {
+            let _ = tx.send(StreamEvent::Stderr(err_text));
+        }
+    });
+
+    let mut decoder = StreamDecoder::default();
+    let mut ready_emitted = false;
+    let mut pty_closed = false;
+    let mut ssh_errors = String::new();
+    let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+
+    while !ready_emitted && !pty_closed {
+        if drain_nonblocking(&mut state) {
+            kill_ssh(ssh_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(AttemptOutcome::ClosedByCaller);
+        }
+        resize_pty(master_fd, Some(ssh_pid), state.cols, state.rows);
+
+        let now = Instant::now();
+        if now >= handshake_deadline {
+            kill_ssh(ssh_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(AttemptOutcome::FailedBeforeReady(
+                state,
+                format!("Timed out establishing SSH session to {host}."),
+            ));
+        }
+        let step_wait = (handshake_deadline - now).min(Duration::from_millis(50));
+        match rx.recv_timeout(step_wait) {
+            Ok(StreamEvent::Pty(buf)) => {
+                let (saw_ready, text) = decoder.push(&buf);
+                if saw_ready || !text.is_empty() {
+                    ready_emitted = true;
+                    crate::emit_shell("ready", Some(host.to_string()), None);
+                    if !text.is_empty() {
+                        crate::emit_shell("data", None, Some(text));
+                    }
+                }
+            }
+            Ok(StreamEvent::PtyClosed) => {
+                pty_closed = true;
+            }
+            Ok(StreamEvent::Stderr(err)) => {
+                ssh_errors.push_str(&err);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                pty_closed = true;
+            }
+        }
+    }
+
+    if !ready_emitted {
+        let trailing = decoder.flush();
+        if !trailing.is_empty() {
+            ready_emitted = true;
+            crate::emit_shell("ready", Some(host.to_string()), None);
+            crate::emit_shell("data", None, Some(trailing));
+        }
+    }
+
+    if !ready_emitted {
+        let status = child
+            .wait()
+            .map_err(|err| anyhow!("ssh wait failed: {err}"))?;
+        let code = status.code().unwrap_or(-1);
+        while let Ok(StreamEvent::Stderr(err)) = rx.recv_timeout(Duration::from_millis(50)) {
+            ssh_errors.push_str(&err);
+        }
+        if status.success() {
+            crate::emit_shell("done", None, Some(format!("exit {code}")));
+            return Ok(AttemptOutcome::Finished);
+        }
+        let cleaned = ssh_errors.trim();
+        let detail = if !cleaned.is_empty() {
+            cleaned.to_string()
+        } else {
+            format!("SSH connection to {host} failed (exit {code}).")
+        };
+        return Ok(AttemptOutcome::FailedBeforeReady(state, detail));
+    }
+
+    // Flush any keystrokes queued during handshake, then hand `master_writer` + `op_rx`
+    // exclusively to the stdin writer thread (zero mutexes).
+    for chunk in state.pending_writes.drain(..) {
+        let _ = master_writer.write_all(&chunk);
+    }
+    let _ = master_writer.flush();
+
+    let op_rx = state.op_rx;
+    thread::spawn(move || {
+        let mut writer = master_writer;
+        while let Ok(msg) = op_rx.recv() {
+            match msg {
+                StdinMsg::Op(InputOp::Input { data }) => {
+                    if writer.write_all(data.as_bytes()).is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+                StdinMsg::Op(InputOp::Resize { cols, rows }) => {
+                    resize_pty(master_fd, Some(ssh_pid), cols, rows);
+                }
+                StdinMsg::Op(InputOp::CtrlC) => {
+                    if writer.write_all(b"\x03").is_err() || writer.flush().is_err() {
+                        break;
+                    }
+                }
+                StdinMsg::Op(InputOp::Close) | StdinMsg::Eof => break,
+            }
+        }
+        kill_ssh(ssh_pid);
+    });
+
+    if !pty_closed {
+        for msg in rx {
+            match msg {
+                StreamEvent::Pty(buf) => {
+                    let (_, text) = decoder.push(&buf);
+                    if !text.is_empty() {
+                        crate::emit_shell("data", None, Some(text));
+                    }
+                }
+                StreamEvent::PtyClosed => {}
+                StreamEvent::Stderr(err) => {
+                    ssh_errors.push_str(&err);
+                }
+            }
+        }
+    }
+
+    let trailing = decoder.flush();
+    if !trailing.is_empty() {
+        crate::emit_shell("data", None, Some(trailing));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|err| anyhow!("ssh wait failed: {err}"))?;
+    let code = status.code().unwrap_or(-1);
+    crate::emit_shell("done", None, Some(format!("exit {code}")));
+    Ok(AttemptOutcome::Finished)
+}
+
+pub fn run(disk: &Path, explicit_ip: Option<&str>, cols: Option<u16>, rows: Option<u16>) -> Result<()> {
+    ssh::own_group();
+    let private = ssh::private_key(disk)
+        .ok_or_else(|| anyhow!("Host SSH key is missing. Run Quick start first."))?;
+    let mut initial_explicit = match explicit_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
+        Some(ip) => Some(validate_host(ip)?),
+        None => None,
+    };
+
+    let (op_tx, op_rx) = mpsc::channel::<StdinMsg>();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if op_tx.send(StdinMsg::Op(parse_input(&line))).is_err() {
+                return;
+            }
+        }
+        let _ = op_tx.send(StdinMsg::Eof);
+    });
+
+    let mut state = SessionState {
+        op_rx,
+        cols: cols.unwrap_or(DEFAULT_COLS).max(10),
+        rows: rows.unwrap_or(DEFAULT_ROWS).max(2),
+        pending_writes: Vec::new(),
+    };
+
+    let deadline = Instant::now() + CONNECT_BUDGET;
+    let mut last_emitted_ip: Option<String> = None;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        if drain_nonblocking(&mut state) {
+            return Ok(());
+        }
+
+        let candidate_host = if let Some(ip) = initial_explicit.take() {
+            if ssh::is_conflicting_arp(disk, &ip) {
+                None
+            } else {
+                Some(ip)
+            }
+        } else {
+            match ssh::discover_ip(disk) {
+                Some(addr) => {
+                    if last_emitted_ip.as_deref() != Some(addr.ip.as_str()) {
+                        last_emitted_ip = Some(addr.ip.clone());
+                        crate::emit_shell("ip", Some(addr.ip.clone()), None);
+                    }
+                    if addr.ready {
+                        Some(addr.ip)
+                    } else {
+                        last_error = Some(format!(
+                            "{} is not accepting SSH connections yet.",
+                            addr.ip
+                        ));
+                        None
+                    }
+                }
+                None => {
+                    if crate::pause::is_paused(disk) {
+                        last_error = Some("Virtual machine is paused.".to_string());
+                    } else {
+                        last_error = Some(
+                            "Could not find an IP address for this virtual machine yet."
+                                .to_string(),
+                        );
+                    }
+                    None
+                }
+            }
+        };
+
+        if let Some(host) = candidate_host {
+            match attempt_ssh_session(&private, &host, state)? {
+                AttemptOutcome::Finished | AttemptOutcome::ClosedByCaller => return Ok(()),
+                AttemptOutcome::FailedBeforeReady(returned_state, err_detail) => {
+                    ssh::clear_beside(disk);
+                    state = returned_state;
+                    last_error = Some(err_detail);
+                }
+            }
+        }
+
+        if Instant::now() >= deadline {
+            bail!(
+                "{}",
+                last_error.unwrap_or_else(|| "SSH connection failed.".to_string())
+            );
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if wait_before_retry(&mut state, remaining.min(RETRY_INTERVAL)) {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_decoder_preserves_ansi_and_split_utf8_and_strips_ready_marker() {
+        let mut d = StreamDecoder::default();
+        // Split READY_MARKER byte-by-byte across chunks, followed by colored prompt:
+        let mut saw = false;
+        let mut collected = String::new();
+        for b in READY_MARKER.chunks(3) {
+            let (r, s) = d.push(b);
+            saw |= r;
+            collected.push_str(&s);
+        }
+        assert!(saw, "ready marker must be detected across chunks");
+        assert_eq!(collected, "");
+
+        // Preserve ANSI colors + OSC window title intact:
+        let (r2, s2) = d.push(b"\x1b]0;debian@vm: ~\x07\x1b[01;32mdebian@vm\x1b[00m:~$ ");
+        assert!(!r2);
+        assert_eq!(s2, "\x1b]0;debian@vm: ~\x07\x1b[01;32mdebian@vm\x1b[00m:~$ ");
+
+        // Split 3-byte box-drawing `─` (E2 94 80) and 4-byte `🦀` (F0 9F A6 80) across read boundaries:
+        let (_, a1) = d.push(&[0xE2, 0x94]);
+        let (_, a2) = d.push(&[0x80, 0xF0, 0x9F]);
+        let (_, a3) = d.push(&[0xA6, 0x80, b'!']);
+        assert_eq!(format!("{a1}{a2}{a3}"), "─🦀!");
+
+        // Near-miss OSC `\x1b]7;file://host\x07` split right after `\x1b]7` must pass through cleanly:
+        let (r3, o1) = d.push(b"hi\x1b]7");
+        let (r4, o2) = d.push(b";file://host\x07ok");
+        assert!(!r3 && !r4);
+        assert_eq!(format!("{o1}{o2}"), "hi\x1b]7;file://host\x07ok");
+    }
+
+    #[test]
+    fn input_parser_and_host_validator_handle_all_ops_safely() {
+        assert_eq!(
+            parse_input(r#"{"op":"input","data":"uname -a\r"}"#),
+            InputOp::Input {
+                data: "uname -a\r".to_string()
+            }
+        );
+        assert_eq!(
+            parse_input(r#"{"op":"resize","cols":132,"rows":43}"#),
+            InputOp::Resize {
+                cols: 132,
+                rows: 43
+            }
+        );
+        assert_eq!(parse_input(r#"{"op":"ctrl_c"}"#), InputOp::CtrlC);
+        assert_eq!(parse_input(r#"{"op":"close"}"#), InputOp::Close);
+        assert_eq!(
+            parse_input("ls -la"),
+            InputOp::Input {
+                data: "ls -la\r".to_string()
+            }
+        );
+        assert_eq!(validate_host(" 192.168.64.5 ").ok().as_deref(), Some("192.168.64.5"));
+        assert!(validate_host("-oProxyCommand=evil").is_err());
+        assert!(validate_host("not-an-ip").is_err());
+    }
+
+    #[test]
+    fn open_raw_pty_and_resize_round_trip() -> Result<()> {
+        const TIOCGWINSZ: usize = 0x4008_7468;
+        let pty = open_raw_pty(120, 36)?;
+        resize_pty(pty.master_fd, None, 140, 42);
+        let mut ws = WinSize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe { ioctl(pty.master_fd, TIOCGWINSZ, &mut ws as *mut WinSize as *mut c_void) };
+        assert_eq!(rc, 0);
+        assert_eq!(ws.ws_col, 140);
+        assert_eq!(ws.ws_row, 42);
+        Ok(())
+    }
+}

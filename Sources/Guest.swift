@@ -182,6 +182,23 @@ enum GuestSSH {
     static func stop() {
         Worker.stopProbe()
     }
+
+    static func ip(beside disk: URL) -> GuestIP {
+        Worker.ip(disk: disk)
+    }
+
+    static func privateKey(beside disk: URL) -> URL {
+        disk.deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("ssh/id_ed25519")
+    }
+
+    static func commandString(beside disk: URL, ip: String) -> String {
+        let key = privateKey(beside: disk).path.replacingOccurrences(of: "'", with: "'\\''")
+        let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "ssh -i '\(key)' -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \(Guest.user)@\(cleanIP)"
+    }
 }
 
 /// Pause files beside a clone. The save is Virtualization state; Rust records and clears the marker.

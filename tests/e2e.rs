@@ -4,7 +4,7 @@
 //! and compiles + runs the real Swift app models against the compiled worker binary.
 
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -307,7 +307,7 @@ fn write_guest_mbr(disk: &Path, end_bytes: u64) -> Result<()> {
 fn cli_subcommands_and_unknown_flags() -> Result<()> {
     for sub in [
         "download", "snapshot", "clone", "name", "rename", "delete", "pause", "unpause", "ssh",
-        "hardware", "disk", "status",
+        "ip", "shell", "hardware", "disk", "status",
     ] {
         let out = cli(&[sub, "--help"])?;
         assert!(out.status.success(), "{sub} --help failed");
@@ -635,7 +635,267 @@ fn ssh_discovers_guest_via_dhcp_leases_with_identities_only() -> Result<()> {
     let after = one_event(&cli(&["status", "--disk", disk_str])?.stdout)?;
     assert_eq!(after["loggedIn"], true);
 
+    // `ip` subcommand reports `sshReady: true` only when SSH login actually succeeds for this guest.
+    let path_with_mock = format!("{}:{old_path}", bin_dir.display());
+    let ip_open = Command::new(worker_bin())
+        .args(["ip", "--disk", disk_str])
+        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("PATH", &path_with_mock)
+        .output()?;
+    assert!(ip_open.status.success());
+    let ip_open_ev = one_event(&ip_open.stdout)?;
+    assert_eq!(ip_open_ev["event"], "ip");
+    assert_eq!(ip_open_ev["state"], "done");
+    assert_eq!(ip_open_ev["ip"], "127.0.0.1");
+    assert_eq!(ip_open_ev["sshReady"], true);
+
+    // Pause -> Unpause clears cached `ssh-ready`; if TCP port 22 is open while `ssh` fails,
+    // `ip` must report `sshReady: false` (never falsely claiming "SSH ready").
+    if let Some(parent) = disk.parent() {
+        fs::write(parent.join("paused.vzvmsave"), b"vz")?;
+    }
+    assert!(cli(&["pause", "--disk", disk_str])?.status.success());
+    let ip_paused = one_event(
+        &Command::new(worker_bin())
+            .args(["ip", "--disk", disk_str])
+            .env("VMM_DHCP_LEASES", &leases)
+            .env("VMM_SSH_PORT", port.to_string())
+            .env("PATH", &path_with_mock)
+            .output()?
+            .stdout,
+    )?;
+    assert_eq!(ip_paused["state"], "wait");
+    assert_eq!(ip_paused["sshReady"], false);
+    assert!(ip_paused["ip"].is_null());
+
+    assert!(cli(&["unpause", "--disk", disk_str])?.status.success());
+    fs::write(&mock_ssh, "#!/bin/sh\nexit 255\n")?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+
+    let ip_unready = one_event(
+        &Command::new(worker_bin())
+            .args(["ip", "--disk", disk_str])
+            .env("VMM_DHCP_LEASES", &leases)
+            .env("VMM_SSH_PORT", port.to_string())
+            .env("PATH", &path_with_mock)
+            .output()?
+            .stdout,
+    )?;
+    assert_eq!(ip_unready["event"], "ip");
+    assert_eq!(ip_unready["state"], "done");
+    assert_eq!(ip_unready["ip"], "127.0.0.1");
+    assert_eq!(ip_unready["sshReady"], false);
+
+    // If SSH reaches another guest whose `/sys/class/net/*/address` has a different MAC, reject it.
+    fs::write(
+        &mock_ssh,
+        "#!/bin/sh\nprintf '00:00:00:00:00:00\\n02:56:4d:4d:de:ad\\n'\nexit 0\n",
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let ip_wrong_mac = one_event(
+        &Command::new(worker_bin())
+            .args(["ip", "--disk", disk_str])
+            .env("VMM_DHCP_LEASES", &leases)
+            .env("VMM_SSH_PORT", port.to_string())
+            .env("PATH", &path_with_mock)
+            .output()?
+            .stdout,
+    )?;
+    assert_eq!(ip_wrong_mac["state"], "wait");
+    assert_eq!(ip_wrong_mac["sshReady"], false);
+
     drop(listener);
+
+    let ip_closed = Command::new(worker_bin())
+        .args(["ip", "--disk", disk_str])
+        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("PATH", &path_with_mock)
+        .output()?;
+    assert!(ip_closed.status.success());
+    let ip_closed_ev = one_event(&ip_closed.stdout)?;
+    assert_eq!(ip_closed_ev["event"], "ip");
+    assert_eq!(ip_closed_ev["state"], "done");
+    assert_eq!(ip_closed_ev["ip"], "127.0.0.1");
+    assert_eq!(ip_closed_ev["sshReady"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn shell_pty_session_streams_ready_data_resize_and_rejects_bad_ip() -> Result<()> {
+    let dir = temp_dir()?;
+    let disk = dir.join("machines/vm-1/disk.img");
+    if let Some(parent) = disk.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&disk, b"disk")?;
+    fs::create_dir_all(dir.join("ssh"))?;
+    fs::write(dir.join("ssh/id_ed25519"), b"fake-key")?;
+    let disk_str = disk.to_str().ok_or_else(|| anyhow!("non-utf8 disk"))?;
+
+    // 1. Reject invalid or flag-like --ip before touching ssh.
+    let bad = cli(&["shell", "--disk", disk_str, "--ip=-oProxyCommand=evil"])?;
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("Invalid guest IP address"));
+
+    // 2. Mock `ssh` running inside the worker's real `openpty` slave FD:
+    //    emits the readiness OSC marker, echoes initial PTY size (`stty size`),
+    //    waits for an input line after a `resize` op, and prints the updated PTY size!
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let mock_ssh = bin_dir.join("ssh");
+    fs::write(
+        &mock_ssh,
+        "#!/bin/sh\n\
+         printf '\\033]777;vmm-ready\\007'\n\
+         printf 'INIT=%s\\n' \"$(stty size)\"\n\
+         IFS= read -r cmd\n\
+         printf 'AFTER=%s CMD=%s\\n' \"$(stty size)\" \"$cmd\"\n\
+         exit 0\n",
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let mut child = Command::new(worker_bin())
+        .args([
+            "shell", "--disk", disk_str, "--ip", "127.0.0.1", "--cols", "112", "--rows", "34",
+        ])
+        .env("PATH", format!("{}:{old_path}", bin_dir.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let mut child_stdin = child.stdin.take().ok_or_else(|| anyhow!("missing stdin"))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("missing stdout"))?;
+
+    let mut events: Vec<Value> = Vec::new();
+    let mut sent_resize = false;
+    for line in std::io::BufReader::new(child_stdout).lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ev: Value = serde_json::from_str(&line)?;
+        let saw_init = ev["event"] == "shell"
+            && ev["state"] == "data"
+            && ev["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("INIT="));
+        events.push(ev);
+        if saw_init && !sent_resize {
+            sent_resize = true;
+            writeln!(child_stdin, r#"{{"op":"resize","cols":136,"rows":44}}"#)?;
+            child_stdin.flush()?;
+            thread::sleep(Duration::from_millis(40));
+            writeln!(child_stdin, r#"{{"op":"input","data":"hello\n"}}"#)?;
+            child_stdin.flush()?;
+        }
+    }
+    let code = child.wait()?.code().unwrap_or(1);
+    assert_eq!(code, 0, "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "shell" && e["state"] == "ready" && e["ip"] == "127.0.0.1"),
+        "expected shell ready event: {events:?}"
+    );
+    let combined: String = events
+        .iter()
+        .filter(|e| e["event"] == "shell" && e["state"] == "data")
+        .filter_map(|e| e["detail"].as_str())
+        .collect();
+    assert!(
+        !combined.contains("vmm-ready"),
+        "internal ready marker leaked into terminal stream: {combined:?}"
+    );
+    assert!(
+        combined.contains("INIT=34 112"),
+        "initial openpty winsize not applied: {combined:?}"
+    );
+    assert!(
+        combined.contains("AFTER=44 136") && combined.contains("CMD=hello"),
+        "dynamic TIOCSWINSZ resize or raw input failed: {combined:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "shell" && e["state"] == "done"),
+        "expected shell done event: {events:?}"
+    );
+
+    // 3. When passed a stale pre-pause `--ip` (e.g. 192.0.2.99 fails), `shell` automatically
+    //    rediscovers the resumed VM's live DHCP IP (127.0.0.1) and connects cleanly!
+    let vm_mac = one_event(&cli(&["status", "--disk", disk_str])?.stdout)?["mac"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing vm mac"))?
+        .to_string();
+    let resume_listener = TcpListener::bind("127.0.0.1:0")?;
+    let resume_port = resume_listener.local_addr()?.port();
+    let resume_leases = dir.join("resume_leases");
+    fs::write(
+        &resume_leases,
+        format!(
+            "{{\n\tname=vm-1\n\tip_address=127.0.0.1\n\thw_address=1,{vm_mac}\n}}\n"
+        ),
+    )?;
+    fs::write(
+        &mock_ssh,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *192.0.2.99*) echo 'Connection refused' >&2; exit 255 ;;\n\
+               *'cat /sys/class/net/'*) printf '00:00:00:00:00:00\\n%s\\n' '{vm_mac}'; exit 0 ;;\n\
+             esac\n\
+             printf '\\033]777;vmm-ready\\007RESUMED_OK\\n'\n\
+             exit 0\n"
+        ),
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+
+    let mut resumed_child = Command::new(worker_bin())
+        .args(["shell", "--disk", disk_str, "--ip", "192.0.2.99"])
+        .env("VMM_DHCP_LEASES", &resume_leases)
+        .env("VMM_SSH_PORT", resume_port.to_string())
+        .env("PATH", format!("{}:{old_path}", bin_dir.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _hold_stdin = resumed_child.stdin.take();
+    let mut resumed_out = String::new();
+    if let Some(mut out) = resumed_child.stdout.take() {
+        out.read_to_string(&mut resumed_out)?;
+    }
+    assert!(
+        resumed_child.wait()?.success(),
+        "shell rediscovery after stale pre-pause IP failed: {resumed_out}"
+    );
+    let resumed_events: Vec<Value> = resumed_out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert!(
+        resumed_events
+            .iter()
+            .any(|e| e["event"] == "shell" && e["state"] == "ready" && e["ip"] == "127.0.0.1"),
+        "expected shell ready on rediscovered 127.0.0.1: {resumed_events:?}"
+    );
+    assert!(
+        resumed_events.iter().any(|e| e["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("RESUMED_OK"))),
+        "expected RESUMED_OK output: {resumed_events:?}"
+    );
+    drop(resume_listener);
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -864,6 +1124,7 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "Sources/QuickStart.swift",
             "Sources/Guest.swift",
             "Sources/Install.swift",
+            "Sources/Shell.swift",
         ])
         .output()?;
     assert!(
@@ -897,6 +1158,7 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "Sources/QuickStart.swift",
             "Sources/Guest.swift",
             "Sources/Install.swift",
+            "Sources/Shell.swift",
             "tests/app_test.swift",
             "-o",
         ])
