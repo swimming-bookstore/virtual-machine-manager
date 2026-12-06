@@ -250,8 +250,11 @@ pub fn prepare_boot(disk: &Path) {
                 let _ = crate::seed::write(&support, dir, &instance_id, name);
             }
         }
-    } else if !dir.join(crate::seed::FILE).is_file() {
-        let _ = crate::seed::write(&support, dir, "snapshot", MACHINE);
+    } else {
+        let instance_id = crate::preseed::snapshot_instance_id(&support);
+        if !crate::seed::ready(&support, dir, &instance_id, MACHINE) {
+            let _ = crate::seed::write(&support, dir, &instance_id, MACHINE);
+        }
     }
 }
 

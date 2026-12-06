@@ -220,8 +220,9 @@ fn wrote(dir: &Path, cache: &Path, id: &str) -> bool {
         "preseed" => preseed::preseed_ready(dir),
         "disk" => {
             let guest = dir.join(preseed::SNAPSHOT);
+            let instance_id = preseed::snapshot_instance_id(dir);
             guest.join(preseed::DISK).is_file()
-                && seed::ready(dir, &guest, "snapshot", preseed::MACHINE)
+                && seed::ready(dir, &guest, &instance_id, preseed::MACHINE)
         }
         "patch" => preseed::boot_ready(dir),
         _ => false,
@@ -570,10 +571,15 @@ fn run(dir: &Path, order: &mut Order) -> Result<()> {
     order.step("verify", "done")?;
 
     let snap = dir.join(preseed::SNAPSHOT);
-    if (!wrote(dir, &cache, "preseed") || !wrote(dir, &cache, "patch"))
-        && !snapshot::is_ready(&snap)
-    {
-        let _ = fs::remove_dir_all(&snap);
+    if !snapshot::is_ready(&snap) {
+        let stale_attempt = snap.join("nvram.bin").exists()
+            || disk::is_installed(&snap.join(preseed::DISK))
+            || !wrote(dir, &cache, "preseed")
+            || !wrote(dir, &cache, "patch");
+        if stale_attempt {
+            let _ = fs::remove_dir_all(&snap);
+        }
+        ssh::clear_state(&dir.join("ssh"));
     }
 
     for id in ["sshkey", "preseed", "disk", "patch"] {
@@ -789,10 +795,21 @@ fn main() {
         ),
         Command::Ssh { disk } => {
             ssh::own_group();
-            match ssh::probe_disk(&disk) {
-                Ok(true) => emit(ev("ssh", None, Some("done"))),
-                Ok(false) => {
-                    emit(ev("ssh", None, Some("wait")));
+            match ssh::probe_disk_status(&disk) {
+                Ok(outcome) if outcome.verified => {
+                    let mut event = ev("ssh", None, Some("done"));
+                    event.ip = outcome.ip;
+                    event.ssh_ready = Some(true);
+                    emit(event);
+                }
+                Ok(outcome) => {
+                    let mut event = ev("ssh", None, Some("wait"));
+                    event.ip = outcome.ip;
+                    event.ssh_ready = Some(false);
+                    if outcome.port_open {
+                        event.detail = Some("port-open".to_string());
+                    }
+                    emit(event);
                     std::process::exit(1);
                 }
                 Err(err) => die(err),

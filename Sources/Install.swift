@@ -371,11 +371,8 @@ private struct MachineSettings: View {
     @State private var ignoreSlider = false
     @State private var readEpoch = 0
     @State private var settleReads = 0
-    @State private var macAddress: String?
     @State private var leasedIP: String?
-    @State private var sshCommandText: String?
     @State private var copiedIP = false
-    @State private var copiedSSH = false
     @State private var diskWatch = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var maxCPU: Int { max(1, VZVirtualMachineConfiguration.maximumAllowedCPUCount) }
@@ -451,40 +448,6 @@ private struct MachineSettings: View {
 
                     Divider()
 
-                    infoRow(icon: "personalhotspot", label: "MAC Address") {
-                        Text(macAddress ?? "—")
-                            .font(.system(.body, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-
-                    Divider()
-
-                    infoRow(icon: "terminal", label: "External SSH") {
-                        if let ip = effectiveIP {
-                            HStack(spacing: 8) {
-                                Text("\(Guest.user)@\(ip)")
-                                    .font(.system(.callout, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                Button(copiedSSH ? "Copied Command" : "Copy SSH Command") {
-                                    let cmd = (ip == leasedIP ? sshCommandText : nil)
-                                        ?? GuestSSH.commandString(beside: URL(fileURLWithPath: disk), ip: ip)
-                                    copyToClipboard(cmd)
-                                    copiedSSH = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedSSH = false }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        } else {
-                            Text("Start virtual machine to copy ready-to-run ssh command")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    Divider()
-
                     infoRow(icon: "folder", label: "Disk Image") {
                         Button("Show in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: disk)])
@@ -501,7 +464,6 @@ private struct MachineSettings: View {
         .onAppear { load() }
         .onChange(of: disk) { _, _ in
             copiedIP = false
-            copiedSSH = false
             load()
         }
         .onChange(of: running) { _, isRunning in
@@ -608,9 +570,9 @@ private struct MachineSettings: View {
             .disabled(locked || resizing)
             StorageScaleLayout(minimum: diskLower, maximum: diskUpper) {
                 if diskLower > 0 && diskLower < diskUpper {
-                    Text("\(diskLower)")
+                    Text("\(diskLower) GB")
                 }
-                Text("\(diskUpper)")
+                Text("\(diskUpper) GB")
             }
             .frame(maxWidth: .infinity)
             .font(.caption2)
@@ -699,9 +661,7 @@ private struct MachineSettings: View {
                 memory = hardware.memoryGB
                 savedCPU = cpu
                 savedMemory = memory
-                macAddress = status.mac
                 leasedIP = status.ip
-                sshCommandText = status.sshCommand
                 apply(status.diskBounds)
             }
         }
@@ -716,9 +676,7 @@ private struct MachineSettings: View {
             let status = Worker.status(disk: URL(fileURLWithPath: path))
             DispatchQueue.main.async {
                 guard epoch == readEpoch, path == disk, running, !resizing, !draggingDisk else { return }
-                macAddress = status.mac
                 leasedIP = status.ip
-                sshCommandText = status.sshCommand
                 applyEnds(status.diskBounds)
             }
         }

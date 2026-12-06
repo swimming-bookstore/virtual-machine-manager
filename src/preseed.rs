@@ -17,8 +17,9 @@
 //! configuration a critical question. The boot line is only `auto=true
 //! priority=critical`. The example answers the keymap, so debian.cfg does not
 //! repeat it.
-//! `pkgsel` installs `openssh-server` and `cloud-init`, and the `NoCloud` seed
-//! (`cidata.img`) injects the host public key into the `debian` account on boot.
+//! `pkgsel` installs `openssh-server` and `cloud-init`, `late_command` pre-installs
+//! `/authorized_keys` plus `ds-identify.cfg` (`NoCloud` enabled) and `PerSourcePenalties no`,
+//! and `cidata.img` manages per-VM hostnames and rotated SSH keys on boot.
 //! The host treats the install as finished only after it can log in over SSH.
 
 use std::fs::{self, File, OpenOptions};
@@ -140,6 +141,10 @@ fn installer_dir(support: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn snapshot_instance_id(support: &Path) -> String {
+    format!("snapshot-{}", crate::ssh::authorized_key_tag(support))
+}
+
 /// Creates the empty guest disk when it is missing. An existing file is left as it is.
 /// The bool is true when this call wrote the file.
 /// A missing disk is a new install. The previous login does not apply to the empty file written here.
@@ -149,7 +154,8 @@ pub fn write_guest_disk(support: &Path) -> Result<(PathBuf, bool)> {
     fs::create_dir_all(&guest)
         .map_err(|err| anyhow!("cannot create {}: {err}", guest.display()))?;
     let disk = guest.join(DISK);
-    crate::seed::write(support, &guest, "snapshot", MACHINE)?;
+    let instance_id = snapshot_instance_id(support);
+    crate::seed::write(support, &guest, &instance_id, MACHINE)?;
     if disk.is_file() {
         return Ok((disk, false));
     }
@@ -1105,7 +1111,19 @@ mod tests {
         assert!(answers.contains("passwd/user-password-again password debian"));
         assert!(!answers.contains("user-password-crypted"));
         assert!(!answers.contains("preseed/early_command"));
-        assert!(!answers.contains("preseed/late_command"));
+        assert!(answers.contains("cp /authorized_keys /target/home/debian/.ssh/authorized_keys"));
+        assert!(answers.contains("/target/etc/cloud/ds-identify.cfg"));
+        assert!(answers.contains("/target/etc/cloud/cloud.cfg.d/99-vmm.cfg"));
+        assert!(answers.contains("PerSourcePenalties no"));
+        assert!(!answers.contains("poweroff"));
+        assert!(!answers.contains('\\'));
+        assert_eq!(
+            answers
+                .lines()
+                .filter(|line| line.contains("late_command"))
+                .count(),
+            1
+        );
         assert!(!answers.contains("keyboard-configuration"));
         assert!(!answers.contains('#'));
         assert_eq!(boot_args(), "auto=true priority=critical");

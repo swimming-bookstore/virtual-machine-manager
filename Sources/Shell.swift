@@ -2026,12 +2026,13 @@ struct MachineShellView: View {
     @Binding var expanded: Bool
     @ObservedObject var slot: ShellSlot
     var onExpand: (() -> Void)? = nil
+    @State private var copiedSSH = false
 
     private var shell: ShellSession { slot.session }
 
     /// Machine IPv4 address is shown as soon as resolved, independent of whether SSH is available.
     private var activeIP: String? {
-        guard running else { return nil }
+        guard running && !paused else { return nil }
         if let ip, !ip.isEmpty { return ip }
         if let shellIP = shell.ip, !shellIP.isEmpty { return shellIP }
         return nil
@@ -2056,12 +2057,14 @@ struct MachineShellView: View {
             shell.syncMachineAddress(disk: disk, ip: ip, sshReady: sshReady, autoConnect: expanded && running)
         }
         .onChange(of: disk) { _, next in
+            copiedSSH = false
             shell.syncMachineAddress(disk: next, ip: ip, sshReady: sshReady, autoConnect: expanded && running)
         }
         .onChange(of: running) { _, isRunning in
             if isRunning {
                 shell.syncMachineAddress(disk: disk, ip: ip, sshReady: sshReady, autoConnect: expanded)
             } else {
+                copiedSSH = false
                 shell.stopForGuestHalt()
             }
         }
@@ -2109,14 +2112,27 @@ struct MachineShellView: View {
 
             Spacer()
 
-            if let ip = activeIP, !ip.isEmpty {
+            HStack(spacing: 8) {
                 Button {
-                    openInExternalTerminal(ip: ip)
+                    guard let ip = activeIP else { return }
+                    copySSHCommand(ip: ip)
                 } label: {
-                    Label("Terminal", systemImage: "apple.terminal")
+                    Label(copiedSSH ? "Copied" : "Copy SSH", systemImage: copiedSSH ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(activeIP == nil)
+                .help("Copy SSH command")
+
+                Button {
+                    guard let ip = activeIP else { return }
+                    openInExternalTerminal(ip: ip)
+                } label: {
+                    Label("Open Terminal", systemImage: "apple.terminal")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(activeIP == nil)
                 .help("Open SSH session in Terminal.app")
             }
         }
@@ -2200,6 +2216,16 @@ struct MachineShellView: View {
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .environment(\.colorScheme, .dark)
             .padding(10)
+        }
+    }
+
+    private func copySSHCommand(ip: String) {
+        let cmd = GuestSSH.commandString(beside: URL(fileURLWithPath: disk), ip: ip)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        copiedSSH = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            copiedSSH = false
         }
     }
 

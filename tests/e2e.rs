@@ -562,6 +562,40 @@ fn rebuild_preserves_cache_and_ssh_key_and_rotates_previous_snapshot() -> Result
         "fresh build is not marked ready yet"
     );
 
+    // Simulate an interrupted/failed install leaving a partitioned disk + nvram.bin + stale ssh-ok
+    // without `ready`. Re-running `download` WITHOUT `--rebuild` must wipe the dirty snapshot dir
+    // so the next wizard run starts the installer cleanly instead of booting the broken disk via NVRAM!
+    write_guest_mbr(
+        &dir.join("snapshots/debian/disk.img"),
+        8 * 1024 * 1024 * 1024,
+    )?;
+    fs::write(dir.join("snapshots/debian/nvram.bin"), b"stale-boot-order")?;
+    fs::write(dir.join("ssh/ssh-ok"), b"debian ok 192.168.64.23\n")?;
+    let (clean_code, _) = wait_events(spawn_download(&base, &dir, false)?)?;
+    assert_eq!(clean_code, 0);
+    assert!(
+        !dir.join("snapshots/debian/nvram.bin").exists(),
+        "download must wipe stale nvram.bin from unfinished install"
+    );
+    assert!(
+        !dir.join("ssh/ssh-ok").exists(),
+        "download must clear stale ssh-ok when snapshot is not ready"
+    );
+    let st_after = one_event(
+        &cli(&[
+            "status",
+            "--disk",
+            dir.join("snapshots/debian/disk.img")
+                .to_str()
+                .ok_or_else(|| anyhow!("non-utf8"))?,
+        ])?
+        .stdout,
+    )?;
+    assert_eq!(
+        st_after["installed"], false,
+        "download must replace half-installed disk.img with a fresh unpartitioned sparse disk"
+    );
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -840,17 +874,50 @@ fn installer_ssh_verify_rejects_wrong_guest_handles_hang_and_recovers_via_fallba
     );
     assert!(!dir.join("ssh/ssh-ok").exists());
 
-    // 4. Transient cloud-init delay (sshd up, key not written yet -> exit 255) returns wait cleanly.
+    // 4. Transient cloud-init delay (sshd up, key not written yet -> exit 255) returns wait cleanly
+    //    with `detail == "port-open"` even when 60+ stale historic DHCP leases and 250+ `(incomplete)`
+    //    ARP entries exist on `bridge100` (must complete in well under 3s, never 60s+!).
+    let mut crowded_leases = String::new();
+    for i in 10..70u32 {
+        crowded_leases.push_str(&format!(
+            "{{\n\tname=unassigned-hostname\n\tip_address=198.18.0.{i}\n\thw_address=ff,4d:4d:7e:3c:0:1:0:1:32:95:{i:x}:{mac}\n\tlease=0x6b00{:04x}\n}}\n",
+            i
+        ));
+    }
+    crowded_leases.push_str(&format!(
+        "{{\n\tname=debian\n\tip_address=127.0.0.1\n\thw_address=1,{mac}\n\tlease=0x6b150000\n}}\n"
+    ));
+    let crowded_leases_file = dir.join("crowded_leases");
+    fs::write(&crowded_leases_file, &crowded_leases)?;
+    let mut crowded_arp = String::new();
+    for n in 2..=254 {
+        crowded_arp.push_str(&format!(
+            "? (198.18.1.{n}) at (incomplete) on bridge100 ifscope [bridge]\n"
+        ));
+    }
+    let crowded_arp_file = dir.join("crowded_arp.txt");
+    fs::write(&crowded_arp_file, &crowded_arp)?;
+
     fs::write(&mock_ssh, "#!/bin/sh\nexit 255\n")?;
     fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let crowded_start = Instant::now();
     let transient = Command::new(worker_bin())
         .args(["ssh", "--disk", disk_str])
-        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_DHCP_LEASES", &crowded_leases_file)
+        .env("VMM_ARP_FILE", &crowded_arp_file)
         .env("VMM_SSH_PORT", port.to_string())
         .env("PATH", &test_path)
         .output()?;
     assert!(!transient.status.success());
-    assert_eq!(one_event(&transient.stdout)?["state"], "wait");
+    assert!(
+        crowded_start.elapsed() < Duration::from_secs(3),
+        "probe stalled on historic leases / incomplete ARP: {:?}",
+        crowded_start.elapsed()
+    );
+    let transient_ev = one_event(&transient.stdout)?;
+    assert_eq!(transient_ev["state"], "wait");
+    assert_eq!(transient_ev["detail"], "port-open");
+    assert_eq!(transient_ev["ip"], "127.0.0.1");
 
     // 5. Stale installer DHCP lease conflicting in ARP + fallback subnet sweep discovers
     //    the rebooted Debian guest by MAC, rejects unverified/wrong hosts, runs sync,

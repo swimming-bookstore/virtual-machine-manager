@@ -36,6 +36,14 @@ pub struct GuestAddress {
     pub ready: bool,
 }
 
+/// Detailed result of one installer SSH verification poll.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    pub verified: bool,
+    pub port_open: bool,
+    pub ip: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CandidateState {
     Ready,
@@ -227,8 +235,7 @@ pub fn leased_ip(disk: &Path) -> Option<String> {
     }
     let mac = normalize_mac(&mac_string(disk));
     let arp = read_arp_entries();
-    let (exact_hosts, _) = priority_hosts_with_arp(&mac, &arp);
-    exact_hosts.into_iter().next()
+    priority_exact_hosts(&mac, &arp).into_iter().next()
 }
 
 /// Resolve the guest's IPv4 address by MAC and verify real SSH readiness (`ready: true` only
@@ -244,8 +251,7 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
     let port = ssh_port();
     let arp_entries = read_arp_entries();
     let mut conflict_ips = collect_arp_conflicts(&arp_entries, &mac);
-    let (raw_exact, bridge_hosts) = priority_hosts_with_arp(&mac, &arp_entries);
-    let exact_hosts: Vec<String> = raw_exact
+    let exact_hosts: Vec<String> = priority_exact_hosts(&mac, &arp_entries)
         .into_iter()
         .filter(|ip| !conflict_ips.contains(ip))
         .collect();
@@ -256,7 +262,8 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
     let mut refused = None;
     let mut first_valid = None;
 
-    for host in &exact_hosts {
+    let direct_limit = exact_hosts.len().min(3);
+    for host in &exact_hosts[..direct_limit] {
         if !tried.insert(host.clone()) {
             continue;
         }
@@ -281,6 +288,37 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
             }
             CandidateState::WrongGuest => {
                 wrong_guests.insert(host.clone());
+            }
+        }
+    }
+
+    if exact_hosts.len() > direct_limit {
+        let historic: Vec<String> = exact_hosts[direct_limit..]
+            .iter()
+            .filter(|h| tried.insert((*h).clone()))
+            .cloned()
+            .collect();
+        for host in open_ssh_hosts(&historic, port, Duration::from_millis(150)) {
+            match probe_candidate_ssh(disk, &host, port, &mac) {
+                CandidateState::Ready => {
+                    save_ip_beside(disk, &host);
+                    return Some(GuestAddress {
+                        ip: host,
+                        ready: true,
+                    });
+                }
+                CandidateState::OpenNotReady => {
+                    first_valid.get_or_insert_with(|| host.clone());
+                    open_unready.get_or_insert_with(|| host.clone());
+                }
+                CandidateState::Refused => {
+                    first_valid.get_or_insert_with(|| host.clone());
+                    refused.get_or_insert_with(|| host.clone());
+                }
+                CandidateState::Unreachable => {}
+                CandidateState::WrongGuest => {
+                    wrong_guests.insert(host);
+                }
             }
         }
     }
@@ -338,28 +376,6 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
         }
 
         let host_key = private_key(disk);
-        if let Some(private) = &host_key {
-            for host in bridge_hosts {
-                if !conflict_ips.contains(&host)
-                    && tried.insert(host.clone())
-                    && port_open(&host, port, Duration::from_millis(250))
-                    && verify_ssh_guest(
-                        private,
-                        &host,
-                        port,
-                        &mac,
-                        ssh_timeout(Duration::from_secs(3)),
-                    ) == GuestSshVerify::MatchedMac
-                {
-                    save_ssh_ready_beside(disk, &host);
-                    save_ip_beside(disk, &host);
-                    return Some(GuestAddress {
-                        ip: host,
-                        ready: true,
-                    });
-                }
-            }
-        }
 
         // Resumed VMs may hold a valid IP on `bridge*` with no recent DHCP packet and an empty
         // host ARP entry. A parallel TCP sweep across `bridge*` `/24` subnets populates macOS ARP
@@ -368,7 +384,7 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
             .into_iter()
             .filter(|h| !conflict_ips.contains(h) && tried.insert(h.clone()))
             .collect();
-        let open_hosts = open_ssh_hosts(&sweep_candidates, port, Duration::from_millis(200));
+        let open_hosts = open_ssh_hosts(&sweep_candidates, port, Duration::from_millis(160));
 
         let mut arp_checked = HashSet::new();
         for arp_ip in arp_ips_for_mac_entries(&read_arp_entries(), &mac) {
@@ -558,7 +574,7 @@ fn run_ssh_command(
     remote_cmd: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let mut cmd = isolated_ssh_command(private, port, 2);
+    let mut cmd = isolated_ssh_command(private, port, 3);
     cmd.args([
         "-o",
         "ServerAliveInterval=2",
@@ -845,27 +861,37 @@ pub fn own_group() {
 }
 
 /// Fast, MAC-verified installer SSH check:
-/// 1. Exact MAC matches from `/var/db/dhcpd_leases` and `arp -an` (any `vmnet` subnet),
-///    rejecting any host whose `/sys/class/net/*/address` belongs to another VM.
-/// 2. Saved IP, bridge ARP entries, and parallel TCP port-22 scan across active `bridge*`
-///    `/24` subnets (waking ARP and requiring exact MAC match over SSH with `sync`).
+/// 1. Exact MAC matches from `/var/db/dhcpd_leases` (newest first) and live `arp -an`,
+///    probing extra historic leases in parallel and rejecting any host whose
+///    `/sys/class/net/*/address` belongs to another VM.
+/// 2. Saved IP and parallel TCP port-22 scan across active `bridge*` `/24` subnets
+///    (waking ARP and requiring exact MAC match over SSH with `sync`).
+#[cfg(test)]
 pub fn probe_disk(disk: &Path) -> Result<bool> {
+    Ok(probe_disk_status(disk)?.verified)
+}
+
+pub fn probe_disk_status(disk: &Path) -> Result<ProbeOutcome> {
     if logged_in_beside(disk)? {
-        return Ok(true);
+        return Ok(ProbeOutcome {
+            verified: true,
+            port_open: true,
+            ip: saved_ip_beside(disk),
+        });
     }
     if fs::metadata(disk).is_ok_and(|m| m.len() >= crate::preseed::GUEST)
         && !crate::disk::is_installed(disk)
     {
-        return Ok(false);
+        return Ok(ProbeOutcome::default());
     }
     let Some(guest) = disk.parent() else {
-        return Ok(false);
+        return Ok(ProbeOutcome::default());
     };
     let Some(support) = support_dir_for_disk(disk) else {
-        return Ok(false);
+        return Ok(ProbeOutcome::default());
     };
     let Some(private) = private_key(disk) else {
-        return Ok(false);
+        return Ok(ProbeOutcome::default());
     };
     let dir = support.join("ssh");
     let port = ssh_port();
@@ -873,8 +899,7 @@ pub fn probe_disk(disk: &Path) -> Result<bool> {
     let arp_entries = read_arp_entries();
     let mut conflict_ips = collect_arp_conflicts(&arp_entries, &mac);
 
-    let (raw_exact, bridge_hosts) = priority_hosts_with_arp(&mac, &arp_entries);
-    let exact_hosts: Vec<String> = raw_exact
+    let exact_hosts: Vec<String> = priority_exact_hosts(&mac, &arp_entries)
         .into_iter()
         .filter(|ip| !conflict_ips.contains(ip))
         .collect();
@@ -882,67 +907,115 @@ pub fn probe_disk(disk: &Path) -> Result<bool> {
     let mut tried = HashSet::new();
     let mut wrong_guests = HashSet::new();
     let mut exact_busy_hosts = Vec::new();
-    let verify_sync_timeout = ssh_timeout(Duration::from_secs(5));
+    let mut saw_open_ip: Option<String> = None;
+    let mut first_exact_ip: Option<String> = None;
+    let verify_sync_timeout = ssh_timeout(Duration::from_secs(10));
 
-    for host in exact_hosts {
+    let direct_limit = exact_hosts.len().min(3);
+    for host in &exact_hosts[..direct_limit] {
         if !tried.insert(host.clone()) {
             continue;
         }
-        match check_port_stream(&host, port, Duration::from_millis(250)) {
+        match check_port_stream(host, port, Duration::from_millis(250)) {
             PortConnection::Open(_) => {
-                match verify_ssh_and_sync(&private, &host, port, &mac, verify_sync_timeout) {
+                match verify_ssh_and_sync(&private, host, port, &mac, verify_sync_timeout) {
                     GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
-                        save_ip_beside(disk, &host);
-                        save_ssh_ready_beside(disk, &host);
-                        return record_verified(&guest.join(PROOF), &dir.join(PROOF), &host);
+                        save_ip_beside(disk, host);
+                        save_ssh_ready_beside(disk, host);
+                        record_verified(&guest.join(PROOF), &dir.join(PROOF), host)?;
+                        return Ok(ProbeOutcome {
+                            verified: true,
+                            port_open: true,
+                            ip: Some(host.clone()),
+                        });
                     }
                     GuestSshVerify::WrongGuest => {
-                        wrong_guests.insert(host);
+                        wrong_guests.insert(host.clone());
                     }
                     GuestSshVerify::Failed => {
-                        exact_busy_hosts.push(host);
+                        saw_open_ip.get_or_insert_with(|| host.clone());
+                        first_exact_ip.get_or_insert_with(|| host.clone());
+                        exact_busy_hosts.push(host.clone());
                     }
                 }
             }
             PortConnection::Refused => {
-                exact_busy_hosts.push(host);
+                first_exact_ip.get_or_insert_with(|| host.clone());
+                exact_busy_hosts.push(host.clone());
             }
-            PortConnection::Unreachable => {}
+            PortConnection::Unreachable => {
+                first_exact_ip.get_or_insert_with(|| host.clone());
+            }
+        }
+    }
+
+    if exact_hosts.len() > direct_limit {
+        let historic: Vec<String> = exact_hosts[direct_limit..]
+            .iter()
+            .filter(|h| tried.insert((*h).clone()))
+            .cloned()
+            .collect();
+        for host in open_ssh_hosts(&historic, port, Duration::from_millis(150)) {
+            match verify_ssh_and_sync(&private, &host, port, &mac, verify_sync_timeout) {
+                GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
+                    save_ip_beside(disk, &host);
+                    save_ssh_ready_beside(disk, &host);
+                    record_verified(&guest.join(PROOF), &dir.join(PROOF), &host)?;
+                    return Ok(ProbeOutcome {
+                        verified: true,
+                        port_open: true,
+                        ip: Some(host),
+                    });
+                }
+                GuestSshVerify::WrongGuest => {
+                    wrong_guests.insert(host);
+                }
+                GuestSshVerify::Failed => {
+                    saw_open_ip.get_or_insert_with(|| host.clone());
+                    first_exact_ip.get_or_insert_with(|| host.clone());
+                    exact_busy_hosts.push(host);
+                }
+            }
         }
     }
 
     let fresh_arp = read_arp_entries();
     conflict_ips.extend(collect_arp_conflicts(&fresh_arp, &mac));
+    let saw_open_ip = saw_open_ip.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
+    let first_exact_ip = first_exact_ip.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
     if exact_busy_hosts
         .iter()
         .any(|host| !arp_has_conflict(&fresh_arp, host, &mac))
     {
-        return Ok(false);
+        return Ok(ProbeOutcome {
+            verified: false,
+            port_open: saw_open_ip.is_some(),
+            ip: saw_open_ip.or(first_exact_ip),
+        });
     }
+    let mut saw_open_ip = saw_open_ip;
 
     if let Some(saved_ip) = saved_ip_beside(disk) {
         if !conflict_ips.contains(&saved_ip)
             && tried.insert(saved_ip.clone())
-            && port_open(&saved_ip, port, Duration::from_millis(250))
-            && verify_ssh_and_sync(&private, &saved_ip, port, &mac, verify_sync_timeout)
-                == GuestSshVerify::MatchedMac
+            && port_open(&saved_ip, port, Duration::from_millis(200))
         {
-            save_ip_beside(disk, &saved_ip);
-            save_ssh_ready_beside(disk, &saved_ip);
-            return record_verified(&guest.join(PROOF), &dir.join(PROOF), &saved_ip);
-        }
-    }
-
-    for host in bridge_hosts {
-        if !conflict_ips.contains(&host)
-            && tried.insert(host.clone())
-            && port_open(&host, port, Duration::from_millis(250))
-            && verify_ssh_and_sync(&private, &host, port, &mac, verify_sync_timeout)
-                == GuestSshVerify::MatchedMac
-        {
-            save_ip_beside(disk, &host);
-            save_ssh_ready_beside(disk, &host);
-            return record_verified(&guest.join(PROOF), &dir.join(PROOF), &host);
+            match verify_ssh_and_sync(&private, &saved_ip, port, &mac, verify_sync_timeout) {
+                GuestSshVerify::MatchedMac => {
+                    save_ip_beside(disk, &saved_ip);
+                    save_ssh_ready_beside(disk, &saved_ip);
+                    record_verified(&guest.join(PROOF), &dir.join(PROOF), &saved_ip)?;
+                    return Ok(ProbeOutcome {
+                        verified: true,
+                        port_open: true,
+                        ip: Some(saved_ip),
+                    });
+                }
+                GuestSshVerify::WrongGuest => {
+                    wrong_guests.insert(saved_ip);
+                }
+                GuestSshVerify::AuthenticatedNoMac | GuestSshVerify::Failed => {}
+            }
         }
     }
 
@@ -950,7 +1023,7 @@ pub fn probe_disk(disk: &Path) -> Result<bool> {
         .into_iter()
         .filter(|h| !conflict_ips.contains(h) && tried.insert(h.clone()))
         .collect();
-    let open_hosts = open_ssh_hosts(&candidates, port, Duration::from_millis(250));
+    let open_hosts = open_ssh_hosts(&candidates, port, Duration::from_millis(160));
 
     let mut arp_checked = HashSet::new();
     for arp_ip in arp_ips_for_mac_entries(&read_arp_entries(), &mac) {
@@ -958,14 +1031,24 @@ pub fn probe_disk(disk: &Path) -> Result<bool> {
             continue;
         }
         arp_checked.insert(arp_ip.clone());
-        if port_open(&arp_ip, port, Duration::from_millis(300)) {
+        if port_open(&arp_ip, port, Duration::from_millis(250)) {
             match verify_ssh_and_sync(&private, &arp_ip, port, &mac, verify_sync_timeout) {
                 GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
                     save_ip_beside(disk, &arp_ip);
                     save_ssh_ready_beside(disk, &arp_ip);
-                    return record_verified(&guest.join(PROOF), &dir.join(PROOF), &arp_ip);
+                    record_verified(&guest.join(PROOF), &dir.join(PROOF), &arp_ip)?;
+                    return Ok(ProbeOutcome {
+                        verified: true,
+                        port_open: true,
+                        ip: Some(arp_ip),
+                    });
                 }
-                GuestSshVerify::WrongGuest | GuestSshVerify::Failed => {}
+                GuestSshVerify::WrongGuest => {
+                    wrong_guests.insert(arp_ip);
+                }
+                GuestSshVerify::Failed => {
+                    saw_open_ip.get_or_insert_with(|| arp_ip.clone());
+                }
             }
         }
     }
@@ -979,10 +1062,19 @@ pub fn probe_disk(disk: &Path) -> Result<bool> {
         {
             save_ip_beside(disk, &host);
             save_ssh_ready_beside(disk, &host);
-            return record_verified(&guest.join(PROOF), &dir.join(PROOF), &host);
+            record_verified(&guest.join(PROOF), &dir.join(PROOF), &host)?;
+            return Ok(ProbeOutcome {
+                verified: true,
+                port_open: true,
+                ip: Some(host),
+            });
         }
     }
-    Ok(false)
+    Ok(ProbeOutcome {
+        verified: false,
+        port_open: saw_open_ip.is_some(),
+        ip: saw_open_ip.or(first_exact_ip),
+    })
 }
 
 fn record_verified(beside: &Path, shared: &Path, host: &str) -> Result<bool> {
@@ -1025,36 +1117,35 @@ pub fn mac_string(disk: &Path) -> String {
     mac_from_seed(disk.as_os_str().as_bytes())
 }
 
-fn priority_hosts_with_arp(
-    want_mac: &str,
-    arp: &[(String, String, bool)],
-) -> (Vec<String>, Vec<String>) {
+/// Exact MAC-matched candidates ordered with the newest non-conflicting DHCP lease first,
+/// followed by live ARP entries for `want_mac`, followed by older historic DHCP leases.
+fn priority_exact_hosts(want_mac: &str, arp: &[(String, String, bool)]) -> Vec<String> {
     let conflicts: HashSet<&str> = arp
         .iter()
         .filter(|(_, mac, _)| !mac.is_empty() && mac != want_mac)
         .map(|(host, _, _)| host.as_str())
         .collect();
+    let leases_path = std::env::var("VMM_DHCP_LEASES").unwrap_or_else(|_| DHCP_LEASES.to_string());
+    let dhcp_ips: Vec<String> = fs::read_to_string(leases_path)
+        .map(|text| {
+            parse_dhcp_leases(&text, want_mac)
+                .into_iter()
+                .filter(|ip| !conflicts.contains(ip.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+
     let mut exact = Vec::new();
-    let mut bridge = Vec::new();
+    if let Some(newest) = dhcp_ips.first() {
+        exact.push(newest.clone());
+    }
     for (host, mac, _) in arp {
         if mac == want_mac {
             exact.push(host.clone());
         }
     }
-    let leases_path = std::env::var("VMM_DHCP_LEASES").unwrap_or_else(|_| DHCP_LEASES.to_string());
-    if let Ok(text) = fs::read_to_string(leases_path) {
-        for ip in parse_dhcp_leases(&text, want_mac) {
-            if !conflicts.contains(ip.as_str()) {
-                exact.push(ip);
-            }
-        }
-    }
-    for (host, mac, on_bridge) in arp {
-        if *on_bridge && (mac.is_empty() || mac == want_mac) {
-            bridge.push(host.clone());
-        }
-    }
-    (dedup(exact), dedup(bridge))
+    exact.extend(dhcp_ips.into_iter().skip(1));
+    dedup(exact)
 }
 
 fn fallback_hosts() -> Vec<String> {
@@ -1205,15 +1296,15 @@ fn parse_arp(text: &str) -> Vec<(String, String, bool)> {
         let on_bridge = line
             .split_whitespace()
             .any(|part| part.starts_with("bridge"));
-        let mac = line
+        let Some(mac) = line
             .split_whitespace()
             .find(|part| is_hex_mac(part))
             .map(normalize_mac)
             .filter(|m| m != "ff:ff:ff:ff:ff:ff" && m != "00:00:00:00:00:00")
-            .unwrap_or_default();
-        if !mac.is_empty() || on_bridge {
-            found.push((host.to_string(), mac, on_bridge));
-        }
+        else {
+            continue;
+        };
+        found.push((host.to_string(), mac, on_bridge));
     }
     found
 }
@@ -1663,5 +1754,21 @@ bridge101: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         assert!(!arp_has_conflict(&arp, "192.168.64.5", "02:56:4d:4d:aa:bb"));
         assert!(!arp_has_conflict(&arp, "192.168.64.6", "02:56:4d:4d:09:35"));
         assert!(!arp_has_conflict(&arp, "192.168.64.7", "02:56:4d:4d:09:35"));
+
+        // `(incomplete)` bridge ARP entries must never be parsed as priority bridge hosts,
+        // and newest DHCP lease must come ahead of an older pre-reboot ARP entry.
+        let mut many_incomplete = String::new();
+        for n in 2..=254 {
+            many_incomplete.push_str(&format!(
+                "? (192.168.64.{n}) at (incomplete) on bridge100 ifscope [bridge]\n"
+            ));
+        }
+        many_incomplete
+            .push_str("? (192.168.64.23) at 2:56:4d:4d:9:35 on bridge100 ifscope [bridge]\n");
+        let parsed = parse_arp(&many_incomplete);
+        assert_eq!(
+            parsed,
+            vec![("192.168.64.23".into(), "02:56:4d:4d:09:35".into(), true)]
+        );
     }
 }

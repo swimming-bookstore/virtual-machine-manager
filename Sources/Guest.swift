@@ -59,9 +59,16 @@ enum Guest {
 
     /// A HID boot keyboard makes Keyboard configuration a critical question, so the installer does not get one.
     private static func machine(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachine {
-        let prepared = Worker.status(disk: disk, prepare: extra.isEmpty)
+        let isInstaller = !extra.isEmpty
+        if isInstaller {
+            let dir = disk.deletingLastPathComponent()
+            for stale in ["ip", "ssh-ready", "ssh-ok"] {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(stale))
+            }
+        }
+        let prepared = Worker.status(disk: disk, prepare: !isInstaller)
         let config = VZVirtualMachineConfiguration()
-        let hardware = extra.isEmpty
+        let hardware = !isInstaller
             ? GuestHardware.clamp(
                 cpuCount: prepared.cpu ?? GuestHardware.defaultCPU,
                 memoryGB: prepared.memoryGB ?? GuestHardware.defaultMemoryGB
@@ -73,7 +80,7 @@ enum Guest {
         platform.machineIdentifier = try machineIdentifier(beside: disk)
         config.platform = platform
         let loader = VZEFIBootLoader()
-        loader.variableStore = try efiStore(beside: disk)
+        loader.variableStore = try efiStore(beside: disk, fresh: isInstaller)
         config.bootLoader = loader
         var devices: [VZStorageDeviceConfiguration] = []
         for url in extra {
@@ -108,8 +115,12 @@ enum Guest {
         return network
     }
 
-    private static func efiStore(beside disk: URL) throws -> VZEFIVariableStore {
+    private static func efiStore(beside disk: URL, fresh: Bool = false) throws -> VZEFIVariableStore {
         let url = disk.deletingLastPathComponent().appendingPathComponent("nvram.bin")
+        if fresh {
+            try? FileManager.default.removeItem(at: url)
+            return try VZEFIVariableStore(creatingVariableStoreAt: url, options: [.allowOverwrite])
+        }
         if FileManager.default.fileExists(atPath: url.path) {
             return VZEFIVariableStore(url: url)
         }
@@ -173,6 +184,12 @@ enum GuestHardware {
     }
 }
 
+struct SSHProbeStatus: Equatable {
+    var verified = false
+    var portOpen = false
+    var ip: String?
+}
+
 /// Rust checks the login proof, queries DHCP leases / ARP / open port 22, and logs in with the host key.
 enum GuestSSH {
     static func loggedIn(beside disk: URL) -> Bool {
@@ -180,6 +197,12 @@ enum GuestSSH {
     }
 
     static func probe(beside disk: URL, done: @escaping (Bool) -> Void) {
+        Worker.probe(disk: disk) { status in
+            done(status.verified)
+        }
+    }
+
+    static func probeStatus(beside disk: URL, done: @escaping (SSHProbeStatus) -> Void) {
         Worker.probe(disk: disk, done: done)
     }
 

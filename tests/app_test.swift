@@ -1122,11 +1122,11 @@ func testStorageScaleLayout() throws {
     )
     try check(xNearMax + 9.75 <= width - maxW - StorageScaleLayout.minGap + 0.01, "near-max minimum clamps before max")
 
-    // Hosting check for 2 labels (16, 512) and 1 label (512 when min == max)
+    // Hosting check for 2 labels (16 GB, 512 GB) and 1 label (512 GB when min == max)
     let host2 = NSHostingView(rootView: VStack {
         StorageScaleLayout(minimum: 16, maximum: 512) {
-            Text("16")
-            Text("512")
+            Text("16 GB")
+            Text("512 GB")
         }
         .frame(maxWidth: .infinity)
     })
@@ -1136,7 +1136,7 @@ func testStorageScaleLayout() throws {
 
     let host1 = NSHostingView(rootView: VStack {
         StorageScaleLayout(minimum: 512, maximum: 512) {
-            Text("512")
+            Text("512 GB")
         }
         .frame(maxWidth: .infinity)
     })
@@ -1233,9 +1233,13 @@ func testInstallerSSHVerificationAndVMTurnOnSSHCheck() throws {
     setenv("VMM_SSH_TIMEOUT_MS", "500", 1)
 
     // Part A: Installer Wizard SSH verification lifecycle (hung probe cancellation across vmDidStop,
-    // wrong-guest rejection, then verified MAC login -> snapshot -> done).
+    // warm-reboot open-port timeout transitioning automatically to cold bootForSSH, verify-boot watchdog
+    // retry, wrong-guest rejection, then verified MAC login -> snapshot -> done).
     let wizard = Wizard()
     wizard.autoBootVM = false
+    wizard.sshPollIntervalSeconds = 0.1
+    wizard.warmRebootVerifyTimeoutSeconds = 0.25
+    wizard.sshBootVerifyTimeoutSeconds = 0.45
     defer { wizard.stopAll() }
 
     feed(wizard, [
@@ -1249,11 +1253,28 @@ func testInstallerSSHVerificationAndVMTurnOnSSHCheck() throws {
     try check(wizard.isProbingSSH, "installer SSH probe started")
     pumpMainRunLoop(0.05)
 
-    // Switch mock to wrong guest MAC before transitioning installing -> verifyingSSH.
+    // 1b. During `.installing`, if port 22 opens (installed OS booted) while auth fails past
+    //     warmRebootVerifyTimeoutSeconds, Wizard automatically transitions to `.verifyingSSH`!
+    wizard.stopSSHPolling()
+    try writeMockSSH("#!/bin/sh\nexit 255\n")
+    wizard.phase = .installing
+    wizard.startSSHPolling()
+    let warmDeadline = Date().addingTimeInterval(2.5)
+    while wizard.phase == .installing && Date() < warmDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try checkEqual(wizard.phase, .verifyingSSH, "warm-reboot port-open timeout transitions Wizard to cold verifyingSSH")
+    try checkEqual(wizard.steps.first { $0.id == "partition" }?.state, "done")
+    try checkEqual(wizard.steps.first { $0.id == "ssh" }?.state, "now")
+
+    // Switch mock to wrong guest MAC; verify watchdog retries cleanly without saving snapshot.
     try writeMockSSH("#!/bin/sh\nprintf '00:00:00:00:00:00\\n02:56:4d:4d:de:ad\\n'\nexit 0\n")
-    wizard.vmDidStop(wizard.currentVMGeneration, message: nil)
-    try checkEqual(wizard.phase, .verifyingSSH, "vmDidStop transitions installer to verifyingSSH")
-    pumpMainRunLoop(0.35)
+    let genBeforeWatchdog = wizard.currentVMGeneration
+    let watchdogDeadline = Date().addingTimeInterval(2.0)
+    while wizard.currentVMGeneration == genBeforeWatchdog && Date() < watchdogDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try check(wizard.currentVMGeneration > genBeforeWatchdog, "verifyingSSH watchdog retried stuck SSH boot")
     try checkEqual(wizard.phase, .verifyingSSH, "wrong guest MAC must keep wizard in verifyingSSH")
     try check(!SupportDir.snapshotReady, "snapshot must not save for wrong guest MAC")
 
