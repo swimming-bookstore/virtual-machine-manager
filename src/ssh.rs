@@ -257,6 +257,8 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
         .collect();
 
     let mut tried = HashSet::new();
+    // Hosts that already went through a full `probe_candidate_ssh` this call.
+    let mut probed = HashSet::new();
     let mut wrong_guests = HashSet::new();
     let mut open_unready = None;
     let mut refused = None;
@@ -267,6 +269,7 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
         if !tried.insert(host.clone()) {
             continue;
         }
+        probed.insert(host.clone());
         match probe_candidate_ssh(disk, host, port, &mac) {
             CandidateState::Ready => {
                 save_ip_beside(disk, host);
@@ -299,6 +302,7 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
             .cloned()
             .collect();
         for host in open_ssh_hosts(&historic, port, Duration::from_millis(150)) {
+            probed.insert(host.clone());
             match probe_candidate_ssh(disk, &host, port, &mac) {
                 CandidateState::Ready => {
                     save_ip_beside(disk, &host);
@@ -339,6 +343,7 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
     if allow_fallback {
         if let Some(saved_ip) = saved_ip_beside(disk) {
             if !conflict_ips.contains(&saved_ip) && tried.insert(saved_ip.clone()) {
+                probed.insert(saved_ip.clone());
                 match probe_candidate_ssh(disk, &saved_ip, port, &mac) {
                     CandidateState::Ready => {
                         save_ip_beside(disk, &saved_ip);
@@ -392,6 +397,15 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
                 continue;
             }
             arp_checked.insert(arp_ip.clone());
+            // Already probed this call and not ready (a ready host returned above): ARP now maps
+            // it to this MAC, so report it without paying for a second `ssh` round-trip.
+            if probed.contains(&arp_ip) {
+                save_ip_beside(disk, &arp_ip);
+                return Some(GuestAddress {
+                    ip: arp_ip,
+                    ready: false,
+                });
+            }
             match probe_candidate_ssh(disk, &arp_ip, port, &mac) {
                 CandidateState::Ready => {
                     save_ip_beside(disk, &arp_ip);
@@ -907,6 +921,7 @@ pub fn probe_disk_status(disk: &Path) -> Result<ProbeOutcome> {
     let mut tried = HashSet::new();
     let mut wrong_guests = HashSet::new();
     let mut exact_busy_hosts = Vec::new();
+    let mut verified_hosts = HashSet::new();
     let mut saw_open_ip: Option<String> = None;
     let mut first_exact_ip: Option<String> = None;
     let verify_sync_timeout = ssh_timeout(Duration::from_secs(10));
@@ -917,7 +932,11 @@ pub fn probe_disk_status(disk: &Path) -> Result<ProbeOutcome> {
             continue;
         }
         match check_port_stream(host, port, Duration::from_millis(250)) {
-            PortConnection::Open(_) => {
+            PortConnection::Open(stream) => {
+                // Close the bare probe socket before `ssh` runs; a `_` pattern would keep the
+                // match temporary (and an idle pre-auth sshd connection) alive for the whole verify.
+                drop(stream);
+                verified_hosts.insert(host.clone());
                 match verify_ssh_and_sync(&private, host, port, &mac, verify_sync_timeout) {
                     GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
                         save_ip_beside(disk, host);
@@ -956,6 +975,7 @@ pub fn probe_disk_status(disk: &Path) -> Result<ProbeOutcome> {
             .cloned()
             .collect();
         for host in open_ssh_hosts(&historic, port, Duration::from_millis(150)) {
+            verified_hosts.insert(host.clone());
             match verify_ssh_and_sync(&private, &host, port, &mac, verify_sync_timeout) {
                 GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
                     save_ip_beside(disk, &host);
@@ -1000,6 +1020,7 @@ pub fn probe_disk_status(disk: &Path) -> Result<ProbeOutcome> {
             && tried.insert(saved_ip.clone())
             && port_open(&saved_ip, port, Duration::from_millis(200))
         {
+            verified_hosts.insert(saved_ip.clone());
             match verify_ssh_and_sync(&private, &saved_ip, port, &mac, verify_sync_timeout) {
                 GuestSshVerify::MatchedMac => {
                     save_ip_beside(disk, &saved_ip);
@@ -1027,7 +1048,8 @@ pub fn probe_disk_status(disk: &Path) -> Result<ProbeOutcome> {
 
     let mut arp_checked = HashSet::new();
     for arp_ip in arp_ips_for_mac_entries(&read_arp_entries(), &mac) {
-        if wrong_guests.contains(&arp_ip) {
+        if wrong_guests.contains(&arp_ip) || verified_hosts.contains(&arp_ip) {
+            arp_checked.insert(arp_ip);
             continue;
         }
         arp_checked.insert(arp_ip.clone());

@@ -1002,8 +1002,14 @@ final class ShellSession: ObservableObject {
 
     func syncMachineAddress(disk: String, ip nextIP: String?, sshReady ready: Bool, autoConnect: Bool) {
         retarget(disk)
-        if let nextIP, !nextIP.isEmpty, ip != nextIP {
-            ip = nextIP
+        let cleaned = nextIP?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedIP = (cleaned?.isEmpty == false) ? cleaned : nil
+        if let normalizedIP {
+            if ip != normalizedIP {
+                ip = normalizedIP
+            }
+        } else if !connected && !connecting && ip != nil {
+            ip = nil
         }
         if sshReady != ready {
             sshReady = ready
@@ -1012,7 +1018,7 @@ final class ShellSession: ObservableObject {
             error = nil
         }
         if autoConnect, ready, !connected, !connecting, !exitedRemotely, error == nil {
-            connect(disk: disk, ip: nextIP ?? ip)
+            connect(disk: disk, ip: normalizedIP ?? ip)
         }
     }
 
@@ -1026,15 +1032,19 @@ final class ShellSession: ObservableObject {
                 guard let self else { return }
                 self.ipProbeInFlight = false
                 guard self.diskPath == path else { return }
-                if let foundIP = resolved.ip, !foundIP.isEmpty {
+                let cleaned = resolved.ip?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let foundIP = (cleaned?.isEmpty == false) ? cleaned : nil
+                if let foundIP {
                     self.ip = foundIP
+                } else if !self.connected && !self.connecting {
+                    self.ip = nil
                 }
                 self.sshReady = resolved.sshReady
                 if resolved.sshReady, self.error != nil {
                     self.error = nil
                 }
                 if autoConnect, resolved.sshReady, !self.connected, !self.connecting, !self.exitedRemotely, self.error == nil {
-                    self.connect(disk: path, ip: resolved.ip)
+                    self.connect(disk: path, ip: foundIP)
                 }
             }
         }
@@ -1082,6 +1092,7 @@ final class ShellSession: ObservableObject {
 
         let inPipe = Pipe()
         let outPipe = Pipe()
+        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
@@ -1100,19 +1111,29 @@ final class ShellSession: ObservableObject {
             }
         }
 
-        proc.terminationHandler = { [weak self] _ in
-            continuation.finish()
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.sessionEpoch == epoch else { return }
-                self.handleExit()
+        // Wait for EOF on `outHandle` (`chunk.isEmpty`) rather than finishing `continuation`
+        // inside `terminationHandler`; otherwise final `done` / `error` JSON lines buffered
+        // in the pipe at process exit are truncated before `readerTask` can decode them.
+        // As a safety net if a grandchild inherits stdout without closing it, drain after a short grace.
+        proc.terminationHandler = { _ in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
+                outHandle.readabilityHandler = nil
+                let rest = (try? outHandle.readToEnd()) ?? Data()
+                if !rest.isEmpty {
+                    continuation.yield(rest)
+                }
+                continuation.finish()
             }
         }
 
         readerTask = Task { @MainActor [weak self] in
             for await chunk in stream {
-                guard let self, self.sessionEpoch == epoch else { break }
+                guard let self, self.sessionEpoch == epoch else { return }
                 self.consume(chunk)
             }
+            guard let self, self.sessionEpoch == epoch else { return }
+            self.flushLineBuffer()
+            self.handleExit()
         }
 
         do {
@@ -1275,6 +1296,15 @@ final class ShellSession: ObservableObject {
             error = event.detail ?? "SSH connection failed."
         default:
             break
+        }
+    }
+
+    private func flushLineBuffer() {
+        guard !lineBuffer.isEmpty else { return }
+        let tail = lineBuffer
+        lineBuffer.removeAll(keepingCapacity: false)
+        if let event = try? JSONDecoder().decode(WorkerEvent.self, from: tail) {
+            apply(event)
         }
     }
 

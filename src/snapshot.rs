@@ -272,14 +272,25 @@ fn unique_key_and_mac(support: &Path) -> (String, String) {
         used_keys.insert(entry.key);
         used_macs.insert(ssh::mac_string(Path::new(&entry.disk)));
     }
-    for _ in 0..64 {
+    for _ in 0..256 {
         let key = random_code(16);
         let mac = ssh::mac_from_seed(key.as_bytes());
         if !used_keys.contains(&key) && !used_macs.contains(&mac) {
             return (key, mac);
         }
     }
-    let key = random_code(16);
+    let key = loop {
+        let candidate = random_code(16);
+        if !used_keys.contains(&candidate) {
+            break candidate;
+        }
+    };
+    for counter in 0u16..=u16::MAX {
+        let mac = format!("02:56:4d:4d:{:02x}:{:02x}", (counter >> 8) as u8, counter as u8);
+        if !used_macs.contains(&mac) {
+            return (key, mac);
+        }
+    }
     let mac = ssh::mac_from_seed(key.as_bytes());
     (key, mac)
 }

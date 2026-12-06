@@ -348,7 +348,7 @@ if [ -n \"$m\" ] && ! printf '%s\\n' \"$m\" | grep -qx '{want_mac}'; then \
 echo 'SSH address belongs to another virtual machine.' >&2; exit 42; fi; \
 stty sane 2>/dev/null; printf '\\033]777;vmm-ready\\007'; \
 export TERM=xterm-256color COLORTERM=truecolor; \
-exec \"${{SHELL:-/bin/bash}}\" -l || exec /bin/sh -i"
+s=\"${{SHELL:-/bin/bash}}\"; if [ -x \"$s\" ]; then exec \"$s\" -l; else exec /bin/sh -i; fi"
     )
 }
 
@@ -429,6 +429,7 @@ fn attempt_ssh_session(
     let mut ready_emitted = false;
     let mut pty_closed = false;
     let mut ssh_errors = String::new();
+    let mut applied_size = (state.cols, state.rows);
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
 
     while !ready_emitted && !pty_closed {
@@ -436,7 +437,11 @@ fn attempt_ssh_session(
             let _ = terminate_and_reap(&mut child, Duration::from_millis(250));
             return Ok(AttemptOutcome::ClosedByCaller);
         }
-        resize_pty(master_fd, Some(ssh_pid), state.cols, state.rows);
+        let next_size = (state.cols, state.rows);
+        if next_size != applied_size {
+            resize_pty(master_fd, Some(ssh_pid), next_size.0, next_size.1);
+            applied_size = next_size;
+        }
 
         let now = Instant::now();
         if now >= handshake_deadline {
@@ -492,7 +497,9 @@ fn attempt_ssh_session(
             return Ok(AttemptOutcome::Finished);
         }
         let cleaned = ssh_errors.trim();
-        let detail = if !cleaned.is_empty() {
+        let detail = if code == 42 {
+            "SSH address belongs to another virtual machine.".to_string()
+        } else if !cleaned.is_empty() {
             cleaned.to_string()
         } else {
             format!("SSH connection to {host} failed (exit {code}).")

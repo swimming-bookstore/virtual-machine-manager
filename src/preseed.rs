@@ -17,9 +17,8 @@
 //! configuration a critical question. The boot line is only `auto=true
 //! priority=critical`. The example answers the keymap, so debian.cfg does not
 //! repeat it.
-//! `pkgsel` installs `openssh-server` and `cloud-init`, `late_command` pre-installs
-//! `/authorized_keys` plus `ds-identify.cfg` (`NoCloud` enabled) and `PerSourcePenalties no`,
-//! and `cidata.img` manages per-VM hostnames and rotated SSH keys on boot.
+//! `pkgsel` installs `openssh-server` and `cloud-init`, and `cidata.img` (`NoCloud`)
+//! sets per-VM hostnames, `authorized_keys`, and `sshd_config.d/99-vmm.conf` on boot.
 //! The host treats the install as finished only after it can log in over SSH.
 
 use std::fs::{self, File, OpenOptions};
@@ -76,7 +75,9 @@ pub fn preseed_cfg(example: &str) -> Result<String> {
 /// shows `/dev/sda` as a comment, so the disk and the boot device are named here.
 /// The example already uses LVM and the atomic recipe. This file does not set
 /// `partman-auto/method`, because an older copy forced regular and that overrode it.
-/// The account is debian / debian; cloud-init (`cidata.img`) sets the hostname and SSH key on boot.
+/// The account is debian / debian; cloud-init (`cidata.img`) sets the hostname, SSH key,
+/// and `sshd_config.d/99-vmm.conf` on boot. Never use `preseed/late_command` or `in-target`
+/// shell hacks in `debian.cfg`: guest provisioning belongs strictly in `src/seed.rs`.
 /// tasksel installs only the XFCE desktop task.
 /// `tasksel/first` names `xfce-desktop` directly, so the GNOME default behind
 /// `desktop` is never read. pkgsel/include installs openssh-server, spice-vdagent, and git.
@@ -1111,19 +1112,18 @@ mod tests {
         assert!(answers.contains("passwd/user-password-again password debian"));
         assert!(!answers.contains("user-password-crypted"));
         assert!(!answers.contains("preseed/early_command"));
-        assert!(answers.contains("cp /authorized_keys /target/home/debian/.ssh/authorized_keys"));
-        assert!(answers.contains("/target/etc/cloud/ds-identify.cfg"));
-        assert!(answers.contains("/target/etc/cloud/cloud.cfg.d/99-vmm.cfg"));
-        assert!(answers.contains("PerSourcePenalties no"));
+        // Never allow `late_command` / `in-target` / `/target/` shell hacks in `debian.cfg`;
+        // all post-install guest config (`authorized_keys`, `sshd_config.d`, hostname) is
+        // provisioned declaratively via the `NoCloud` seed (`src/seed.rs`).
+        assert!(!answers.contains("late_command"));
+        assert!(!answers.contains("early_command"));
+        assert!(!answers.contains("in-target"));
+        assert!(!answers.contains("/target/"));
+        assert!(!answers.contains("chroot"));
+        assert!(!answers.contains("authorized_keys"));
+        assert!(!answers.contains("ds-identify"));
         assert!(!answers.contains("poweroff"));
         assert!(!answers.contains('\\'));
-        assert_eq!(
-            answers
-                .lines()
-                .filter(|line| line.contains("late_command"))
-                .count(),
-            1
-        );
         assert!(!answers.contains("keyboard-configuration"));
         assert!(!answers.contains('#'));
         assert_eq!(boot_args(), "auto=true priority=critical");

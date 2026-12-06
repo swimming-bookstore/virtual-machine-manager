@@ -1095,10 +1095,10 @@ enum Worker {
         ProbeScan.shared.stop()
     }
 
-    fileprivate static func parseProbeEvent(_ data: Data, exitStatus: Int32) -> SSHProbeStatus {
+    static func parseProbeEvent(_ data: Data, exitStatus: Int32) -> SSHProbeStatus {
         let text = String(data: data, encoding: .utf8) ?? ""
         let ev = firstEvent(text)
-        let verified = exitStatus == 0 && (ev == nil || ev?.state == "done" || ev?.sshReady == true)
+        let verified = exitStatus == 0 && (ev?.state == "done" || ev?.sshReady == true)
         let portOpen = verified || ev?.detail == "port-open"
         return SSHProbeStatus(verified: verified, portOpen: portOpen, ip: ev?.ip)
     }
@@ -1155,7 +1155,7 @@ enum Worker {
 /// Manages SSH probe child processes on the main queue with zero locks or semaphores.
 final class ProbeScan {
     static let shared = ProbeScan()
-    private static let hardTimeoutSeconds: TimeInterval = 15.0
+    private static let hardTimeoutSeconds: TimeInterval = 35.0
     private var running: [Process] = []
     private var epoch = 0
 

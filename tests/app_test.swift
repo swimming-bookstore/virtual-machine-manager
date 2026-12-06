@@ -1324,6 +1324,32 @@ func testInstallerSSHVerificationAndVMTurnOnSSHCheck() throws {
     try checkEqual(shell.ip, "127.0.0.1", "ShellSession receives verified VM IP")
     try checkEqual(shell.sshReady, true, "ShellSession receives verified sshReady")
     try checkEqual(shell.error, nil, "ShellSession has no error on verified VM turn-on")
+
+    // Empty probe output with exit 0 must never be misclassified as verified.
+    try checkEqual(Worker.parseProbeEvent(Data(), exitStatus: 0).verified, false, "empty probe stdout must not mark verified")
+
+    // Stale IP clears when disconnected and address disappears.
+    shell.syncMachineAddress(disk: cloneDisk, ip: nil, sshReady: false, autoConnect: false)
+    try checkEqual(shell.ip, nil, "ShellSession clears stale IP when disconnected")
+
+    // ShellSession drains final `done` and `error` lines cleanly before handleExit runs.
+    try writeMockSSH("#!/bin/sh\nprintf '\\033]777;vmm-ready\\007HI_BEFORE_EXIT\\n'\nexit 0\n")
+    shell.connect(disk: cloneDisk, ip: "127.0.0.1")
+    let exitDeadline = Date().addingTimeInterval(4.0)
+    while !shell.exitedRemotely && Date() < exitDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try check(shell.exitedRemotely, "ShellSession drains final done event before process cleanup")
+    try check(shell.terminal.plainText().contains("HI_BEFORE_EXIT"), "ShellSession preserves final PTY output before exit")
+
+    // Invalid IP error line emitted right before worker exit is preserved on ShellSession.error.
+    shell.connect(disk: cloneDisk, ip: "not-an-ip")
+    let errDeadline = Date().addingTimeInterval(3.0)
+    while shell.error == nil && Date() < errDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try check(shell.error?.contains("Invalid guest IP") == true, "ShellSession preserves final error event on fast worker exit")
+
     guest.halt()
 }
 

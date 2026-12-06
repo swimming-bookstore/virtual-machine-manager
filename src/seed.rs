@@ -49,6 +49,12 @@ pub fn user_data(hostname: &str, public_key: &str) -> String {
 preserve_hostname: false
 hostname: {hostname}
 manage_etc_hosts: true
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-vmm.conf
+    permissions: '0644'
+    content: |
+      PerSourcePenalties no
+      UseDNS no
 users:
   - name: {USER}
     lock_passwd: false
@@ -58,6 +64,7 @@ users:
     if !key.is_empty() {
         out.push_str(&format!("    ssh_authorized_keys:\n      - {key}\n"));
     }
+    out.push_str("runcmd:\n  - [ systemctl, reload-or-restart, ssh ]\n");
     out
 }
 
@@ -124,6 +131,12 @@ mod tests {
         assert!(bytes
             .windows(b"ssh-ed25519 AAAATEST host".len())
             .any(|w| w == b"ssh-ed25519 AAAATEST host"));
+        assert!(bytes
+            .windows(b"PerSourcePenalties no".len())
+            .any(|w| w == b"PerSourcePenalties no"));
+        assert!(bytes
+            .windows(b"UseDNS no".len())
+            .any(|w| w == b"UseDNS no"));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

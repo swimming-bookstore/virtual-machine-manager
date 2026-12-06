@@ -219,7 +219,14 @@ enum GuestSSH {
         if let cmd = Worker.sshCommand(disk: disk, ip: cleanIP) {
             return cmd
         }
-        return "ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -- \(Guest.user)@\(cleanIP)"
+        let support = disk
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let keyPath = support.appendingPathComponent("ssh/id_ed25519").path
+        let quotedKey = "'" + keyPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let target = cleanIP.contains(":") && !cleanIP.hasPrefix("[") ? "[\(cleanIP)]" : cleanIP
+        return "ssh -F /dev/null -i \(quotedKey) -o IdentityAgent=none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -- \(Guest.user)@\(target)"
     }
 
     static func openTerminal(beside disk: URL, ip: String?) {
