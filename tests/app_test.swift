@@ -963,6 +963,23 @@ func testTerminalBufferAndPersistentShellSessions() throws {
     let selected = buf.text(from: GridPos(line: 0, col: 0), to: GridPos(line: 0, col: 8))
     try checkEqual(selected, "Progress", "range selection extracts scrollback slice")
 
+    // 4b. DEL (0x7F) no-op, wide Emoji/CJK 2-column alignment, colon SGR subparameters, and DSR/DA1 replies
+    let vt = TerminalBuffer(cols: 20, rows: 4)
+    var replies: [String] = []
+    vt.onReply = { replies.append($0) }
+    vt.feed("AB\u{7f}C")
+    try checkEqual(vt.plainText(), "ABC", "DEL (0x7F) in ground state is ignored without overwriting cell")
+    vt.feed("\r\n🦀中!")
+    try checkEqual(vt.cursorCol, 5, "wide emoji (2) + wide CJK (2) + '!' (1) = column 5")
+    try check(vt.grid[1][1].isContinuation && vt.grid[1][3].isContinuation, "wide glyphs mark continuation cells")
+    try checkEqual(vt.plainText(), "ABC\n🦀中!", "plainText omits continuation padding cells")
+    vt.feed("\u{1b}[4:3;38:2::40:180:240mU\u{1b}[4:0mN")
+    try check(vt.grid[1][5].style.contains(.underline) && !vt.grid[1][5].style.contains(.italic), "4:3 curly underline enables underline without italic")
+    try checkEqual(vt.grid[1][5].fg, .rgb(40, 180, 240), "ITU T.416 38:2::R:G:B TrueColor parsed")
+    try check(!vt.grid[1][6].style.contains(.underline), "4:0 disables underline")
+    vt.feed("\u{1b}[6n\u{1b}[5n\u{1b}[c")
+    try checkEqual(replies, ["\u{1b}[2;8R", "\u{1b}[0n", "\u{1b}[?62;22c"], "DSR cursor/status and DA1 replies emitted")
+
     // 5. Persistent per-machine ShellSession across VM selection & rename in LibraryModel
     let support = SupportDir.url
     try? FileManager.default.removeItem(at: support)
@@ -1034,16 +1051,306 @@ func testTerminalBufferAndPersistentShellSessions() throws {
             ip: alphaGuest.ip,
             sshReady: false,
             expanded: Binding(get: { shellExpanded }, set: { shellExpanded = $0 }),
-            slot: library.windowShellSlot(for: "alpha", disk: renamedDisk)
+            slot: ShellSlot(library.shellSession(for: renamedDisk))
         )
     )
     host.frame = NSRect(x: 0, y: 0, width: 800, height: 60)
     host.layoutSubtreeIfNeeded()
     try checkEqual(alphaGuest.ip, "192.168.64.210", "IP remains available while rendered without SSH")
 
+    // Rust-backed external SSH command & launcher script generation
+    let extCmd = GuestSSH.commandString(beside: URL(fileURLWithPath: renamedDisk), ip: "198.51.100.210")
+    try check(extCmd.contains("-F /dev/null") && extCmd.contains("IdentityAgent=none"), "GuestSSH delegates isolated command generation to Rust")
+    let launcherURL = Worker.sshLauncher(disk: URL(fileURLWithPath: renamedDisk), ip: "198.51.100.210")
+    try check(launcherURL != nil && FileManager.default.isExecutableFile(atPath: launcherURL!.path), "Worker.sshLauncher writes executable .command script")
+
+    // Stopping an unselected/background VM via LibraryModel's GuestSession immediately halts its ShellSession too
+    library.selected = betaDisk
+    alphaShell.syncMachineAddress(disk: renamedDisk, ip: "192.168.64.210", sshReady: true, autoConnect: false)
     alphaGuest.halt()
     try checkEqual(alphaGuest.ip, nil, "Stopping VM clears live IP")
     try checkEqual(alphaGuest.sshReady, false, "Stopping VM clears sshReady")
+    try checkEqual(alphaShell.ip, nil, "Stopping unselected VM also clears its paired ShellSession via onStopOrPause")
+    try checkEqual(alphaShell.sshReady, false, "Stopping unselected VM resets paired ShellSession sshReady")
+}
+
+func testStorageScaleLayout() throws {
+    let width: CGFloat = 700
+    let maxW: CGFloat = 19.5
+
+    // Example: 8, 512 on a 0-based track -> 8 sits at its proportional track location
+    let x8 = StorageScaleLayout.minimumCenterX(
+        width: width,
+        minimum: 8,
+        maximum: 512,
+        minWidth: 6.5,
+        maxWidth: maxW
+    )
+    let expected8 = StorageScaleLayout.knobInset + CGFloat(8.0 / 512.0) * (width - 2 * StorageScaleLayout.knobInset)
+    try check(abs(x8 - expected8) < 0.01, "8/512 places minimum at proportional track location")
+    try check(x8 - 3.25 >= -0.01, "8 does not clip past leading edge")
+
+    // Example: 16, 512 -> 16 sits further right than 8 at its proportional track location
+    let x16 = StorageScaleLayout.minimumCenterX(
+        width: width,
+        minimum: 16,
+        maximum: 512,
+        minWidth: 13,
+        maxWidth: maxW
+    )
+    let expected16 = StorageScaleLayout.knobInset + CGFloat(16.0 / 512.0) * (width - 2 * StorageScaleLayout.knobInset)
+    try check(abs(x16 - expected16) < 0.01, "16/512 places minimum at proportional track location")
+    try check(x16 > x8, "16 sits to the right of 8")
+
+    // Wide minimum label near 0 clamps cleanly inside the leading edge
+    let xTiny = StorageScaleLayout.minimumCenterX(
+        width: 400,
+        minimum: 8,
+        maximum: 4000,
+        minWidth: 30,
+        maxWidth: 26
+    )
+    try check(xTiny - 15 >= -0.01, "wide minimum label clamps inside leading edge")
+
+    // Near-maximum minimum clamps cleanly to the left of maximum
+    let xNearMax = StorageScaleLayout.minimumCenterX(
+        width: width,
+        minimum: 510,
+        maximum: 512,
+        minWidth: 19.5,
+        maxWidth: maxW
+    )
+    try check(xNearMax + 9.75 <= width - maxW - StorageScaleLayout.minGap + 0.01, "near-max minimum clamps before max")
+
+    // Hosting check for 2 labels (16 GB, 512 GB) and 1 label (512 GB when min == max)
+    let host2 = NSHostingView(rootView: VStack {
+        StorageScaleLayout(minimum: 16, maximum: 512) {
+            Text("16 GB")
+            Text("512 GB")
+        }
+        .frame(maxWidth: .infinity)
+    })
+    host2.frame = NSRect(x: 0, y: 0, width: 700, height: 24)
+    host2.layoutSubtreeIfNeeded()
+    try check(host2.fittingSize.height > 0, "2-label storage scale renders with non-zero height")
+
+    let host1 = NSHostingView(rootView: VStack {
+        StorageScaleLayout(minimum: 512, maximum: 512) {
+            Text("512 GB")
+        }
+        .frame(maxWidth: .infinity)
+    })
+    host1.frame = NSRect(x: 0, y: 0, width: 700, height: 24)
+    host1.layoutSubtreeIfNeeded()
+    try check(host1.fittingSize.height > 0, "1-label storage scale renders with non-zero height")
+}
+
+func openLoopbackListener() throws -> (fd: Int32, port: UInt16) {
+    let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else {
+        throw CheckError(description: "socket() failed: \(errno)")
+    }
+    var yes: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bindOK = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+    }
+    guard bindOK == 0, Darwin.listen(fd, 16) == 0 else {
+        Darwin.close(fd)
+        throw CheckError(description: "bind/listen failed: \(errno)")
+    }
+    var bound = sockaddr_in()
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let nameOK = withUnsafeMutablePointer(to: &bound) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            Darwin.getsockname(fd, $0, &len)
+        }
+    }
+    guard nameOK == 0 else {
+        Darwin.close(fd)
+        throw CheckError(description: "getsockname failed: \(errno)")
+    }
+    return (fd, UInt16(bigEndian: bound.sin_port))
+}
+
+func testInstallerSSHVerificationAndVMTurnOnSSHCheck() throws {
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    let snapDir = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+    let snapDisk = snapDir.appendingPathComponent("disk.img")
+    try writePartitionedDisk(at: snapDisk, gib: 8)
+    try Data("efi".utf8).write(to: snapDir.appendingPathComponent("nvram.bin"))
+
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("fake-key".utf8).write(to: sshDir.appendingPathComponent("id_ed25519"))
+
+    guard let installerMAC = Guest.macString(for: snapDisk) else {
+        throw CheckError(description: "could not read installer MAC")
+    }
+
+    let listener = try openLoopbackListener()
+    defer { Darwin.close(listener.fd) }
+
+    let leasesURL = support.appendingPathComponent("dhcpd_leases")
+    try Data("{\n\tname=debian\n\tip_address=127.0.0.1\n\thw_address=1,\(installerMAC)\n}\n".utf8)
+        .write(to: leasesURL)
+
+    let binDir = support.appendingPathComponent("bin", isDirectory: true)
+    try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+    let mockSSH = binDir.appendingPathComponent("ssh")
+    func writeMockSSH(_ script: String) throws {
+        try Data(script.utf8).write(to: mockSSH, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSSH.path)
+    }
+
+    let savedPath = ProcessInfo.processInfo.environment["PATH"]
+    let savedLeases = ProcessInfo.processInfo.environment["VMM_DHCP_LEASES"]
+    let savedPort = ProcessInfo.processInfo.environment["VMM_SSH_PORT"]
+    let savedTimeout = ProcessInfo.processInfo.environment["VMM_SSH_TIMEOUT_MS"]
+    defer {
+        if let savedPath { setenv("PATH", savedPath, 1) } else { unsetenv("PATH") }
+        if let savedLeases { setenv("VMM_DHCP_LEASES", savedLeases, 1) } else { unsetenv("VMM_DHCP_LEASES") }
+        if let savedPort { setenv("VMM_SSH_PORT", savedPort, 1) } else { unsetenv("VMM_SSH_PORT") }
+        if let savedTimeout { setenv("VMM_SSH_TIMEOUT_MS", savedTimeout, 1) } else { unsetenv("VMM_SSH_TIMEOUT_MS") }
+    }
+
+    let combinedPath = savedPath.map { "\(binDir.path):\($0)" } ?? binDir.path
+    setenv("PATH", combinedPath, 1)
+    setenv("VMM_DHCP_LEASES", leasesURL.path, 1)
+    setenv("VMM_SSH_PORT", "\(listener.port)", 1)
+    setenv("VMM_SSH_TIMEOUT_MS", "500", 1)
+
+    // Part A: Installer Wizard SSH verification lifecycle (hung probe cancellation across vmDidStop,
+    // warm-reboot open-port timeout transitioning automatically to cold bootForSSH, verify-boot watchdog
+    // retry, wrong-guest rejection, then verified MAC login -> snapshot -> done).
+    let wizard = Wizard()
+    wizard.autoBootVM = false
+    wizard.sshPollIntervalSeconds = 0.1
+    wizard.warmRebootVerifyTimeoutSeconds = 0.25
+    wizard.sshBootVerifyTimeoutSeconds = 0.45
+    defer { wizard.stopAll() }
+
+    feed(wizard, [
+        #"{"event":"ready","step":"patch","state":"done","path":"/tmp/fake.iso","disk":"\#(snapDisk.path)"}"#,
+    ])
+
+    // 1. Start polling while ssh hangs; trigger vmDidStop mid-probe to ensure probingSSH never wedges.
+    try writeMockSSH("#!/bin/sh\nsleep 20\nexit 0\n")
+    wizard.phase = .installing
+    wizard.startSSHPolling()
+    try check(wizard.isProbingSSH, "installer SSH probe started")
+    pumpMainRunLoop(0.05)
+
+    // 1b. During `.installing`, if port 22 opens (installed OS booted) while auth fails past
+    //     warmRebootVerifyTimeoutSeconds, Wizard automatically transitions to `.verifyingSSH`!
+    wizard.stopSSHPolling()
+    try writeMockSSH("#!/bin/sh\nexit 255\n")
+    wizard.phase = .installing
+    wizard.startSSHPolling()
+    let warmDeadline = Date().addingTimeInterval(2.5)
+    while wizard.phase == .installing && Date() < warmDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try checkEqual(wizard.phase, .verifyingSSH, "warm-reboot port-open timeout transitions Wizard to cold verifyingSSH")
+    try checkEqual(wizard.steps.first { $0.id == "partition" }?.state, "done")
+    try checkEqual(wizard.steps.first { $0.id == "ssh" }?.state, "now")
+
+    // Switch mock to wrong guest MAC; verify watchdog retries cleanly without saving snapshot.
+    try writeMockSSH("#!/bin/sh\nprintf '00:00:00:00:00:00\\n02:56:4d:4d:de:ad\\n'\nexit 0\n")
+    let genBeforeWatchdog = wizard.currentVMGeneration
+    let watchdogDeadline = Date().addingTimeInterval(2.0)
+    while wizard.currentVMGeneration == genBeforeWatchdog && Date() < watchdogDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try check(wizard.currentVMGeneration > genBeforeWatchdog, "verifyingSSH watchdog retried stuck SSH boot")
+    try checkEqual(wizard.phase, .verifyingSSH, "wrong guest MAC must keep wizard in verifyingSSH")
+    try check(!SupportDir.snapshotReady, "snapshot must not save for wrong guest MAC")
+
+    // 2. Now guest becomes ready with the installer's matching MAC -> Wizard verifies SSH and snapshots!
+    try writeMockSSH("#!/bin/sh\nprintf '00:00:00:00:00:00\\n\(installerMAC)\\n'\nexit 0\n")
+    let deadline = Date().addingTimeInterval(6.0)
+    while wizard.phase != .done && Date() < deadline {
+        pumpMainRunLoop(0.05)
+    }
+    try checkEqual(wizard.phase, .done, "Wizard completes after installer SSH verification succeeds")
+    try check(wizard.finishedToLibrary, "Wizard marks finishedToLibrary")
+    try checkEqual(wizard.steps.first { $0.id == "ssh" }?.state, "done", "ssh step marked done")
+    try checkEqual(wizard.steps.first { $0.id == "snapshot" }?.state, "done", "snapshot step marked done")
+    try check(SupportDir.snapshotReady, "snapshotReady is true after installer SSH verify")
+
+    // Part B: VM turn-on SSH check via GuestSession.refreshIP() + GuestSSH.ip() + ShellSession.
+    guard case .success(let cloneDisk) = Worker.cloneMachine(dir: support, name: "VerifiedVM") else {
+        throw CheckError(description: "failed to clone VerifiedVM from verified snapshot")
+    }
+    guard let cloneMAC = Guest.macString(for: URL(fileURLWithPath: cloneDisk)) else {
+        throw CheckError(description: "could not read clone MAC")
+    }
+    try Data("{\n\tname=verifiedvm\n\tip_address=127.0.0.1\n\thw_address=1,\(cloneMAC)\n}\n".utf8)
+        .write(to: leasesURL)
+
+    // Unready guest (sshd rejects auth): IP resolves but sshReady stays false.
+    try writeMockSSH("#!/bin/sh\nexit 255\n")
+    let unready = GuestSSH.ip(beside: URL(fileURLWithPath: cloneDisk))
+    try checkEqual(unready.ip, "127.0.0.1", "VM turn-on resolves IP before SSH auth succeeds")
+    try checkEqual(unready.sshReady, false, "VM turn-on keeps sshReady false while auth fails")
+
+    // Ready guest (matching MAC): GuestSession.refreshIP() flips sshReady to true and syncs to ShellSession.
+    try writeMockSSH("#!/bin/sh\nprintf '00:00:00:00:00:00\\n\(cloneMAC)\\n'\nexit 0\n")
+    let guest = GuestSession(disk: cloneDisk)
+    guest.stopped = false
+    guest.paused = false
+    guest.refreshIP()
+    let ipDeadline = Date().addingTimeInterval(4.0)
+    while !guest.sshReady && Date() < ipDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try checkEqual(guest.ip, "127.0.0.1", "GuestSession resolves VM IP on turn-on")
+    try checkEqual(guest.sshReady, true, "GuestSession marks sshReady true after verified SSH check")
+
+    let shell = ShellSession(disk: cloneDisk)
+    shell.syncMachineAddress(disk: cloneDisk, ip: guest.ip, sshReady: guest.sshReady, autoConnect: false)
+    try checkEqual(shell.ip, "127.0.0.1", "ShellSession receives verified VM IP")
+    try checkEqual(shell.sshReady, true, "ShellSession receives verified sshReady")
+    try checkEqual(shell.error, nil, "ShellSession has no error on verified VM turn-on")
+
+    // Empty probe output with exit 0 must never be misclassified as verified.
+    try checkEqual(Worker.parseProbeEvent(Data(), exitStatus: 0).verified, false, "empty probe stdout must not mark verified")
+
+    // Stale IP clears when disconnected and address disappears.
+    shell.syncMachineAddress(disk: cloneDisk, ip: nil, sshReady: false, autoConnect: false)
+    try checkEqual(shell.ip, nil, "ShellSession clears stale IP when disconnected")
+
+    // ShellSession drains final `done` and `error` lines cleanly before handleExit runs.
+    try writeMockSSH("#!/bin/sh\nprintf '\\033]777;vmm-ready\\007HI_BEFORE_EXIT\\n'\nexit 0\n")
+    shell.connect(disk: cloneDisk, ip: "127.0.0.1")
+    let exitDeadline = Date().addingTimeInterval(4.0)
+    while !shell.exitedRemotely && Date() < exitDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try check(shell.exitedRemotely, "ShellSession drains final done event before process cleanup")
+    try check(shell.terminal.plainText().contains("HI_BEFORE_EXIT"), "ShellSession preserves final PTY output before exit")
+
+    // Invalid IP error line emitted right before worker exit is preserved on ShellSession.error.
+    shell.connect(disk: cloneDisk, ip: "not-an-ip")
+    let errDeadline = Date().addingTimeInterval(3.0)
+    while shell.error == nil && Date() < errDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try check(shell.error?.contains("Invalid guest IP") == true, "ShellSession preserves final error event on fast worker exit")
+
+    guest.halt()
 }
 
 func testAppIconAssetAndPlist() throws {
@@ -1105,6 +1412,8 @@ enum AppIntegrationTests {
             try testCollapsedSidebarPauseSnapshotNoDoubleRender()
             try testWindowDefaultFramesAndWelcomeCentering()
             try testTerminalBufferAndPersistentShellSessions()
+            try testStorageScaleLayout()
+            try testInstallerSSHVerificationAndVMTurnOnSSHCheck()
             try testAppIconAssetAndPlist()
             print("SWIFT_APP_TESTS_OK")
         } catch {

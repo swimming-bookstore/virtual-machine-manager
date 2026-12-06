@@ -59,9 +59,20 @@ enum Guest {
 
     /// A HID boot keyboard makes Keyboard configuration a critical question, so the installer does not get one.
     private static func machine(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachine {
+        let isInstaller = !extra.isEmpty
+        if isInstaller {
+            let dir = disk.deletingLastPathComponent()
+            for stale in ["ip", "ssh-ready", "ssh-ok"] {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(stale))
+            }
+        }
+        let prepared = Worker.status(disk: disk, prepare: !isInstaller)
         let config = VZVirtualMachineConfiguration()
-        let hardware = extra.isEmpty
-            ? GuestHardware.load(beside: disk)
+        let hardware = !isInstaller
+            ? GuestHardware.clamp(
+                cpuCount: prepared.cpu ?? GuestHardware.defaultCPU,
+                memoryGB: prepared.memoryGB ?? GuestHardware.defaultMemoryGB
+            )
             : (cpu: GuestHardware.defaultCPU, memoryGB: GuestHardware.defaultMemoryGB)
         config.cpuCount = hardware.cpu
         config.memorySize = UInt64(hardware.memoryGB) * 1024 * 1024 * 1024
@@ -69,7 +80,7 @@ enum Guest {
         platform.machineIdentifier = try machineIdentifier(beside: disk)
         config.platform = platform
         let loader = VZEFIBootLoader()
-        loader.variableStore = try efiStore(beside: disk)
+        loader.variableStore = try efiStore(beside: disk, fresh: isInstaller)
         config.bootLoader = loader
         var devices: [VZStorageDeviceConfiguration] = []
         for url in extra {
@@ -86,13 +97,13 @@ enum Guest {
         config.graphicsDevices = [graphics]
         config.keyboards = extra.isEmpty && keyboard ? [VZUSBKeyboardConfiguration()] : []
         config.pointingDevices = pointer ? [VZUSBScreenCoordinatePointingDeviceConfiguration()] : []
-        config.networkDevices = [try network(disk: disk)]
+        config.networkDevices = [try network(disk: disk, macText: prepared.mac)]
         try config.validate()
         return VZVirtualMachine(configuration: config)
     }
 
-    private static func network(disk: URL) throws -> VZVirtioNetworkDeviceConfiguration {
-        guard let text = macString(for: disk), let mac = VZMACAddress(string: text) else {
+    private static func network(disk: URL, macText: String?) throws -> VZVirtioNetworkDeviceConfiguration {
+        guard let text = macText ?? macString(for: disk), let mac = VZMACAddress(string: text) else {
             throw CocoaError(
                 .fileReadUnknown,
                 userInfo: [NSLocalizedDescriptionKey: "Could not read MAC address for \(disk.path)."]
@@ -104,8 +115,12 @@ enum Guest {
         return network
     }
 
-    private static func efiStore(beside disk: URL) throws -> VZEFIVariableStore {
+    private static func efiStore(beside disk: URL, fresh: Bool = false) throws -> VZEFIVariableStore {
         let url = disk.deletingLastPathComponent().appendingPathComponent("nvram.bin")
+        if fresh {
+            try? FileManager.default.removeItem(at: url)
+            return try VZEFIVariableStore(creatingVariableStoreAt: url, options: [.allowOverwrite])
+        }
         if FileManager.default.fileExists(atPath: url.path) {
             return VZEFIVariableStore(url: url)
         }
@@ -169,6 +184,12 @@ enum GuestHardware {
     }
 }
 
+struct SSHProbeStatus: Equatable {
+    var verified = false
+    var portOpen = false
+    var ip: String?
+}
+
 /// Rust checks the login proof, queries DHCP leases / ARP / open port 22, and logs in with the host key.
 enum GuestSSH {
     static func loggedIn(beside disk: URL) -> Bool {
@@ -176,6 +197,12 @@ enum GuestSSH {
     }
 
     static func probe(beside disk: URL, done: @escaping (Bool) -> Void) {
+        Worker.probe(disk: disk) { status in
+            done(status.verified)
+        }
+    }
+
+    static func probeStatus(beside disk: URL, done: @escaping (SSHProbeStatus) -> Void) {
         Worker.probe(disk: disk, done: done)
     }
 
@@ -187,17 +214,28 @@ enum GuestSSH {
         Worker.ip(disk: disk)
     }
 
-    static func privateKey(beside disk: URL) -> URL {
-        disk.deletingLastPathComponent()
+    static func commandString(beside disk: URL, ip: String) -> String {
+        let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cmd = Worker.sshCommand(disk: disk, ip: cleanIP) {
+            return cmd
+        }
+        let support = disk
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("ssh/id_ed25519")
+            .deletingLastPathComponent()
+        let keyPath = support.appendingPathComponent("ssh/id_ed25519").path
+        let quotedKey = "'" + keyPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let target = cleanIP.contains(":") && !cleanIP.hasPrefix("[") ? "[\(cleanIP)]" : cleanIP
+        return "ssh -F /dev/null -i \(quotedKey) -o IdentityAgent=none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -- \(Guest.user)@\(target)"
     }
 
-    static func commandString(beside disk: URL, ip: String) -> String {
-        let key = privateKey(beside: disk).path.replacingOccurrences(of: "'", with: "'\\''")
-        let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "ssh -i '\(key)' -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \(Guest.user)@\(cleanIP)"
+    static func openTerminal(beside disk: URL, ip: String?) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let url = Worker.sshLauncher(disk: disk, ip: ip) else { return }
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 }
 

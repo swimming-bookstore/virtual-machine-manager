@@ -17,10 +17,9 @@
 //! configuration a critical question. The boot line is only `auto=true
 //! priority=critical`. The example answers the keymap, so debian.cfg does not
 //! repeat it.
-//! When the target has a Debian version and a GRUB config, late_command copies
-//! `/authorized_keys` from the text initrd into the debian account. pkgsel
-//! installs openssh-server, which enables sshd. The host treats the install as
-//! finished only after it can log in.
+//! `pkgsel` installs `openssh-server` and `cloud-init`, and `cidata.img` (`NoCloud`)
+//! sets per-VM hostnames, `authorized_keys`, and `sshd_config.d/99-vmm.conf` on boot.
+//! The host treats the install as finished only after it can log in over SSH.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -76,7 +75,9 @@ pub fn preseed_cfg(example: &str) -> Result<String> {
 /// shows `/dev/sda` as a comment, so the disk and the boot device are named here.
 /// The example already uses LVM and the atomic recipe. This file does not set
 /// `partman-auto/method`, because an older copy forced regular and that overrode it.
-/// The account is debian / debian; cloud-init (`cidata.img`) sets the hostname and SSH key on boot.
+/// The account is debian / debian; cloud-init (`cidata.img`) sets the hostname, SSH key,
+/// and `sshd_config.d/99-vmm.conf` on boot. Never use `preseed/late_command` or `in-target`
+/// shell hacks in `debian.cfg`: guest provisioning belongs strictly in `src/seed.rs`.
 /// tasksel installs only the XFCE desktop task.
 /// `tasksel/first` names `xfce-desktop` directly, so the GNOME default behind
 /// `desktop` is never read. pkgsel/include installs openssh-server, spice-vdagent, and git.
@@ -141,6 +142,10 @@ fn installer_dir(support: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn snapshot_instance_id(support: &Path) -> String {
+    format!("snapshot-{}", crate::ssh::authorized_key_tag(support))
+}
+
 /// Creates the empty guest disk when it is missing. An existing file is left as it is.
 /// The bool is true when this call wrote the file.
 /// A missing disk is a new install. The previous login does not apply to the empty file written here.
@@ -150,7 +155,8 @@ pub fn write_guest_disk(support: &Path) -> Result<(PathBuf, bool)> {
     fs::create_dir_all(&guest)
         .map_err(|err| anyhow!("cannot create {}: {err}", guest.display()))?;
     let disk = guest.join(DISK);
-    crate::seed::write(support, &guest, "snapshot", MACHINE)?;
+    let instance_id = snapshot_instance_id(support);
+    crate::seed::write(support, &guest, &instance_id, MACHINE)?;
     if disk.is_file() {
         return Ok((disk, false));
     }
@@ -1013,7 +1019,9 @@ pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> R
         short[..take].copy_from_slice(&clean[..take]);
         short[take] = b'~';
         short[take + 1] = b'0' + ((idx + 1).min(9) as u8);
-        let sum = short.iter().fold(0u8, |acc, &b| acc.rotate_right(1).wrapping_add(b));
+        let sum = short
+            .iter()
+            .fold(0u8, |acc, &b| acc.rotate_right(1).wrapping_add(b));
 
         let utf16: Vec<u16> = name.encode_utf16().collect();
         let slots = utf16.len().div_ceil(13).max(1);
@@ -1025,9 +1033,18 @@ pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> R
             disk[at] = (rev + 1) as u8 | if rev + 1 == slots { 0x40 } else { 0 };
             disk[at + 11] = 0x0f;
             disk[at + 13] = sum;
-            for (k, &off) in [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].iter().enumerate() {
+            for (k, &off) in [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+                .iter()
+                .enumerate()
+            {
                 let pos = rev * 13 + k;
-                let ch = if pos < utf16.len() { utf16[pos] } else if pos == utf16.len() { 0 } else { 0xffff };
+                let ch = if pos < utf16.len() {
+                    utf16[pos]
+                } else if pos == utf16.len() {
+                    0
+                } else {
+                    0xffff
+                };
                 put_u16(&mut disk[at + off..], ch);
             }
             slot_idx += 1;
@@ -1035,7 +1052,10 @@ pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> R
         let at = root + slot_idx * 32;
         disk[at..at + 11].copy_from_slice(&short);
         disk[at + 11] = 0x20;
-        put_u16(&mut disk[at + 26..], if body.is_empty() { 0 } else { cluster });
+        put_u16(
+            &mut disk[at + 26..],
+            if body.is_empty() { 0 } else { cluster },
+        );
         put_u32(&mut disk[at + 28..], body.len() as u32);
         slot_idx += 1;
 
@@ -1092,7 +1112,18 @@ mod tests {
         assert!(answers.contains("passwd/user-password-again password debian"));
         assert!(!answers.contains("user-password-crypted"));
         assert!(!answers.contains("preseed/early_command"));
-        assert!(!answers.contains("preseed/late_command"));
+        // Never allow `late_command` / `in-target` / `/target/` shell hacks in `debian.cfg`;
+        // all post-install guest config (`authorized_keys`, `sshd_config.d`, hostname) is
+        // provisioned declaratively via the `NoCloud` seed (`src/seed.rs`).
+        assert!(!answers.contains("late_command"));
+        assert!(!answers.contains("early_command"));
+        assert!(!answers.contains("in-target"));
+        assert!(!answers.contains("/target/"));
+        assert!(!answers.contains("chroot"));
+        assert!(!answers.contains("authorized_keys"));
+        assert!(!answers.contains("ds-identify"));
+        assert!(!answers.contains("poweroff"));
+        assert!(!answers.contains('\\'));
         assert!(!answers.contains("keyboard-configuration"));
         assert!(!answers.contains('#'));
         assert_eq!(boot_args(), "auto=true priority=critical");
@@ -1107,7 +1138,8 @@ mod tests {
         assert!(!answers.contains("tasksel/desktop"));
         assert!(!answers.contains("task-xfce-desktop"));
         assert!(!answers.contains("debian-installer/locale"));
-        assert!(answers.contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
+        assert!(answers
+            .contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
         assert!(answers.contains("cloud-init cloud-init/datasources multiselect NoCloud, None"));
         assert!(!answers.contains("apt-install"));
         assert!(!answers.contains("systemctl enable ssh"));

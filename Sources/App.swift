@@ -1,11 +1,13 @@
 import SwiftUI
 import AppKit
+import Darwin
 
 /// Scene-owned Quick start model so closing the window mid-install keeps the build running.
 final class QuickStartModel: ObservableObject {
     let wizard = Wizard()
 
     init() {
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
             object: nil,

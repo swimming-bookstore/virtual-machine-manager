@@ -74,6 +74,8 @@ struct Event<'a> {
     ip: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "sshReady")]
     ssh_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "sshCommand")]
+    ssh_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cpu: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "memoryGB")]
@@ -218,8 +220,9 @@ fn wrote(dir: &Path, cache: &Path, id: &str) -> bool {
         "preseed" => preseed::preseed_ready(dir),
         "disk" => {
             let guest = dir.join(preseed::SNAPSHOT);
+            let instance_id = preseed::snapshot_instance_id(dir);
             guest.join(preseed::DISK).is_file()
-                && seed::ready(dir, &guest, "snapshot", preseed::MACHINE)
+                && seed::ready(dir, &guest, &instance_id, preseed::MACHINE)
         }
         "patch" => preseed::boot_ready(dir),
         _ => false,
@@ -568,9 +571,15 @@ fn run(dir: &Path, order: &mut Order) -> Result<()> {
     order.step("verify", "done")?;
 
     let snap = dir.join(preseed::SNAPSHOT);
-    if (!wrote(dir, &cache, "preseed") || !wrote(dir, &cache, "patch")) && !snapshot::is_ready(&snap)
-    {
-        let _ = fs::remove_dir_all(&snap);
+    if !snapshot::is_ready(&snap) {
+        let stale_attempt = snap.join("nvram.bin").exists()
+            || disk::is_installed(&snap.join(preseed::DISK))
+            || !wrote(dir, &cache, "preseed")
+            || !wrote(dir, &cache, "patch");
+        if stale_attempt {
+            let _ = fs::remove_dir_all(&snap);
+        }
+        ssh::clear_state(&dir.join("ssh"));
     }
 
     for id in ["sshkey", "preseed", "disk", "patch"] {
@@ -674,6 +683,19 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         disk: PathBuf,
     },
+    /// Build an isolated external SSH command or executable `.command` launcher for a guest disk.
+    #[command(name = "ssh-command")]
+    SshClient {
+        /// Guest disk of the machine.
+        #[arg(long, value_name = "PATH")]
+        disk: PathBuf,
+        /// Optional known IPv4 address. Discovered automatically when omitted.
+        #[arg(long, value_name = "IP")]
+        ip: Option<String>,
+        /// Write an executable `open-ssh.command` script beside the guest disk for `Terminal.app`.
+        #[arg(long)]
+        launcher: bool,
+    },
     /// Open a persistent interactive SSH shell session over JSON lines.
     Shell {
         /// Guest disk of the machine.
@@ -730,6 +752,9 @@ enum Command {
         /// Guest disk to inspect instead of the support directory.
         #[arg(long, value_name = "PATH")]
         disk: Option<PathBuf>,
+        /// Ensure `machine-id`, host SSH keys, and `cidata.img` are up to date before booting.
+        #[arg(long)]
+        prepare: bool,
     },
 }
 
@@ -770,10 +795,21 @@ fn main() {
         ),
         Command::Ssh { disk } => {
             ssh::own_group();
-            match ssh::probe_disk(&disk) {
-                Ok(true) => emit(ev("ssh", None, Some("done"))),
-                Ok(false) => {
-                    emit(ev("ssh", None, Some("wait")));
+            match ssh::probe_disk_status(&disk) {
+                Ok(outcome) if outcome.verified => {
+                    let mut event = ev("ssh", None, Some("done"));
+                    event.ip = outcome.ip;
+                    event.ssh_ready = Some(true);
+                    emit(event);
+                }
+                Ok(outcome) => {
+                    let mut event = ev("ssh", None, Some("wait"));
+                    event.ip = outcome.ip;
+                    event.ssh_ready = Some(false);
+                    if outcome.port_open {
+                        event.detail = Some("port-open".to_string());
+                    }
+                    emit(event);
                     std::process::exit(1);
                 }
                 Err(err) => die(err),
@@ -785,12 +821,47 @@ fn main() {
             event.mac = Some(ssh::mac_string(&disk));
             if let Some(addr) = ssh::discover_ip(&disk) {
                 event.state = Some("done");
+                event.ssh_command = ssh::client_command(&disk, &addr.ip).ok();
                 event.ip = Some(addr.ip);
                 event.ssh_ready = Some(addr.ready);
             } else {
                 event.ssh_ready = Some(false);
             }
             emit(event);
+        }
+        Command::SshClient { disk, ip, launcher } => {
+            if launcher {
+                match ssh::write_launcher(&disk, ip.as_deref()) {
+                    Ok((path, cmd)) => {
+                        let mut event = ev("ssh-command", None, Some("done"));
+                        event.disk = Some(disk.display().to_string());
+                        event.path = Some(path.display().to_string());
+                        event.ssh_command = Some(cmd);
+                        emit(event);
+                    }
+                    Err(err) => die(err),
+                }
+            } else {
+                let resolved = ip
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| ssh::discover_ip(&disk).map(|a| a.ip));
+                let Some(target_ip) = resolved else {
+                    die(anyhow!("Could not resolve guest IP address."));
+                };
+                match ssh::client_command(&disk, &target_ip) {
+                    Ok(cmd) => {
+                        let mut event = ev("ssh-command", None, Some("done"));
+                        event.disk = Some(disk.display().to_string());
+                        event.ip = Some(target_ip);
+                        event.ssh_command = Some(cmd);
+                        emit(event);
+                    }
+                    Err(err) => die(err),
+                }
+            }
         }
         Command::Shell {
             disk,
@@ -856,17 +927,33 @@ fn main() {
                 Err(err) => die(err),
             }
         }
-        Command::Status { dir, disk } => {
+        Command::Status { dir, disk, prepare } => {
             let mut event = ev("status", None, Some("done"));
             if let Some(disk) = disk {
                 let paused = pause::is_paused(&disk);
                 if !paused && disk.is_file() {
-                    let _ = snapshot::ensure_machine_id(&disk);
+                    if prepare {
+                        snapshot::prepare_boot(&disk);
+                    } else {
+                        let _ = snapshot::ensure_machine_id(&disk);
+                    }
                 }
+                let hw = hardware::load(&disk);
+                let leased = if paused { None } else { ssh::leased_ip(&disk) };
                 event.disk = Some(disk.display().to_string());
                 event.key = snapshot::machine_key_for_disk(&disk);
                 event.mac = Some(ssh::mac_string(&disk));
-                event.ip = if paused { None } else { ssh::leased_ip(&disk) };
+                event.ssh_command = leased
+                    .as_deref()
+                    .and_then(|ip| ssh::client_command(&disk, ip).ok());
+                event.ip = leased;
+                event.cpu = Some(hw.cpu);
+                event.memory_gb = Some(hw.memory_gb);
+                if let Ok(size) = disk::load(&disk) {
+                    event.disk_gb = Some(size.gib);
+                    event.min_disk_gb = Some(size.min_gib);
+                    event.max_disk_gb = Some(size.max_gib);
+                }
                 event.logged_in = Some(ssh::logged_in_beside(&disk).unwrap_or(false));
                 event.installed = Some(disk::is_installed(&disk));
                 event.paused = Some(paused);

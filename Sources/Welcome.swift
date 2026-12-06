@@ -29,7 +29,6 @@ final class LibraryModel: ObservableObject {
     let detailSlot = GuestSlot()
     let detailShellSlot = ShellSlot()
     private var windowSlots: [String: GuestSlot] = [:]
-    private var windowShellSlots: [String: ShellSlot] = [:]
     @Published var error: String?
     @Published var cloning = false
     @Published var naming = false
@@ -225,7 +224,6 @@ final class LibraryModel: ObservableObject {
     private func release(_ disk: String) {
         let key = sessionKey(for: disk)
         windowSlots.removeValue(forKey: key)
-        windowShellSlots.removeValue(forKey: key)
         shellSessions.removeValue(forKey: key)?.disconnect()
         guard let session = sessions.removeValue(forKey: key) else { return }
         session.releaseScreen()
@@ -283,7 +281,6 @@ final class LibraryModel: ObservableObject {
         for key in shellSessions.keys.filter({ !liveKeys.contains($0) }) {
             shellSessions[key]?.disconnect()
             shellSessions.removeValue(forKey: key)
-            windowShellSlots.removeValue(forKey: key)
         }
         for item in status.machines {
             let key = item.key ?? item.disk
@@ -296,11 +293,13 @@ final class LibraryModel: ObservableObject {
                     previewPath: item.preview
                 )
             } else {
-                sessions[key] = GuestSession(
+                let created = GuestSession(
                     disk: item.disk,
                     paused: item.paused ?? false,
                     previewPath: item.preview
                 )
+                bindGuestCallbacks(created, key: key)
+                sessions[key] = created
             }
         }
         if selected == nil || !found.contains(where: { $0.disk == selected }) {
@@ -322,15 +321,10 @@ final class LibraryModel: ObservableObject {
         return slot
     }
 
-    func windowShellSlot(for machineKey: String, disk: String) -> ShellSlot {
-        let current = shellSession(for: disk)
-        if let slot = windowShellSlots[machineKey] {
-            slot.select(current)
-            return slot
+    private func bindGuestCallbacks(_ guest: GuestSession, key: String) {
+        guest.onStopOrPause = { [weak self] in
+            self?.shellSessions[key]?.stopForGuestHalt()
         }
-        let slot = ShellSlot(current)
-        windowShellSlots[machineKey] = slot
-        return slot
     }
 
     /// Same guest after the sidebar selects another row. Keyed by Rust's persistent machine id so rename never drops or aliases a session.
@@ -341,6 +335,7 @@ final class LibraryModel: ObservableObject {
             return existing
         }
         let created = GuestSession(disk: disk)
+        bindGuestCallbacks(created, key: key)
         sessions[key] = created
         return created
     }
@@ -593,12 +588,13 @@ struct Welcome: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: $library.selected) {
                 ForEach(library.machines) { machine in
-                    Text(machine.name)
-                        .lineLimit(1)
+                    SidebarMachineRow(name: machine.name, session: library.session(for: machine.disk))
                         .tag(machine.disk)
                         .contextMenu {
-                            Button("Open") { openMachine(machine.key) }
-                            Button("Rename") { library.askRename(machine.disk) }
+                            Button("Open in New Window") { openMachine(machine.key) }
+                            Button("Rename…") { library.askRename(machine.disk) }
+                            Divider()
+                            Button("Delete…", role: .destructive) { library.askDelete(machine.disk) }
                         }
                         .simultaneousGesture(TapGesture(count: 2).onEnded { openMachine(machine.key) })
                 }
@@ -638,6 +634,31 @@ struct Welcome: View {
         DispatchQueue.main.async {
             dismissWindow(id: "main")
             AppWindow.closeMain()
+        }
+    }
+}
+
+private struct SidebarMachineRow: View {
+    let name: String
+    @ObservedObject var session: GuestSession
+
+    private var indicatorColor: Color {
+        if !session.stopped && !session.paused && !session.pausing {
+            return .green
+        }
+        if session.paused || session.pausing {
+            return .orange
+        }
+        return .secondary.opacity(0.32)
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(indicatorColor)
+                .frame(width: 7, height: 7)
+            Text(name)
+                .lineLimit(1)
         }
     }
 }
@@ -767,8 +788,7 @@ struct MachineWindow: View {
                 Install(
                     disk: machine.disk,
                     windowed: true,
-                    slot: library.windowSlot(for: machine.key, disk: machine.disk),
-                    shellSlot: library.windowShellSlot(for: machine.key, disk: machine.disk)
+                    slot: library.windowSlot(for: machine.key, disk: machine.disk)
                 )
                 .navigationTitle(machine.name)
             } else if looked {
@@ -827,54 +847,29 @@ private struct MainWindowChrome: NSViewRepresentable {
 }
 
 /// viewDidMoveToWindow runs before the window is shown. The old async apply hid the title after launch.
-private final class ChromeView: NSView {
+private final class ChromeView: WindowLifecycleView {
     var splash = false
     private weak var configuredWindow: NSWindow?
     private var configuredSplash: Bool?
     private var initialShowPending = false
-    private var closeObserver: NSObjectProtocol?
-    private var keyObserver: NSObjectProtocol?
-    private var closed = false
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
-        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
-        closeObserver = nil
-        keyObserver = nil
-        closed = false
-        if let window {
-            closeObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
-                self?.closed = true
-                self?.configuredWindow = nil
-                self?.configuredSplash = nil
-                self?.initialShowPending = true
-            }
-            keyObserver = NotificationCenter.default.addObserver(
-                forName: NSWindow.didBecomeKeyNotification,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self else { return }
-                if self.closed {
-                    self.closed = false
-                    self.apply()
-                } else if self.initialShowPending, let window = self.window {
-                    self.initialShowPending = false
-                    self.applyModeFrame(window, force: true)
-                }
-            }
-        }
+    override func didAttachWindow() {
         apply()
     }
 
-    deinit {
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
-        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+    override func windowWillClose() {
+        configuredWindow = nil
+        configuredSplash = nil
+        initialShowPending = true
+    }
+
+    override func windowDidBecomeKey(reopened: Bool) {
+        if reopened {
+            apply()
+        } else if initialShowPending, let window {
+            initialShowPending = false
+            applyModeFrame(window, force: true)
+        }
     }
 
     private func applyModeFrame(_ window: NSWindow, force: Bool) {

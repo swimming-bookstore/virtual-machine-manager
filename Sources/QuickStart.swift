@@ -96,6 +96,7 @@ struct WorkerEvent: Decodable {
     var mac: String?
     var ip: String?
     var sshReady: Bool?
+    var sshCommand: String?
     var cpu: Int?
     var memoryGB: Int?
     var diskGB: Int?
@@ -246,6 +247,9 @@ final class Wizard: ObservableObject {
 
     /// Allows non-VM unit tests to feed worker JSON events without booting Virtualization.framework.
     var autoBootVM = true
+    var sshPollIntervalSeconds: TimeInterval = 1.2
+    var warmRebootVerifyTimeoutSeconds: TimeInterval = 35.0
+    var sshBootVerifyTimeoutSeconds: TimeInterval = 60.0
 
     private var rebuild = false
     private var rebuildingThisRun = false
@@ -256,8 +260,14 @@ final class Wizard: ObservableObject {
     private let vmDelegate = WizardVMDelegate()
     private var vmGeneration = 0
     private var sshTimer: Timer?
+    private var verifyWatchdogTimer: Timer?
+    private var installerPortOpenSince: Date?
     private var probingSSH = false
+    private var probeToken = 0
     private var sshBoots = 0
+
+    var currentVMGeneration: Int { vmGeneration }
+    var isProbingSSH: Bool { probingSSH }
 
     init() {
         vmDelegate.wizard = self
@@ -266,6 +276,7 @@ final class Wizard: ObservableObject {
     deinit {
         output?.readabilityHandler = nil
         sshTimer?.invalidate()
+        verifyWatchdogTimer?.invalidate()
     }
 
     var isActive: Bool {
@@ -318,6 +329,7 @@ final class Wizard: ObservableObject {
         }
         proc.arguments = args
         let pipe = Pipe()
+        proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         output = pipe.fileHandleForReading
@@ -378,10 +390,8 @@ final class Wizard: ObservableObject {
     }
 
     func stopAll() {
-        sshTimer?.invalidate()
-        sshTimer = nil
-        probingSSH = false
-        GuestSSH.stop()
+        stopSSHPolling()
+        cancelVerifyWatchdog()
         process?.terminate()
         reap(process)
         showInstallerWindow = false
@@ -454,7 +464,11 @@ final class Wizard: ObservableObject {
     }
 
     private func beginInstall(iso: String, disk: String) {
-        if !rebuildingThisRun && SupportDir.snapshotReady {
+        let support = URL(fileURLWithPath: disk)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        if !rebuildingThisRun && Worker.status(dir: support).snapshotReady {
             markInstallComplete()
             return
         }
@@ -462,6 +476,7 @@ final class Wizard: ObservableObject {
     }
 
     private func markInstallComplete() {
+        cancelVerifyWatchdog()
         applyState("partition", state: "done")
         applyState("ssh", state: "done")
         applyState("snapshot", state: "done")
@@ -473,6 +488,8 @@ final class Wizard: ObservableObject {
     }
 
     private func bootInstaller(iso: String, disk: String) {
+        cancelVerifyWatchdog()
+        installerPortOpenSince = nil
         phase = .installing
         sshBoots = 0
         error = nil
@@ -492,18 +509,29 @@ final class Wizard: ObservableObject {
         }
     }
 
-    private func bootForSSH(disk: String) {
+    func bootForSSH(disk: String) {
+        cancelVerifyWatchdog()
+        installerPortOpenSince = nil
         phase = .verifyingSSH
         sshBoots += 1
         error = nil
         applyState("partition", state: "done")
         applyState("ssh", state: "now")
         headline = "Starting Debian and verifying SSH login."
+        guard autoBootVM else {
+            vmGeneration += 1
+            vmDelegate.token = vmGeneration
+            startSSHPolling()
+            scheduleVerifyWatchdog(disk: disk, token: vmGeneration)
+            return
+        }
         let target = URL(fileURLWithPath: disk)
         bootVM(step: "ssh") {
             try Guest.boot(disk: target, pointer: false)
         } onStarted: { [weak self] in
-            self?.startSSHPolling()
+            guard let self else { return }
+            self.startSSHPolling()
+            self.scheduleVerifyWatchdog(disk: disk, token: self.vmGeneration)
         }
     }
 
@@ -536,12 +564,12 @@ final class Wizard: ObservableObject {
         }
     }
 
-    fileprivate func vmDidStop(_ token: Int, message: String?) {
+    func vmDidStop(_ token: Int, message: String?) {
         guard token == vmGeneration else { return }
         switch phase {
         case .installing:
-            sshTimer?.invalidate()
-            sshTimer = nil
+            stopSSHPolling()
+            cancelVerifyWatchdog()
             dropMachine()
             if let message {
                 failStep("partition", message, headline: "Installer failed")
@@ -562,8 +590,8 @@ final class Wizard: ObservableObject {
             }
             bootForSSH(disk: disk)
         case .verifyingSSH:
-            sshTimer?.invalidate()
-            sshTimer = nil
+            stopSSHPolling()
+            cancelVerifyWatchdog()
             dropMachine()
             guard let disk = diskPath else { return }
             if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
@@ -580,6 +608,7 @@ final class Wizard: ObservableObject {
                 )
             }
         case .savingSnapshot:
+            cancelVerifyWatchdog()
             dropMachine()
             if let disk = diskPath {
                 runSnapshotWorker(disk: disk)
@@ -589,34 +618,138 @@ final class Wizard: ObservableObject {
         }
     }
 
-    private func startSSHPolling() {
-        sshTimer?.invalidate()
+    func startSSHPolling() {
+        stopSSHPolling()
         pollSSH()
-        sshTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+    }
+
+    func stopSSHPolling() {
+        probeToken += 1
+        sshTimer?.invalidate()
+        sshTimer = nil
+        probingSSH = false
+        GuestSSH.stop()
+    }
+
+    private func scheduleNextSSHPoll() {
+        sshTimer?.invalidate()
+        sshTimer = nil
+        guard phase == .installing || phase == .verifyingSSH else { return }
+        let interval = max(0.05, sshPollIntervalSeconds)
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             self?.pollSSH()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sshTimer = timer
+    }
+
+    private func cancelVerifyWatchdog() {
+        verifyWatchdogTimer?.invalidate()
+        verifyWatchdogTimer = nil
+    }
+
+    private func scheduleVerifyWatchdog(disk: String, token: Int) {
+        cancelVerifyWatchdog()
+        let timeout = max(0.2, sshBootVerifyTimeoutSeconds)
+        let timer = Timer(timeInterval: timeout, repeats: false) { [weak self] _ in
+            self?.verifyBootTimedOut(disk: disk, token: token)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        verifyWatchdogTimer = timer
+    }
+
+    private func verifyBootTimedOut(disk: String, token: Int) {
+        guard phase == .verifyingSSH, token == vmGeneration else { return }
+        stopSSHPolling()
+        cancelVerifyWatchdog()
+        if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+            saveSnapshot(disk: disk)
+            return
+        }
+        let running = machine
+        dropMachine()
+        let nextStep: () -> Void = { [weak self] in
+            guard let self, self.phase == .verifyingSSH else { return }
+            if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+                self.saveSnapshot(disk: disk)
+            } else if self.sshBoots < 3 {
+                self.bootForSSH(disk: disk)
+            } else {
+                self.failStep(
+                    "ssh",
+                    "Timed out waiting for SSH login to Debian.",
+                    headline: "SSH verification failed"
+                )
+            }
+        }
+        if let running {
+            running.stop { _ in
+                DispatchQueue.main.async(execute: nextStep)
+            }
+        } else {
+            nextStep()
+        }
+    }
+
+    private func transitionWarmInstallerToColdSSHVerify(disk: String) {
+        guard phase == .installing else { return }
+        stopSSHPolling()
+        cancelVerifyWatchdog()
+        let running = machine
+        dropMachine()
+        if let running {
+            running.stop { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.phase == .installing else { return }
+                    if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+                        self.saveSnapshot(disk: disk)
+                    } else {
+                        self.bootForSSH(disk: disk)
+                    }
+                }
+            }
+        } else {
+            bootForSSH(disk: disk)
         }
     }
 
     private func pollSSH() {
         guard phase == .installing || phase == .verifyingSSH, !probingSSH, let disk = diskPath else { return }
+        sshTimer?.invalidate()
+        sshTimer = nil
         probingSSH = true
         let token = vmGeneration
-        GuestSSH.probe(beside: URL(fileURLWithPath: disk)) { [weak self] ok in
-            guard let self else { return }
+        let probe = probeToken
+        GuestSSH.probeStatus(beside: URL(fileURLWithPath: disk)) { [weak self] status in
+            guard let self, probe == self.probeToken else { return }
             self.probingSSH = false
             guard self.phase == .installing || self.phase == .verifyingSSH,
                   token == self.vmGeneration else { return }
-            if ok {
+            if status.verified {
                 self.saveSnapshot(disk: disk)
+                return
             }
+            if self.phase == .installing, status.portOpen {
+                self.applyState("partition", state: "done")
+                self.applyState("ssh", state: "now")
+                self.headline = "Starting Debian and verifying SSH login."
+                if self.installerPortOpenSince == nil {
+                    self.installerPortOpenSince = Date()
+                }
+                if let since = self.installerPortOpenSince,
+                   Date().timeIntervalSince(since) >= self.warmRebootVerifyTimeoutSeconds {
+                    self.transitionWarmInstallerToColdSSHVerify(disk: disk)
+                    return
+                }
+            }
+            self.scheduleNextSSHPoll()
         }
     }
 
     private func saveSnapshot(disk: String) {
-        sshTimer?.invalidate()
-        sshTimer = nil
-        probingSSH = false
-        GuestSSH.stop()
+        stopSSHPolling()
+        cancelVerifyWatchdog()
+        installerPortOpenSince = nil
         phase = .savingSnapshot
         showInstallerWindow = false
         installerCoordinator.close()
@@ -632,7 +765,7 @@ final class Wizard: ObservableObject {
         }
         if running.canRequestStop, (try? running.requestStop()) != nil {
             let token = vmGeneration
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
                 guard let self, self.phase == .savingSnapshot, token == self.vmGeneration else { return }
                 self.forceStopForSnapshot(disk: disk)
             }
@@ -686,6 +819,8 @@ final class Wizard: ObservableObject {
     }
 
     private func resetState() {
+        cancelVerifyWatchdog()
+        installerPortOpenSince = nil
         buffer.removeAll()
         steps = WizardStep.initial + WizardStep.preseed + WizardStep.setup
         received = 0
@@ -746,19 +881,14 @@ final class Wizard: ObservableObject {
     }
 }
 
-enum CacheFolder {
+enum SupportDir {
     static var url: URL {
         if let dir = ProcessInfo.processInfo.environment["VMM_DIR"], !dir.isEmpty {
-            return URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("cache", isDirectory: true)
+            return URL(fileURLWithPath: dir, isDirectory: true)
         }
         return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/virtual-machine-manager", isDirectory: true)
-            .appendingPathComponent("cache", isDirectory: true)
     }
-}
-
-enum SupportDir {
-    static var url: URL { CacheFolder.url.deletingLastPathComponent() }
 
     static var snapshotLocation: String {
         url.appendingPathComponent("snapshots/debian", isDirectory: true).path
@@ -788,11 +918,22 @@ struct DiskStatus {
     var key: String?
     var mac: String?
     var ip: String?
+    var sshCommand: String?
+    var cpu: Int?
+    var memoryGB: Int?
+    var diskGB: Int?
+    var minDiskGB: Int?
+    var maxDiskGB: Int?
     var loggedIn = false
     var installed = false
     var paused = false
     var preview: String?
     var machineID = false
+
+    var diskBounds: (current: Int, min: Int, max: Int)? {
+        guard let gb = diskGB else { return nil }
+        return (gb, minDiskGB ?? gb, maxDiskGB ?? gb)
+    }
 }
 
 struct GuestIP: Equatable {
@@ -811,13 +952,21 @@ enum Worker {
         )
     }
 
-    static func status(disk: URL) -> DiskStatus {
-        let (code, text) = run(["status", "--disk", disk.path])
+    static func status(disk: URL, prepare: Bool = false) -> DiskStatus {
+        var args = ["status", "--disk", disk.path]
+        if prepare { args.append("--prepare") }
+        let (code, text) = run(args)
         guard code == 0, let event = firstEvent(text) else { return DiskStatus() }
         return DiskStatus(
             key: event.key,
             mac: event.mac,
             ip: event.ip,
+            sshCommand: event.sshCommand,
+            cpu: event.cpu,
+            memoryGB: event.memoryGB,
+            diskGB: event.diskGB,
+            minDiskGB: event.minDiskGB,
+            maxDiskGB: event.maxDiskGB,
             loggedIn: event.loggedIn ?? false,
             installed: event.installed ?? false,
             paused: event.paused ?? false,
@@ -830,6 +979,26 @@ enum Worker {
         let (code, text) = run(["ip", "--disk", disk.path])
         guard code == 0, let event = firstEvent(text) else { return GuestIP() }
         return GuestIP(ip: event.ip, sshReady: event.sshReady ?? false)
+    }
+
+    static func sshCommand(disk: URL, ip: String?) -> String? {
+        var args = ["ssh-command", "--disk", disk.path]
+        if let ip, !ip.isEmpty {
+            args.append(contentsOf: ["--ip", ip])
+        }
+        let (code, text) = run(args)
+        guard code == 0, let event = firstEvent(text) else { return nil }
+        return event.sshCommand
+    }
+
+    static func sshLauncher(disk: URL, ip: String?) -> URL? {
+        var args = ["ssh-command", "--disk", disk.path, "--launcher"]
+        if let ip, !ip.isEmpty {
+            args.append(contentsOf: ["--ip", ip])
+        }
+        let (code, text) = run(args)
+        guard code == 0, let path = firstEvent(text)?.path, !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path)
     }
 
     static func snapshot(dir: URL) -> String? {
@@ -918,12 +1087,20 @@ enum Worker {
         return .success(disk)
     }
 
-    static func probe(disk: URL, done: @escaping (Bool) -> Void) {
+    static func probe(disk: URL, done: @escaping (SSHProbeStatus) -> Void) {
         ProbeScan.shared.run(disk: disk, done: done)
     }
 
     static func stopProbe() {
         ProbeScan.shared.stop()
+    }
+
+    static func parseProbeEvent(_ data: Data, exitStatus: Int32) -> SSHProbeStatus {
+        let text = String(data: data, encoding: .utf8) ?? ""
+        let ev = firstEvent(text)
+        let verified = exitStatus == 0 && (ev?.state == "done" || ev?.sshReady == true)
+        let portOpen = verified || ev?.detail == "port-open"
+        return SSHProbeStatus(verified: verified, portOpen: portOpen, ip: ev?.ip)
     }
 
     private static func run(_ args: [String]) -> (Int32, String) {
@@ -934,6 +1111,7 @@ enum Worker {
         process.executableURL = url
         process.arguments = args
         let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
         process.standardOutput = pipe
         process.standardError = pipe
         do {
@@ -977,34 +1155,46 @@ enum Worker {
 /// Manages SSH probe child processes on the main queue with zero locks or semaphores.
 final class ProbeScan {
     static let shared = ProbeScan()
+    private static let hardTimeoutSeconds: TimeInterval = 35.0
     private var running: [Process] = []
     private var epoch = 0
 
-    func run(disk: URL, done: @escaping (Bool) -> Void) {
+    func run(disk: URL, done: @escaping (SSHProbeStatus) -> Void) {
         onMain { [weak self] in
             guard let self, let url = WorkerPath.url() else {
-                done(false)
+                done(SSHProbeStatus())
                 return
             }
             let token = self.epoch
             let process = Process()
+            let outPipe = Pipe()
             process.executableURL = url
             process.arguments = ["ssh", "--disk", disk.path]
-            process.standardOutput = FileHandle.nullDevice
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = outPipe
             process.standardError = FileHandle.nullDevice
             process.terminationHandler = { [weak self] proc in
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
                 self?.onMain {
                     guard let self else { return }
                     self.running.removeAll { $0 === proc }
-                    done(token == self.epoch && proc.terminationStatus == 0)
+                    guard token == self.epoch else {
+                        done(SSHProbeStatus())
+                        return
+                    }
+                    done(Worker.parseProbeEvent(data, exitStatus: proc.terminationStatus))
                 }
             }
             do {
                 try process.run()
                 self.running.append(process)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.hardTimeoutSeconds) { [weak process] in
+                    guard let process, process.isRunning else { return }
+                    Self.terminateProcessTree(process)
+                }
             } catch {
                 process.terminationHandler = nil
-                done(false)
+                done(SSHProbeStatus())
             }
         }
     }
@@ -1015,9 +1205,22 @@ final class ProbeScan {
             let pending = self.running
             self.running.removeAll()
             for process in pending {
-                let pid = process.processIdentifier
-                if pid > 0 { _ = Darwin.kill(-pid, SIGTERM) }
-                if process.isRunning { process.terminate() }
+                Self.terminateProcessTree(process)
+            }
+        }
+    }
+
+    private static func terminateProcessTree(_ process: Process) {
+        guard process.isRunning else { return }
+        let pid = process.processIdentifier
+        if pid > 0 { _ = Darwin.kill(-pid, SIGTERM) }
+        if process.isRunning { process.terminate() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak process] in
+            guard let process, process.isRunning else { return }
+            let livePID = process.processIdentifier
+            if livePID > 0 {
+                _ = Darwin.kill(-livePID, SIGKILL)
+                _ = Darwin.kill(livePID, SIGKILL)
             }
         }
     }
@@ -1427,55 +1630,76 @@ struct InstallerPreviewPanel: NSViewRepresentable {
     }
 }
 
+/// Shared NSView base that observes window close/re-key transitions without duplicating NotificationCenter plumbing.
+class WindowLifecycleView: NSView {
+    private var closeObserver: NSObjectProtocol?
+    private var keyObserver: NSObjectProtocol?
+    private(set) var closed = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        closeObserver = nil
+        keyObserver = nil
+        closed = false
+        if let window {
+            closeObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                self?.closed = true
+                self?.windowWillClose()
+            }
+            keyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                let reopened = self.closed
+                self.closed = false
+                self.windowDidBecomeKey(reopened: reopened)
+            }
+        }
+        didAttachWindow()
+    }
+
+    deinit {
+        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
+        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+    }
+
+    func didAttachWindow() {}
+    func windowWillClose() {}
+    func windowDidBecomeKey(reopened: Bool) {}
+}
+
 private struct FitWindowHeight: NSViewRepresentable {
     func makeNSView(context: Context) -> FitView { FitView() }
     func updateNSView(_ nsView: FitView, context: Context) { nsView.fitIfNeeded() }
 
-    final class FitView: NSView {
+    final class FitView: WindowLifecycleView {
         private weak var configuredWindow: NSWindow?
         private var initialShowPending = false
-        private var closeObserver: NSObjectProtocol?
-        private var keyObserver: NSObjectProtocol?
-        private var closed = false
 
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
-            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
-            closeObserver = nil
-            keyObserver = nil
-            closed = false
-            if let window {
-                closeObserver = NotificationCenter.default.addObserver(
-                    forName: NSWindow.willCloseNotification,
-                    object: window,
-                    queue: .main
-                ) { [weak self] _ in
-                    self?.closed = true
-                    self?.configuredWindow = nil
-                    self?.initialShowPending = true
-                }
-                keyObserver = NotificationCenter.default.addObserver(
-                    forName: NSWindow.didBecomeKeyNotification,
-                    object: window,
-                    queue: .main
-                ) { [weak self] _ in
-                    guard let self else { return }
-                    if self.closed {
-                        self.closed = false
-                        self.applyInitialIfNeeded()
-                    } else if self.initialShowPending, let window = self.window {
-                        self.initialShowPending = false
-                        AppWindow.prepareQuickStartFrame(window, fillScreen: true)
-                    }
-                }
-            }
+        override func didAttachWindow() {
             applyInitialIfNeeded()
         }
 
-        deinit {
-            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
-            if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        override func windowWillClose() {
+            configuredWindow = nil
+            initialShowPending = true
+        }
+
+        override func windowDidBecomeKey(reopened: Bool) {
+            if reopened {
+                applyInitialIfNeeded()
+            } else if initialShowPending, let window {
+                initialShowPending = false
+                AppWindow.prepareQuickStartFrame(window, fillScreen: true)
+            }
         }
 
         func fitIfNeeded() {

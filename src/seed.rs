@@ -49,6 +49,12 @@ pub fn user_data(hostname: &str, public_key: &str) -> String {
 preserve_hostname: false
 hostname: {hostname}
 manage_etc_hosts: true
+write_files:
+  - path: /etc/ssh/sshd_config.d/99-vmm.conf
+    permissions: '0644'
+    content: |
+      PerSourcePenalties no
+      UseDNS no
 users:
   - name: {USER}
     lock_passwd: false
@@ -58,6 +64,7 @@ users:
     if !key.is_empty() {
         out.push_str(&format!("    ssh_authorized_keys:\n      - {key}\n"));
     }
+    out.push_str("runcmd:\n  - [ systemctl, reload-or-restart, ssh ]\n");
     out
 }
 
@@ -101,7 +108,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vmm-seed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ssh"))?;
-        fs::write(dir.join("ssh").join(AUTHORIZED), "ssh-ed25519 AAAATEST host\n")?;
+        fs::write(
+            dir.join("ssh").join(AUTHORIZED),
+            "ssh-ed25519 AAAATEST host\n",
+        )?;
         let guest = dir.join("vm");
         fs::create_dir_all(&guest)?;
         let path = write(&dir, &guest, "inst-1", "My Debian 01")?;
@@ -109,10 +119,24 @@ mod tests {
         assert_eq!(bytes.len(), IMAGE_BYTES);
         assert_eq!(&bytes[43..54], b"CIDATA     ");
         let want_meta = "instance-id: inst-1\nlocal-hostname: my-debian-01\n";
-        assert!(bytes.windows(want_meta.len()).any(|w| w == want_meta.as_bytes()));
-        assert!(bytes.windows(NETWORK_CONFIG.len()).any(|w| w == NETWORK_CONFIG));
-        assert!(bytes.windows(b"name: debian".len()).any(|w| w == b"name: debian"));
-        assert!(bytes.windows(b"ssh-ed25519 AAAATEST host".len()).any(|w| w == b"ssh-ed25519 AAAATEST host"));
+        assert!(bytes
+            .windows(want_meta.len())
+            .any(|w| w == want_meta.as_bytes()));
+        assert!(bytes
+            .windows(NETWORK_CONFIG.len())
+            .any(|w| w == NETWORK_CONFIG));
+        assert!(bytes
+            .windows(b"name: debian".len())
+            .any(|w| w == b"name: debian"));
+        assert!(bytes
+            .windows(b"ssh-ed25519 AAAATEST host".len())
+            .any(|w| w == b"ssh-ed25519 AAAATEST host"));
+        assert!(bytes
+            .windows(b"PerSourcePenalties no".len())
+            .any(|w| w == b"PerSourcePenalties no"));
+        assert!(bytes
+            .windows(b"UseDNS no".len())
+            .any(|w| w == b"UseDNS no"));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -306,8 +306,21 @@ fn write_guest_mbr(disk: &Path, end_bytes: u64) -> Result<()> {
 #[test]
 fn cli_subcommands_and_unknown_flags() -> Result<()> {
     for sub in [
-        "download", "snapshot", "clone", "name", "rename", "delete", "pause", "unpause", "ssh",
-        "ip", "shell", "hardware", "disk", "status",
+        "download",
+        "snapshot",
+        "clone",
+        "name",
+        "rename",
+        "delete",
+        "pause",
+        "unpause",
+        "ssh",
+        "ip",
+        "ssh-command",
+        "shell",
+        "hardware",
+        "disk",
+        "status",
     ] {
         let out = cli(&[sub, "--help"])?;
         assert!(out.status.success(), "{sub} --help failed");
@@ -549,6 +562,40 @@ fn rebuild_preserves_cache_and_ssh_key_and_rotates_previous_snapshot() -> Result
         "fresh build is not marked ready yet"
     );
 
+    // Simulate an interrupted/failed install leaving a partitioned disk + nvram.bin + stale ssh-ok
+    // without `ready`. Re-running `download` WITHOUT `--rebuild` must wipe the dirty snapshot dir
+    // so the next wizard run starts the installer cleanly instead of booting the broken disk via NVRAM!
+    write_guest_mbr(
+        &dir.join("snapshots/debian/disk.img"),
+        8 * 1024 * 1024 * 1024,
+    )?;
+    fs::write(dir.join("snapshots/debian/nvram.bin"), b"stale-boot-order")?;
+    fs::write(dir.join("ssh/ssh-ok"), b"debian ok 192.168.64.23\n")?;
+    let (clean_code, _) = wait_events(spawn_download(&base, &dir, false)?)?;
+    assert_eq!(clean_code, 0);
+    assert!(
+        !dir.join("snapshots/debian/nvram.bin").exists(),
+        "download must wipe stale nvram.bin from unfinished install"
+    );
+    assert!(
+        !dir.join("ssh/ssh-ok").exists(),
+        "download must clear stale ssh-ok when snapshot is not ready"
+    );
+    let st_after = one_event(
+        &cli(&[
+            "status",
+            "--disk",
+            dir.join("snapshots/debian/disk.img")
+                .to_str()
+                .ok_or_else(|| anyhow!("non-utf8"))?,
+        ])?
+        .stdout,
+    )?;
+    assert_eq!(
+        st_after["installed"], false,
+        "download must replace half-installed disk.img with a fresh unpartitioned sparse disk"
+    );
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -725,6 +772,348 @@ fn ssh_discovers_guest_via_dhcp_leases_with_identities_only() -> Result<()> {
 }
 
 #[test]
+fn installer_ssh_verify_rejects_wrong_guest_handles_hang_and_recovers_via_fallback() -> Result<()> {
+    let dir = temp_dir()?;
+    let disk = dir.join("snapshots/debian/disk.img");
+    if let Some(parent) = disk.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let gib = 1024 * 1024 * 1024u64;
+    let f = fs::File::create(&disk)?;
+    f.set_len(8 * gib)?;
+    drop(f);
+    fs::create_dir_all(dir.join("ssh"))?;
+    fs::write(dir.join("ssh/id_ed25519"), b"fake-key")?;
+    let disk_str = disk.to_str().ok_or_else(|| anyhow!("non-utf8 disk"))?;
+
+    let mac = one_event(&cli(&["status", "--disk", disk_str])?.stdout)?["mac"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing installer mac"))?
+        .to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let leases = dir.join("dhcpd_leases");
+    fs::write(
+        &leases,
+        format!("{{\n\tname=debian\n\tip_address=127.0.0.1\n\thw_address=1,{mac}\n}}\n"),
+    )?;
+
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let log_file = dir.join("installer-ssh.log");
+    let mock_ssh = bin_dir.join("ssh");
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{old_path}", bin_dir.display());
+
+    // 1. Unpartitioned 8 GiB disk must return wait without invoking ssh.
+    fs::write(
+        &mock_ssh,
+        format!(
+            "#!/bin/sh\necho CALLED >> \"{}\"\nexit 0\n",
+            log_file.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let unpart = Command::new(worker_bin())
+        .args(["ssh", "--disk", disk_str])
+        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("PATH", &test_path)
+        .output()?;
+    assert!(!unpart.status.success());
+    assert_eq!(one_event(&unpart.stdout)?["state"], "wait");
+    assert!(
+        !log_file.exists(),
+        "ssh must not run before disk is partitioned"
+    );
+
+    // Partition the disk to simulate partman completing.
+    write_guest_mbr(&disk, 8 * gib)?;
+    fs::write(dir.join("snapshots/debian/nvram.bin"), b"efi-vars")?;
+
+    // 2. Another running VM answering with a different MAC must be rejected (no false ssh-ok!).
+    fs::write(
+        &mock_ssh,
+        "#!/bin/sh\nprintf '00:00:00:00:00:00\\n02:56:4d:4d:de:ad\\n'\nexit 0\n",
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let wrong = Command::new(worker_bin())
+        .args(["ssh", "--disk", disk_str])
+        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("PATH", &test_path)
+        .output()?;
+    assert!(
+        !wrong.status.success(),
+        "wrong guest MAC must not verify installer"
+    );
+    assert_eq!(one_event(&wrong.stdout)?["state"], "wait");
+    assert!(!dir.join("ssh/ssh-ok").exists());
+    assert!(!dir.join("snapshots/debian/ssh-ok").exists());
+
+    // 3. Hung ssh handshake/sync must be killed cleanly by the wall-clock timeout.
+    fs::write(&mock_ssh, "#!/bin/sh\nsleep 30\nexit 0\n")?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let hang_start = Instant::now();
+    let hung = Command::new(worker_bin())
+        .args(["ssh", "--disk", disk_str])
+        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("VMM_SSH_TIMEOUT_MS", "400")
+        .env("PATH", &test_path)
+        .output()?;
+    assert!(
+        !hung.status.success(),
+        "hung ssh probe must fail instead of succeeding"
+    );
+    assert!(
+        hang_start.elapsed() < Duration::from_secs(4),
+        "hung ssh probe took too long: {:?}",
+        hang_start.elapsed()
+    );
+    assert!(!dir.join("ssh/ssh-ok").exists());
+
+    // 4. Transient cloud-init delay (sshd up, key not written yet -> exit 255) returns wait cleanly
+    //    with `detail == "port-open"` even when 60+ stale historic DHCP leases and 250+ `(incomplete)`
+    //    ARP entries exist on `bridge100` (must complete in well under 3s, never 60s+!).
+    let mut crowded_leases = String::new();
+    for i in 10..70u32 {
+        crowded_leases.push_str(&format!(
+            "{{\n\tname=unassigned-hostname\n\tip_address=198.18.0.{i}\n\thw_address=ff,4d:4d:7e:3c:0:1:0:1:32:95:{i:x}:{mac}\n\tlease=0x6b00{:04x}\n}}\n",
+            i
+        ));
+    }
+    crowded_leases.push_str(&format!(
+        "{{\n\tname=debian\n\tip_address=127.0.0.1\n\thw_address=1,{mac}\n\tlease=0x6b150000\n}}\n"
+    ));
+    let crowded_leases_file = dir.join("crowded_leases");
+    fs::write(&crowded_leases_file, &crowded_leases)?;
+    let mut crowded_arp = String::new();
+    for n in 2..=254 {
+        crowded_arp.push_str(&format!(
+            "? (198.18.1.{n}) at (incomplete) on bridge100 ifscope [bridge]\n"
+        ));
+    }
+    let crowded_arp_file = dir.join("crowded_arp.txt");
+    fs::write(&crowded_arp_file, &crowded_arp)?;
+
+    fs::write(&mock_ssh, "#!/bin/sh\nexit 255\n")?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let crowded_start = Instant::now();
+    let transient = Command::new(worker_bin())
+        .args(["ssh", "--disk", disk_str])
+        .env("VMM_DHCP_LEASES", &crowded_leases_file)
+        .env("VMM_ARP_FILE", &crowded_arp_file)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("PATH", &test_path)
+        .output()?;
+    assert!(!transient.status.success());
+    assert!(
+        crowded_start.elapsed() < Duration::from_secs(3),
+        "probe stalled on historic leases / incomplete ARP: {:?}",
+        crowded_start.elapsed()
+    );
+    let transient_ev = one_event(&transient.stdout)?;
+    assert_eq!(transient_ev["state"], "wait");
+    assert_eq!(transient_ev["detail"], "port-open");
+    assert_eq!(transient_ev["ip"], "127.0.0.1");
+
+    // 5. Stale installer DHCP lease conflicting in ARP + fallback subnet sweep discovers
+    //    the rebooted Debian guest by MAC, rejects unverified/wrong hosts, runs sync,
+    //    records ssh-ok, and enables snapshot!
+    let arp_file = dir.join("arp.txt");
+    // Stale lease 127.0.0.2 belongs to another VM in ARP; live guest is on 127.0.0.1 via fallback.
+    fs::write(
+        &leases,
+        format!("{{\n\tname=debian\n\tip_address=127.0.0.2\n\thw_address=1,{mac}\n}}\n"),
+    )?;
+    fs::write(
+        &arp_file,
+        "? (127.0.0.2) at 02:56:4d:4d:be:ef on bridge100\n",
+    )?;
+    fs::write(
+        &mock_ssh,
+        format!(
+            "#!/bin/sh\n\
+             echo \"AUTH=${{SSH_AUTH_SOCK:-UNSET}} ARGS=$*\" >> \"{}\"\n\
+             case \"$*\" in\n\
+               *'cat /sys/class/net/'*) printf '00:00:00:00:00:00\\n%s\\n' '{mac}'; exit 0 ;;\n\
+               *'sync'*) exit 0 ;;\n\
+             esac\n\
+             exit 1\n",
+            log_file.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+
+    let recovered = Command::new(worker_bin())
+        .args(["ssh", "--disk", disk_str])
+        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_ARP_FILE", &arp_file)
+        .env("VMM_FALLBACK_HOSTS", "127.0.0.2,127.0.0.1")
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("SSH_AUTH_SOCK", "/tmp/must-be-stripped.sock")
+        .env("PATH", &test_path)
+        .output()?;
+    assert!(
+        recovered.status.success(),
+        "fallback MAC-verified installer ssh failed: {}",
+        String::from_utf8_lossy(&recovered.stdout)
+    );
+    assert_eq!(one_event(&recovered.stdout)?["state"], "done");
+
+    let logged = fs::read_to_string(&log_file)?;
+    assert!(
+        logged.contains("AUTH=UNSET"),
+        "SSH_AUTH_SOCK not stripped: {logged}"
+    );
+    assert!(
+        logged.contains("-F /dev/null"),
+        "missing -F /dev/null isolation: {logged}"
+    );
+    assert!(
+        logged.contains("ControlMaster=no"),
+        "missing ControlMaster=no: {logged}"
+    );
+    assert!(
+        logged.contains("IdentityAgent=none"),
+        "missing IdentityAgent=none: {logged}"
+    );
+    assert!(
+        logged.contains("IdentitiesOnly=yes"),
+        "missing IdentitiesOnly=yes: {logged}"
+    );
+    assert!(
+        logged.contains("ConnectionAttempts=1"),
+        "missing ConnectionAttempts=1: {logged}"
+    );
+    assert!(
+        logged.contains("127.0.0.1 sync"),
+        "missing sync on verified host: {logged}"
+    );
+    assert!(
+        !logged.contains("127.0.0.2"),
+        "conflicting ARP host must be skipped: {logged}"
+    );
+
+    assert!(dir.join("ssh/ssh-ok").is_file());
+    assert!(dir.join("snapshots/debian/ssh-ok").is_file());
+    assert_eq!(
+        fs::read_to_string(dir.join("snapshots/debian/ip"))?.trim(),
+        "127.0.0.1"
+    );
+
+    // Snapshot now succeeds immediately after verified installer SSH login.
+    let dir_str = dir.to_str().ok_or_else(|| anyhow!("non-utf8 dir"))?;
+    let snap = cli(&["snapshot", "--dir", dir_str])?;
+    assert!(
+        snap.status.success(),
+        "snapshot after installer ssh verify failed: {}",
+        String::from_utf8_lossy(&snap.stdout)
+    );
+    assert!(dir.join("snapshots/debian/ready").is_file());
+
+    // 6. Verify VM turn-on SSH check (`ip` subcommand) on a cloned VM from this snapshot
+    //    keeps working across boot -> unready -> hung -> ready -> cached -> ARP-conflict fallback!
+    let clone_out = cli(&["clone", "--dir", dir_str, "--name", "TurnOnVM"])?;
+    assert!(clone_out.status.success());
+    let vm_disk = dir.join("machines/TurnOnVM/disk.img");
+    let vm_disk_str = vm_disk
+        .to_str()
+        .ok_or_else(|| anyhow!("non-utf8 vm disk"))?;
+    let vm_mac = one_event(&cli(&["status", "--disk", vm_disk_str])?.stdout)?["mac"]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing clone mac"))?
+        .to_string();
+
+    // Clone lease on 127.0.0.1 with hung ssh -> bounded timeout, reports IP with sshReady: false.
+    let vm_leases = dir.join("vm_leases");
+    fs::write(
+        &vm_leases,
+        format!("{{\n\tname=turnonvm\n\tip_address=127.0.0.1\n\thw_address=1,{vm_mac}\n}}\n"),
+    )?;
+    fs::write(&mock_ssh, "#!/bin/sh\nsleep 30\nexit 0\n")?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let vm_hang = Command::new(worker_bin())
+        .args(["ip", "--disk", vm_disk_str])
+        .env("VMM_DHCP_LEASES", &vm_leases)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("VMM_SSH_TIMEOUT_MS", "400")
+        .env("PATH", &test_path)
+        .output()?;
+    assert!(vm_hang.status.success());
+    let vm_hang_ev = one_event(&vm_hang.stdout)?;
+    assert_eq!(vm_hang_ev["ip"], "127.0.0.1");
+    assert_eq!(vm_hang_ev["sshReady"], false);
+
+    // Clone becomes ready -> matching MAC verifies sshReady: true and caches it.
+    fs::write(
+        &mock_ssh,
+        format!("#!/bin/sh\nprintf '00:00:00:00:00:00\\n%s\\n' '{vm_mac}'\nexit 0\n"),
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let vm_ready = one_event(
+        &Command::new(worker_bin())
+            .args(["ip", "--disk", vm_disk_str])
+            .env("VMM_DHCP_LEASES", &vm_leases)
+            .env("VMM_SSH_PORT", port.to_string())
+            .env("PATH", &test_path)
+            .output()?
+            .stdout,
+    )?;
+    assert_eq!(vm_ready["state"], "done");
+    assert_eq!(vm_ready["ip"], "127.0.0.1");
+    assert_eq!(vm_ready["sshReady"], true);
+
+    // Cached fast-path keeps reporting sshReady: true even without re-running ssh.
+    fs::write(&mock_ssh, "#!/bin/sh\nexit 255\n")?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let vm_cached = one_event(
+        &Command::new(worker_bin())
+            .args(["ip", "--disk", vm_disk_str])
+            .env("VMM_DHCP_LEASES", &vm_leases)
+            .env("VMM_SSH_PORT", port.to_string())
+            .env("PATH", &test_path)
+            .output()?
+            .stdout,
+    )?;
+    assert_eq!(vm_cached["ip"], "127.0.0.1");
+    assert_eq!(vm_cached["sshReady"], true);
+
+    // Stale lease reassigned in ARP -> `ip` skips conflicting lease and discovers clone on fallback host.
+    let _ = fs::remove_file(dir.join("machines/TurnOnVM/ssh-ready"));
+    let _ = fs::remove_file(dir.join("machines/TurnOnVM/ip"));
+    fs::write(
+        &vm_leases,
+        format!("{{\n\tname=turnonvm\n\tip_address=127.0.0.2\n\thw_address=1,{vm_mac}\n}}\n"),
+    )?;
+    fs::write(
+        &mock_ssh,
+        format!("#!/bin/sh\nprintf '00:00:00:00:00:00\\n%s\\n' '{vm_mac}'\nexit 0\n"),
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let vm_fallback = one_event(
+        &Command::new(worker_bin())
+            .args(["ip", "--disk", vm_disk_str])
+            .env("VMM_DHCP_LEASES", &vm_leases)
+            .env("VMM_ARP_FILE", &arp_file)
+            .env("VMM_FALLBACK_HOSTS", "127.0.0.2,127.0.0.1")
+            .env("VMM_SSH_PORT", port.to_string())
+            .env("PATH", &test_path)
+            .output()?
+            .stdout,
+    )?;
+    assert_eq!(vm_fallback["state"], "done");
+    assert_eq!(vm_fallback["ip"], "127.0.0.1");
+    assert_eq!(vm_fallback["sshReady"], true);
+
+    drop(listener);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn shell_pty_session_streams_ready_data_resize_and_rejects_bad_ip() -> Result<()> {
     let dir = temp_dir()?;
     let disk = dir.join("machines/vm-1/disk.img");
@@ -761,7 +1150,15 @@ fn shell_pty_session_streams_ready_data_resize_and_rejects_bad_ip() -> Result<()
     let old_path = std::env::var("PATH").unwrap_or_default();
     let mut child = Command::new(worker_bin())
         .args([
-            "shell", "--disk", disk_str, "--ip", "127.0.0.1", "--cols", "112", "--rows", "34",
+            "shell",
+            "--disk",
+            disk_str,
+            "--ip",
+            "127.0.0.1",
+            "--cols",
+            "112",
+            "--rows",
+            "34",
         ])
         .env("PATH", format!("{}:{old_path}", bin_dir.display()))
         .stdin(Stdio::piped())
@@ -785,9 +1182,7 @@ fn shell_pty_session_streams_ready_data_resize_and_rejects_bad_ip() -> Result<()
         let ev: Value = serde_json::from_str(&line)?;
         let saw_init = ev["event"] == "shell"
             && ev["state"] == "data"
-            && ev["detail"]
-                .as_str()
-                .is_some_and(|d| d.contains("INIT="));
+            && ev["detail"].as_str().is_some_and(|d| d.contains("INIT="));
         events.push(ev);
         if saw_init && !sent_resize {
             sent_resize = true;
@@ -841,9 +1236,7 @@ fn shell_pty_session_streams_ready_data_resize_and_rejects_bad_ip() -> Result<()
     let resume_leases = dir.join("resume_leases");
     fs::write(
         &resume_leases,
-        format!(
-            "{{\n\tname=vm-1\n\tip_address=127.0.0.1\n\thw_address=1,{vm_mac}\n}}\n"
-        ),
+        format!("{{\n\tname=vm-1\n\tip_address=127.0.0.1\n\thw_address=1,{vm_mac}\n}}\n"),
     )?;
     fs::write(
         &mock_ssh,
@@ -893,6 +1286,111 @@ fn shell_pty_session_streams_ready_data_resize_and_rejects_bad_ip() -> Result<()
             .as_str()
             .is_some_and(|d| d.contains("RESUMED_OK"))),
         "expected RESUMED_OK output: {resumed_events:?}"
+    );
+
+    // 4. In-band MAC check inside `shell`: if `--ip` points to another running VM (emitting pre-auth
+    //    banner text without `vmm-ready` and exiting 42), `shell` must NOT emit a false `ready` on the
+    //    wrong IP and must automatically rediscover and connect to this VM's real IP (127.0.0.1)!
+    fs::write(
+        &mock_ssh,
+        format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *192.0.2.88*) printf 'Banner before auth\\n'; echo 'SSH address belongs to another virtual machine.' >&2; exit 42 ;;\n\
+               *'cat /sys/class/net/'*) printf '00:00:00:00:00:00\\n%s\\n' '{vm_mac}'; exit 0 ;;\n\
+             esac\n\
+             printf '\\033]777;vmm-ready\\007RIGHT_VM_OK\\n'\n\
+             exit 0\n"
+        ),
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+
+    let mut wrong_ip_child = Command::new(worker_bin())
+        .args(["shell", "--disk", disk_str, "--ip", "192.0.2.88"])
+        .env("VMM_DHCP_LEASES", &resume_leases)
+        .env("VMM_SSH_PORT", resume_port.to_string())
+        .env("PATH", format!("{}:{old_path}", bin_dir.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _hold_wrong_stdin = wrong_ip_child.stdin.take();
+    let mut wrong_ip_out = String::new();
+    if let Some(mut out) = wrong_ip_child.stdout.take() {
+        out.read_to_string(&mut wrong_ip_out)?;
+    }
+    assert!(
+        wrong_ip_child.wait()?.success(),
+        "shell recovery after wrong-MAC guest failed: {wrong_ip_out}"
+    );
+    let wrong_ip_events: Vec<Value> = wrong_ip_out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<std::result::Result<_, _>>()?;
+    assert!(
+        !wrong_ip_events
+            .iter()
+            .any(|e| e["event"] == "shell" && e["state"] == "ready" && e["ip"] == "192.0.2.88"),
+        "wrong-MAC guest without vmm-ready must NEVER emit shell ready: {wrong_ip_events:?}"
+    );
+    assert!(
+        !wrong_ip_events.iter().any(|e| e["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("Banner before auth"))),
+        "pre-auth banner from wrong guest must not leak into shell stream: {wrong_ip_events:?}"
+    );
+    assert!(
+        wrong_ip_events
+            .iter()
+            .any(|e| e["event"] == "shell" && e["state"] == "ready" && e["ip"] == "127.0.0.1"),
+        "expected shell ready on verified 127.0.0.1: {wrong_ip_events:?}"
+    );
+
+    // 5. Reassigned DHCP lease conflict: if `--ip 192.0.2.50` is owned by another MAC in newest
+    //    `bootpd` lease, `shell` skips `192.0.2.50` without even invoking `ssh` on it!
+    let shell_log = dir.join("shell-conflict.log");
+    fs::write(
+        &resume_leases,
+        format!(
+            "{{\n\tname=old\n\tip_address=192.0.2.50\n\thw_address=1,{vm_mac}\n\tlease=0x6b130100\n}}\n\
+             {{\n\tname=other\n\tip_address=192.0.2.50\n\thw_address=1,02:56:4d:4d:de:ad\n\tlease=0x6b130900\n}}\n\
+             {{\n\tname=vm-1\n\tip_address=127.0.0.1\n\thw_address=1,{vm_mac}\n\tlease=0x6b130950\n}}\n"
+        ),
+    )?;
+    fs::write(
+        &mock_ssh,
+        format!(
+            "#!/bin/sh\n\
+             echo \"ARGS=$*\" >> \"{}\"\n\
+             case \"$*\" in\n\
+               *'cat /sys/class/net/'*) printf '00:00:00:00:00:00\\n%s\\n' '{vm_mac}'; exit 0 ;;\n\
+             esac\n\
+             printf '\\033]777;vmm-ready\\007LEASE_CONFLICT_OK\\n'\n\
+             exit 0\n",
+            shell_log.display()
+        ),
+    )?;
+    fs::set_permissions(&mock_ssh, fs::Permissions::from_mode(0o755))?;
+    let mut lease_child = Command::new(worker_bin())
+        .args(["shell", "--disk", disk_str, "--ip", "192.0.2.50"])
+        .env("VMM_DHCP_LEASES", &resume_leases)
+        .env("VMM_SSH_PORT", resume_port.to_string())
+        .env("PATH", format!("{}:{old_path}", bin_dir.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _hold_lease_stdin = lease_child.stdin.take();
+    let mut lease_out = String::new();
+    if let Some(mut out) = lease_child.stdout.take() {
+        out.read_to_string(&mut lease_out)?;
+    }
+    assert!(lease_child.wait()?.success(), "{lease_out}");
+    let conflict_logged = fs::read_to_string(&shell_log)?;
+    assert!(
+        !conflict_logged.contains("192.0.2.50"),
+        "reassigned DHCP IP must be skipped before invoking ssh: {conflict_logged}"
     );
     drop(resume_listener);
 
@@ -1061,7 +1559,10 @@ fn snapshot_clone_rename_delete_pause_hardware_disk_and_status() -> Result<()> {
     assert_eq!(st_dir["snapshotReady"], true);
     assert_eq!(st_dir["goldenReady"], true);
     assert_eq!(st_dir["machines"][0]["name"], "Prod VM");
-    assert_eq!(st_dir["machines"][0]["key"].as_str(), Some(lab_key.as_str()));
+    assert_eq!(
+        st_dir["machines"][0]["key"].as_str(),
+        Some(lab_key.as_str())
+    );
     assert_eq!(st_dir["machines"][0]["paused"], true);
     assert!(st_dir["machines"][0]["preview"]
         .as_str()
@@ -1080,6 +1581,83 @@ fn snapshot_clone_rename_delete_pause_hardware_disk_and_status() -> Result<()> {
     assert!(!prod_dir.join("paused").exists());
     assert!(!prod_dir.join("paused.vzvmsave").exists());
     assert!(!prod_dir.join("paused.png").exists());
+
+    // Consolidated `status --disk` returns CPU, memory, disk bounds, and self-heals SSH keys on `--prepare`.
+    let st_consolidated = one_event(&cli(&["status", "--disk", prod_str])?.stdout)?;
+    assert_eq!(st_consolidated["cpu"], 4);
+    assert_eq!(st_consolidated["memoryGB"], 8);
+    assert_eq!(st_consolidated["diskGB"], 24);
+    assert_eq!(st_consolidated["minDiskGB"], 18);
+    assert_eq!(st_consolidated["maxDiskGB"], 510);
+
+    // Delete `ssh/` folder and run `status --disk <prod> --prepare`: Rust regenerates `id_ed25519` (0600),
+    // writes `authorized_keys`, and refreshes `cidata.img` with the new public key!
+    let seed_before = fs::read(prod_dir.join("cidata.img"))?;
+    fs::remove_dir_all(dir.join("ssh"))?;
+    let prep = cli(&["status", "--disk", prod_str, "--prepare"])?;
+    assert!(prep.status.success());
+    let regen_key = dir.join("ssh/id_ed25519");
+    assert!(
+        regen_key.is_file(),
+        "--prepare must self-heal missing host SSH key"
+    );
+    assert_eq!(
+        fs::metadata(&regen_key)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let new_pub = fs::read_to_string(dir.join("ssh/authorized_keys"))?;
+    assert!(new_pub.trim().starts_with("ssh-ed25519 "));
+    let seed_after = fs::read(prod_dir.join("cidata.img"))?;
+    assert_ne!(
+        seed_before, seed_after,
+        "--prepare must refresh cidata.img for rotated SSH key"
+    );
+    assert!(
+        seed_after
+            .windows(new_pub.trim().len())
+            .any(|w| w == new_pub.trim().as_bytes()),
+        "refreshed cidata.img must contain newly generated public key"
+    );
+
+    // `ssh-command` repairs widened key permissions, honors VMM_SSH_PORT, rejects bad IPs, and writes 0700 launcher.
+    fs::set_permissions(&regen_key, fs::Permissions::from_mode(0o644))?;
+    assert!(!cli(&[
+        "ssh-command",
+        "--disk",
+        prod_str,
+        "--ip=-oProxyCommand=evil"
+    ])?
+    .status
+    .success());
+    let ssh_cmd_out = Command::new(worker_bin())
+        .args([
+            "ssh-command",
+            "--disk",
+            prod_str,
+            "--ip",
+            "198.51.100.42",
+            "--launcher",
+        ])
+        .env("VMM_SSH_PORT", "2222")
+        .output()?;
+    assert!(ssh_cmd_out.status.success());
+    assert_eq!(
+        fs::metadata(&regen_key)?.permissions().mode() & 0o777,
+        0o600,
+        "ssh-command must repair 0644 private key back to 0600"
+    );
+    let ssh_cmd_ev = one_event(&ssh_cmd_out.stdout)?;
+    let cmd_line = ssh_cmd_ev["sshCommand"].as_str().unwrap_or("");
+    assert!(cmd_line.contains("-F /dev/null"));
+    assert!(cmd_line.contains("-o IdentityAgent=none"));
+    assert!(cmd_line.contains("-p 2222"));
+    assert!(cmd_line.ends_with("-- debian@198.51.100.42"));
+    let launcher_path = PathBuf::from(ssh_cmd_ev["path"].as_str().unwrap_or(""));
+    assert!(launcher_path.is_file());
+    assert_eq!(
+        fs::metadata(&launcher_path)?.permissions().mode() & 0o777,
+        0o700
+    );
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
