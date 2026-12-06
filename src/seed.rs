@@ -101,7 +101,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vmm-seed-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("ssh"))?;
-        fs::write(dir.join("ssh").join(AUTHORIZED), "ssh-ed25519 AAAATEST host\n")?;
+        fs::write(
+            dir.join("ssh").join(AUTHORIZED),
+            "ssh-ed25519 AAAATEST host\n",
+        )?;
         let guest = dir.join("vm");
         fs::create_dir_all(&guest)?;
         let path = write(&dir, &guest, "inst-1", "My Debian 01")?;
@@ -109,10 +112,18 @@ mod tests {
         assert_eq!(bytes.len(), IMAGE_BYTES);
         assert_eq!(&bytes[43..54], b"CIDATA     ");
         let want_meta = "instance-id: inst-1\nlocal-hostname: my-debian-01\n";
-        assert!(bytes.windows(want_meta.len()).any(|w| w == want_meta.as_bytes()));
-        assert!(bytes.windows(NETWORK_CONFIG.len()).any(|w| w == NETWORK_CONFIG));
-        assert!(bytes.windows(b"name: debian".len()).any(|w| w == b"name: debian"));
-        assert!(bytes.windows(b"ssh-ed25519 AAAATEST host".len()).any(|w| w == b"ssh-ed25519 AAAATEST host"));
+        assert!(bytes
+            .windows(want_meta.len())
+            .any(|w| w == want_meta.as_bytes()));
+        assert!(bytes
+            .windows(NETWORK_CONFIG.len())
+            .any(|w| w == NETWORK_CONFIG));
+        assert!(bytes
+            .windows(b"name: debian".len())
+            .any(|w| w == b"name: debian"));
+        assert!(bytes
+            .windows(b"ssh-ed25519 AAAATEST host".len())
+            .any(|w| w == b"ssh-ed25519 AAAATEST host"));
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -92,14 +92,15 @@ pub fn clone_machine(support: &Path, name: Option<&str>) -> Result<Saved> {
     let _ = fs::remove_dir_all(&stage);
     fs::create_dir_all(&stage)
         .map_err(|err| anyhow!("cannot create {}: {err}", stage.display()))?;
-    let key = random_code(16);
-    let mac = ssh::mac_from_seed(key.as_bytes());
+    let _ = ssh::ensure_for_support(support);
+    let (key, mac) = unique_key_and_mac(support);
+    let instance_id = seed_instance_id(support, &key, &name);
     let staged = copy_beside(&src, &stage, &[DISK, NVRAM])
         .and_then(|()| pause::clear(&stage.join(DISK)))
         .and_then(|()| crate::write_atomic(&stage.join(MACHINE_ID), &new_machine_id()))
         .and_then(|()| crate::write_atomic(&stage.join(MACHINE_KEY), format!("{key}\n").as_bytes()))
         .and_then(|()| crate::write_atomic(&stage.join(MAC_FILE), format!("{mac}\n").as_bytes()))
-        .and_then(|()| crate::seed::write(support, &stage, &key, &name).map(|_| ()))
+        .and_then(|()| crate::seed::write(support, &stage, &instance_id, &name).map(|_| ()))
         .and_then(|()| fs::rename(&stage, &dest).map_err(Into::into));
     if let Err(err) = staged {
         let _ = fs::remove_dir_all(&stage);
@@ -128,9 +129,10 @@ pub fn rename_machine(support: &Path, disk: &Path, name: &str) -> Result<Saved> 
         )
     })?;
     if !pause::is_paused(&dest.join(DISK)) {
+        let _ = ssh::ensure_for_support(support);
         let key = ensure_machine_key(&dest);
-        let slug = crate::seed::hostname_for(&name);
-        let _ = crate::seed::write(support, &dest, &format!("{key}-{slug}"), &name);
+        let instance_id = seed_instance_id(support, &key, &name);
+        let _ = crate::seed::write(support, &dest, &instance_id, &name);
     }
     Ok(saved(&dest))
 }
@@ -225,6 +227,58 @@ pub fn machine_key_for_disk(disk: &Path) -> Option<String> {
         return None;
     }
     Some(ensure_machine_key(dir))
+}
+
+/// Self-heal `machine-id`, host SSH keys, and `cidata.img` right before booting an unpaused disk.
+pub fn prepare_boot(disk: &Path) {
+    if !disk.is_file() || pause::is_paused(disk) {
+        return;
+    }
+    let _ = ensure_machine_id(disk);
+    let Some(dir) = disk.parent() else {
+        return;
+    };
+    let Some(support) = ssh::support_dir_for_disk(disk) else {
+        return;
+    };
+    let _ = ssh::ensure_for_support(&support);
+    if dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("machines")) {
+        if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
+            let key = ensure_machine_key(dir);
+            let instance_id = seed_instance_id(&support, &key, name);
+            if !crate::seed::ready(&support, dir, &instance_id, name) {
+                let _ = crate::seed::write(&support, dir, &instance_id, name);
+            }
+        }
+    } else if !dir.join(crate::seed::FILE).is_file() {
+        let _ = crate::seed::write(&support, dir, "snapshot", MACHINE);
+    }
+}
+
+fn seed_instance_id(support: &Path, key: &str, name: &str) -> String {
+    let slug = crate::seed::hostname_for(name);
+    let tag = ssh::authorized_key_tag(support);
+    format!("{key}-{slug}-{tag}")
+}
+
+fn unique_key_and_mac(support: &Path) -> (String, String) {
+    let mut used_keys = std::collections::HashSet::new();
+    let mut used_macs = std::collections::HashSet::new();
+    used_macs.insert(ssh::mac_string(&support.join(SNAPSHOT).join(DISK)));
+    for entry in list_machines(support) {
+        used_keys.insert(entry.key);
+        used_macs.insert(ssh::mac_string(Path::new(&entry.disk)));
+    }
+    for _ in 0..64 {
+        let key = random_code(16);
+        let mac = ssh::mac_from_seed(key.as_bytes());
+        if !used_keys.contains(&key) && !used_macs.contains(&mac) {
+            return (key, mac);
+        }
+    }
+    let key = random_code(16);
+    let mac = ssh::mac_from_seed(key.as_bytes());
+    (key, mac)
 }
 
 fn ensure_machine_key(dir: &Path) -> String {
@@ -720,6 +774,47 @@ mod tests {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()));
         assert!(folder_name(&suggested).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_boot_heals_seed_on_ssh_key_rotation_and_avoids_mac_collision() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vmm-prep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cache"))?;
+        fs::write(
+            dir.join("cache").join(preseed::EXAMPLE),
+            "#_preseed_V1\nd-i debian-installer/locale string en_US.UTF-8\n",
+        )?;
+        fs::create_dir_all(dir.join("ssh"))?;
+        fs::write(
+            dir.join("ssh").join("authorized_keys"),
+            b"ssh-ed25519 AAAAKEYONE\n",
+        )?;
+        let iso = dir.join("cache/debian.iso");
+        fs::write(&iso, b"iso")?;
+        let prepared = preseed::prepare(&iso, &dir)?.0;
+        mark_installed(&prepared.disk)?;
+        ssh::record_login(&dir.join("ssh"))?;
+        save(&dir)?;
+
+        let c1 = clone_machine(&dir, Some("one"))?;
+        let c2 = clone_machine(&dir, Some("two"))?;
+        assert_ne!(ssh::mac_string(&c1.disk), ssh::mac_string(&c2.disk));
+        let seed_before = fs::read(c1.dir.join(crate::seed::FILE))?;
+        assert!(seed_before.windows(10).any(|w| w == b"AAAAKEYONE"));
+
+        // Rotate authorized_keys: prepare_boot updates cidata.img with new key & bumped instance-id.
+        fs::write(
+            dir.join("ssh").join("authorized_keys"),
+            b"ssh-ed25519 AAAAKEYTWO\n",
+        )?;
+        prepare_boot(&c1.disk);
+        let seed_after = fs::read(c1.dir.join(crate::seed::FILE))?;
+        assert_ne!(seed_before, seed_after);
+        assert!(seed_after.windows(10).any(|w| w == b"AAAAKEYTWO"));
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 

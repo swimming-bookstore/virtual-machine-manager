@@ -59,9 +59,13 @@ enum Guest {
 
     /// A HID boot keyboard makes Keyboard configuration a critical question, so the installer does not get one.
     private static func machine(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachine {
+        let prepared = Worker.status(disk: disk, prepare: extra.isEmpty)
         let config = VZVirtualMachineConfiguration()
         let hardware = extra.isEmpty
-            ? GuestHardware.load(beside: disk)
+            ? GuestHardware.clamp(
+                cpuCount: prepared.cpu ?? GuestHardware.defaultCPU,
+                memoryGB: prepared.memoryGB ?? GuestHardware.defaultMemoryGB
+            )
             : (cpu: GuestHardware.defaultCPU, memoryGB: GuestHardware.defaultMemoryGB)
         config.cpuCount = hardware.cpu
         config.memorySize = UInt64(hardware.memoryGB) * 1024 * 1024 * 1024
@@ -86,13 +90,13 @@ enum Guest {
         config.graphicsDevices = [graphics]
         config.keyboards = extra.isEmpty && keyboard ? [VZUSBKeyboardConfiguration()] : []
         config.pointingDevices = pointer ? [VZUSBScreenCoordinatePointingDeviceConfiguration()] : []
-        config.networkDevices = [try network(disk: disk)]
+        config.networkDevices = [try network(disk: disk, macText: prepared.mac)]
         try config.validate()
         return VZVirtualMachine(configuration: config)
     }
 
-    private static func network(disk: URL) throws -> VZVirtioNetworkDeviceConfiguration {
-        guard let text = macString(for: disk), let mac = VZMACAddress(string: text) else {
+    private static func network(disk: URL, macText: String?) throws -> VZVirtioNetworkDeviceConfiguration {
+        guard let text = macText ?? macString(for: disk), let mac = VZMACAddress(string: text) else {
             throw CocoaError(
                 .fileReadUnknown,
                 userInfo: [NSLocalizedDescriptionKey: "Could not read MAC address for \(disk.path)."]
@@ -187,17 +191,21 @@ enum GuestSSH {
         Worker.ip(disk: disk)
     }
 
-    static func privateKey(beside disk: URL) -> URL {
-        disk.deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .appendingPathComponent("ssh/id_ed25519")
+    static func commandString(beside disk: URL, ip: String) -> String {
+        let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cmd = Worker.sshCommand(disk: disk, ip: cleanIP) {
+            return cmd
+        }
+        return "ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -- \(Guest.user)@\(cleanIP)"
     }
 
-    static func commandString(beside disk: URL, ip: String) -> String {
-        let key = privateKey(beside: disk).path.replacingOccurrences(of: "'", with: "'\\''")
-        let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "ssh -i '\(key)' -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \(Guest.user)@\(cleanIP)"
+    static func openTerminal(beside disk: URL, ip: String?) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let url = Worker.sshLauncher(disk: disk, ip: ip) else { return }
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 }
 

@@ -17,10 +17,9 @@
 //! configuration a critical question. The boot line is only `auto=true
 //! priority=critical`. The example answers the keymap, so debian.cfg does not
 //! repeat it.
-//! When the target has a Debian version and a GRUB config, late_command copies
-//! `/authorized_keys` from the text initrd into the debian account. pkgsel
-//! installs openssh-server, which enables sshd. The host treats the install as
-//! finished only after it can log in.
+//! `pkgsel` installs `openssh-server` and `cloud-init`, and the `NoCloud` seed
+//! (`cidata.img`) injects the host public key into the `debian` account on boot.
+//! The host treats the install as finished only after it can log in over SSH.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -1013,7 +1012,9 @@ pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> R
         short[..take].copy_from_slice(&clean[..take]);
         short[take] = b'~';
         short[take + 1] = b'0' + ((idx + 1).min(9) as u8);
-        let sum = short.iter().fold(0u8, |acc, &b| acc.rotate_right(1).wrapping_add(b));
+        let sum = short
+            .iter()
+            .fold(0u8, |acc, &b| acc.rotate_right(1).wrapping_add(b));
 
         let utf16: Vec<u16> = name.encode_utf16().collect();
         let slots = utf16.len().div_ceil(13).max(1);
@@ -1025,9 +1026,18 @@ pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> R
             disk[at] = (rev + 1) as u8 | if rev + 1 == slots { 0x40 } else { 0 };
             disk[at + 11] = 0x0f;
             disk[at + 13] = sum;
-            for (k, &off) in [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30].iter().enumerate() {
+            for (k, &off) in [1usize, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+                .iter()
+                .enumerate()
+            {
                 let pos = rev * 13 + k;
-                let ch = if pos < utf16.len() { utf16[pos] } else if pos == utf16.len() { 0 } else { 0xffff };
+                let ch = if pos < utf16.len() {
+                    utf16[pos]
+                } else if pos == utf16.len() {
+                    0
+                } else {
+                    0xffff
+                };
                 put_u16(&mut disk[at + off..], ch);
             }
             slot_idx += 1;
@@ -1035,7 +1045,10 @@ pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> R
         let at = root + slot_idx * 32;
         disk[at..at + 11].copy_from_slice(&short);
         disk[at + 11] = 0x20;
-        put_u16(&mut disk[at + 26..], if body.is_empty() { 0 } else { cluster });
+        put_u16(
+            &mut disk[at + 26..],
+            if body.is_empty() { 0 } else { cluster },
+        );
         put_u32(&mut disk[at + 28..], body.len() as u32);
         slot_idx += 1;
 
@@ -1107,7 +1120,8 @@ mod tests {
         assert!(!answers.contains("tasksel/desktop"));
         assert!(!answers.contains("task-xfce-desktop"));
         assert!(!answers.contains("debian-installer/locale"));
-        assert!(answers.contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
+        assert!(answers
+            .contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
         assert!(answers.contains("cloud-init cloud-init/datasources multiselect NoCloud, None"));
         assert!(!answers.contains("apt-install"));
         assert!(!answers.contains("systemctl enable ssh"));

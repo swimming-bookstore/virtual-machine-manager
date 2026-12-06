@@ -6,15 +6,15 @@ import CoreImage
 import IOSurface
 import Virtualization
 
-/// Constant-identity observable wrapper so `Install` and `GuestView` never swap `@ObservedObject` references in place.
+/// Constant-identity observable wrapper so SwiftUI views never swap `@ObservedObject` references in place.
 /// Forwards session updates over a bounded `AsyncStream` channel with zero lock re-entrancy.
-final class GuestSlot: ObservableObject {
-    private(set) var session: GuestSession
+final class ObjectSlot<Session: ObservableObject>: ObservableObject where Session.ObjectWillChangePublisher == ObservableObjectPublisher {
+    private(set) var session: Session
     private let channel: AsyncStream<Void>.Continuation
     private var reader: Task<Void, Never>?
     private var sub: AnyCancellable?
 
-    init(_ initial: GuestSession = GuestSession()) {
+    init(_ initial: Session) {
         self.session = initial
         let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.channel = continuation
@@ -32,8 +32,8 @@ final class GuestSlot: ObservableObject {
         reader?.cancel()
     }
 
-    func select(_ next: GuestSession) {
-        guard session !== next else { return }
+    func select(_ next: Session) {
+        guard (session as AnyObject) !== (next as AnyObject) else { return }
         sub?.cancel()
         sub = nil
         let previous = session
@@ -43,12 +43,23 @@ final class GuestSlot: ObservableObject {
         _ = previous
     }
 
-    private func watch(_ target: GuestSession) {
+    private func watch(_ target: Session) {
         let channel = self.channel
         sub = target.objectWillChange.sink { _ in
             channel.yield(())
         }
     }
+}
+
+typealias GuestSlot = ObjectSlot<GuestSession>
+typealias ShellSlot = ObjectSlot<ShellSession>
+
+extension ObjectSlot where Session == GuestSession {
+    convenience init() { self.init(GuestSession()) }
+}
+
+extension ObjectSlot where Session == ShellSession {
+    convenience init() { self.init(ShellSession()) }
 }
 
 /// Cloned virtual machine view and toolbar (library detail pane or dedicated guest window).
@@ -133,7 +144,8 @@ struct Install: View {
                                 disk: disk,
                                 running: !guest.stopped,
                                 paused: guest.paused || guest.pausing,
-                                ip: isGuestRunning ? guest.ip : nil
+                                ip: isGuestRunning ? guest.ip : nil,
+                                shellSlot: shellSlot
                             )
                             .id("settings")
                         }
@@ -221,7 +233,7 @@ struct Install: View {
     @ToolbarContentBuilder
     private var windowedToolbar: some ToolbarContent {
         if isGuestRunning {
-            ToolbarItem(placement: .automatic) {
+            ToolbarItemGroup(placement: .automatic) {
                 if let ip = guest.ip, !ip.isEmpty {
                     Button {
                         NSPasteboard.general.clearContents()
@@ -243,6 +255,13 @@ struct Install: View {
                         }
                     }
                     .help("Copy IP address")
+
+                    Button {
+                        GuestSSH.openTerminal(beside: URL(fileURLWithPath: disk), ip: ip)
+                    } label: {
+                        Image(systemName: "apple.terminal")
+                    }
+                    .help("Open SSH session in Terminal.app")
                 } else {
                     Text("Waiting for IP…")
                         .font(.callout)
@@ -325,13 +344,14 @@ struct Install: View {
     }
 }
 
-/// CPU, memory, and disk settings below the guest display in the main library window.
+/// Hardware, storage, and SSH connectivity settings below the shell in the main library window.
 private struct MachineSettings: View {
     let disk: String
     var running: Bool
     var paused: Bool
     var ip: String? = nil
-    @State private var copiedIP = false
+    @ObservedObject var shellSlot: ShellSlot
+
     @State private var cpu = GuestHardware.defaultCPU
     @State private var memory = GuestHardware.defaultMemoryGB
     @State private var error: String?
@@ -351,19 +371,129 @@ private struct MachineSettings: View {
     @State private var ignoreSlider = false
     @State private var readEpoch = 0
     @State private var settleReads = 0
+    @State private var macAddress: String?
+    @State private var leasedIP: String?
+    @State private var sshCommandText: String?
+    @State private var copiedIP = false
+    @State private var copiedSSH = false
     @State private var diskWatch = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var maxCPU: Int { max(1, VZVirtualMachineConfiguration.maximumAllowedCPUCount) }
     private var maxMemory: Int { max(1, Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize / (1024 * 1024 * 1024))) }
 
+    private var effectiveIP: String? {
+        guard running && !paused else { return nil }
+        if let ip, !ip.isEmpty { return ip }
+        if let shellIP = shellSlot.session.ip, !shellIP.isEmpty { return shellIP }
+        return leasedIP
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Settings").font(.title3.weight(.semibold))
-            ipRow
-            row("CPU", cpu, 1...maxCPU, cpu == 1 ? "core" : "cores", set: { cpu = $0 }, commit: store)
-            row("Memory", memory, 1...maxMemory, "GB", set: { memory = $0 }, commit: store)
-            diskRow
-            if let error { Text(error).font(.callout).foregroundStyle(.red) }
+        VStack(alignment: .leading, spacing: 20) {
+            settingsCard(title: "Settings") {
+                VStack(alignment: .leading, spacing: 18) {
+                    row(
+                        icon: "cpu",
+                        title: "CPU",
+                        value: cpu,
+                        range: 1...maxCPU,
+                        unit: cpu == 1 ? "core" : "cores",
+                        set: { cpu = $0 },
+                        commit: store
+                    )
+                    Divider()
+                    row(
+                        icon: "memorychip",
+                        title: "Memory",
+                        value: memory,
+                        range: 1...maxMemory,
+                        unit: "GB",
+                        set: { memory = $0 },
+                        commit: store
+                    )
+                    Divider()
+                    diskRow
+                }
+            }
+
+            if let error {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+                .padding(.horizontal, 4)
+            }
+
+            settingsCard(title: "Details") {
+                VStack(alignment: .leading, spacing: 14) {
+                    infoRow(icon: "network", label: "IPv4 Address") {
+                        if let ip = effectiveIP {
+                            HStack(spacing: 8) {
+                                Text(ip)
+                                    .font(.system(.body, design: .monospaced))
+                                    .textSelection(.enabled)
+                                Button(copiedIP ? "Copied" : "Copy") {
+                                    copyToClipboard(ip)
+                                    copiedIP = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedIP = false }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        } else {
+                            Text(running && !paused ? "Waiting for DHCP lease…" : "Assigned when running")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Divider()
+
+                    infoRow(icon: "personalhotspot", label: "MAC Address") {
+                        Text(macAddress ?? "—")
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+
+                    Divider()
+
+                    infoRow(icon: "terminal", label: "External SSH") {
+                        if let ip = effectiveIP {
+                            HStack(spacing: 8) {
+                                Text("\(Guest.user)@\(ip)")
+                                    .font(.system(.callout, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Button(copiedSSH ? "Copied Command" : "Copy SSH Command") {
+                                    let cmd = (ip == leasedIP ? sshCommandText : nil)
+                                        ?? GuestSSH.commandString(beside: URL(fileURLWithPath: disk), ip: ip)
+                                    copyToClipboard(cmd)
+                                    copiedSSH = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedSSH = false }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        } else {
+                            Text("Start virtual machine to copy ready-to-run ssh command")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Divider()
+
+                    infoRow(icon: "folder", label: "Disk Image") {
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: disk)])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
         }
         .padding(WindowMetrics.pagePad)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -371,6 +501,7 @@ private struct MachineSettings: View {
         .onAppear { load() }
         .onChange(of: disk) { _, _ in
             copiedIP = false
+            copiedSSH = false
             load()
         }
         .onChange(of: running) { _, isRunning in
@@ -378,6 +509,7 @@ private struct MachineSettings: View {
                 settleReads = 0
                 refreshEnds()
             } else {
+                leasedIP = nil
                 settleReads = 2
                 load(keepError: true)
             }
@@ -396,49 +528,58 @@ private struct MachineSettings: View {
     private var diskLower: Int { max(8, minDiskGB) }
     private var diskUpper: Int { max(diskLower, maxDiskGB) }
 
-    private var ipRow: some View {
-        HStack(spacing: 6) {
-            Text("IP Address")
-            Spacer()
-            if running && !paused {
-                if let ip, !ip.isEmpty {
-                    Text(ip)
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .textSelection(.enabled)
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(ip, forType: .string)
-                        copiedIP = true
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                            copiedIP = false
-                        }
-                    } label: {
-                        Image(systemName: copiedIP ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(copiedIP ? .green : .secondary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy IP address")
-                } else {
-                    Text("Waiting for IP…")
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                Text(paused ? "Paused" : "Stopped")
-                    .foregroundStyle(.secondary)
-            }
+    private func settingsCard<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.title3.weight(.semibold))
+            content()
+                .padding(16)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                        )
+                )
         }
     }
 
+    private func infoRow<Trailing: View>(
+        icon: String,
+        label: String,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .frame(width: 18)
+                .foregroundStyle(.secondary)
+            Text(label)
+                .font(.body)
+            Spacer()
+            trailing()
+        }
+    }
+
+    private func copyToClipboard(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+    }
+
     private var diskRow: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Disk")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "internaldrive")
+                    .frame(width: 18)
+                    .foregroundStyle(.secondary)
+                Text("Storage")
                 Spacer()
                 TextField("GB", text: $typedGB)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 64)
+                    .frame(width: 68)
                     .multilineTextAlignment(.trailing)
                     .monospacedDigit()
                     .disabled(locked || resizing)
@@ -446,26 +587,35 @@ private struct MachineSettings: View {
                     .onSubmit { commitTyped() }
                 Text("GB").foregroundStyle(.secondary)
             }
-            Slider(
-                value: Binding(
-                    get: { min(max(sliderGB, Double(diskLower)), Double(diskUpper)) },
-                    set: { sliderGB = $0 }
-                ),
-                in: Double(diskLower)...Double(diskUpper)
-            ) { editing in
-                if editing {
-                    draggingDisk = true
-                    dragStartGB = sliderGB
-                } else {
-                    draggingDisk = false
-                    let gb = Self.whole(sliderGB, from: diskLower, through: diskUpper)
-                    if gb != Self.whole(dragStartGB, from: diskLower, through: diskUpper) {
-                        if !sizeField { typedGB = "\(gb)" }
-                        resize(gb)
+            ClampedSlider(
+                value: $sliderGB,
+                trackRange: 0...Double(diskUpper),
+                allowedRange: Double(diskLower)...Double(diskUpper),
+                onEditingChanged: { editing in
+                    if editing {
+                        draggingDisk = true
+                        dragStartGB = sliderGB
+                    } else {
+                        draggingDisk = false
+                        let gb = Self.whole(sliderGB, from: diskLower, through: diskUpper)
+                        if gb != Self.whole(dragStartGB, from: diskLower, through: diskUpper) {
+                            if !sizeField { typedGB = "\(gb)" }
+                            resize(gb)
+                        }
                     }
                 }
-            }
+            )
             .disabled(locked || resizing)
+            StorageScaleLayout(minimum: diskLower, maximum: diskUpper) {
+                if diskLower > 0 && diskLower < diskUpper {
+                    Text("\(diskLower)")
+                }
+                Text("\(diskUpper)")
+            }
+            .frame(maxWidth: .infinity)
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
         }
         .onChange(of: sizeField) { _, focused in
             if focused {
@@ -481,19 +631,33 @@ private struct MachineSettings: View {
                 ignoreSlider = false
                 return
             }
-            guard !draggingDisk else { return }
             let gb = Self.whole(value, from: diskLower, through: diskUpper)
             if !sizeField { typedGB = "\(gb)" }
+            guard !draggingDisk else { return }
             resize(gb)
         }
     }
 
-    private func row(_ title: String, _ value: Int, _ range: ClosedRange<Int>, _ unit: String, set: @escaping (Int) -> Void, commit: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+    private func row(
+        icon: String,
+        title: String,
+        value: Int,
+        range: ClosedRange<Int>,
+        unit: String,
+        set: @escaping (Int) -> Void,
+        commit: @escaping () -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .frame(width: 18)
+                    .foregroundStyle(.secondary)
                 Text(title)
                 Spacer()
-                Text("\(value) \(unit)").foregroundStyle(.secondary).monospacedDigit()
+                Text("\(value) \(unit)")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
             }
             Slider(
                 value: Binding(
@@ -507,6 +671,14 @@ private struct MachineSettings: View {
                 }
             )
             .disabled(locked)
+            HStack {
+                Text("\(range.lowerBound) \(range.lowerBound == 1 && unit == "cores" ? "core" : unit)")
+                Spacer()
+                Text("\(range.upperBound) \(unit)")
+            }
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+            .monospacedDigit()
         }
     }
 
@@ -516,15 +688,21 @@ private struct MachineSettings: View {
         let epoch = readEpoch
         let path = disk
         DispatchQueue.global(qos: .userInitiated).async {
-            let hardware = GuestHardware.load(beside: URL(fileURLWithPath: path))
-            let size = Worker.diskSize(disk: URL(fileURLWithPath: path))
+            let status = Worker.status(disk: URL(fileURLWithPath: path))
+            let hardware = GuestHardware.clamp(
+                cpuCount: status.cpu ?? GuestHardware.defaultCPU,
+                memoryGB: status.memoryGB ?? GuestHardware.defaultMemoryGB
+            )
             DispatchQueue.main.async {
                 guard epoch == readEpoch, path == disk, !resizing, !draggingDisk else { return }
                 cpu = hardware.cpu
                 memory = hardware.memoryGB
                 savedCPU = cpu
                 savedMemory = memory
-                apply(size)
+                macAddress = status.mac
+                leasedIP = status.ip
+                sshCommandText = status.sshCommand
+                apply(status.diskBounds)
             }
         }
     }
@@ -535,10 +713,13 @@ private struct MachineSettings: View {
         let epoch = readEpoch
         let path = disk
         DispatchQueue.global(qos: .utility).async {
-            let size = Worker.diskSize(disk: URL(fileURLWithPath: path))
+            let status = Worker.status(disk: URL(fileURLWithPath: path))
             DispatchQueue.main.async {
                 guard epoch == readEpoch, path == disk, running, !resizing, !draggingDisk else { return }
-                applyEnds(size)
+                macAddress = status.mac
+                leasedIP = status.ip
+                sshCommandText = status.sshCommand
+                applyEnds(status.diskBounds)
             }
         }
     }
@@ -622,6 +803,166 @@ private struct MachineSettings: View {
                 }
             }
         }
+    }
+}
+
+/// Native macOS slider whose track spans `trackRange` (e.g. starting at 0) while preventing the knob from moving outside `allowedRange`.
+private struct ClampedSlider: NSViewRepresentable {
+    @Binding var value: Double
+    let trackRange: ClosedRange<Double>
+    let allowedRange: ClosedRange<Double>
+    var onEditingChanged: (Bool) -> Void = { _ in }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSSlider {
+        let slider = NSSlider(
+            value: clamped(value),
+            minValue: trackRange.lowerBound,
+            maxValue: max(trackRange.lowerBound, trackRange.upperBound),
+            target: context.coordinator,
+            action: #selector(Coordinator.changed(_:))
+        )
+        slider.isContinuous = true
+        slider.isEnabled = context.environment.isEnabled
+        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        slider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return slider
+    }
+
+    func updateNSView(_ nsView: NSSlider, context: Context) {
+        context.coordinator.parent = self
+        let maxTrack = max(trackRange.lowerBound, trackRange.upperBound)
+        if nsView.minValue != trackRange.lowerBound {
+            nsView.minValue = trackRange.lowerBound
+        }
+        if nsView.maxValue != maxTrack {
+            nsView.maxValue = maxTrack
+        }
+        let target = clamped(value)
+        if !context.coordinator.isDragging && nsView.doubleValue != target {
+            nsView.doubleValue = target
+        }
+        nsView.isEnabled = context.environment.isEnabled
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSSlider, context: Context) -> CGSize? {
+        let fitting = nsView.fittingSize
+        return CGSize(width: proposal.width ?? fitting.width, height: fitting.height)
+    }
+
+    private func clamped(_ raw: Double) -> Double {
+        min(max(raw, allowedRange.lowerBound), allowedRange.upperBound)
+    }
+
+    final class Coordinator: NSObject {
+        var parent: ClampedSlider
+        var isDragging = false
+
+        init(_ parent: ClampedSlider) {
+            self.parent = parent
+        }
+
+        @objc func changed(_ sender: NSSlider) {
+            let target = parent.clamped(sender.doubleValue)
+            if sender.doubleValue != target {
+                sender.doubleValue = target
+            }
+            switch NSApp.currentEvent?.type {
+            case .leftMouseDown, .leftMouseDragged:
+                if !isDragging {
+                    isDragging = true
+                    parent.onEditingChanged(true)
+                }
+                parent.value = target
+            case .leftMouseUp:
+                parent.value = target
+                if isDragging {
+                    isDragging = false
+                    parent.onEditingChanged(false)
+                }
+            default:
+                parent.value = target
+            }
+        }
+    }
+}
+
+/// Places the storage slider's minimum and maximum numbers along a 0-based track width,
+/// positioning the minimum value at its proportional track location without clipping or overlapping the maximum.
+struct StorageScaleLayout: Layout {
+    let minimum: Int
+    let maximum: Int
+
+    static let knobInset: CGFloat = 10
+    static let minGap: CGFloat = 6
+
+    static func minimumCenterX(
+        width: CGFloat,
+        minimum: Int,
+        maximum: Int,
+        minWidth: CGFloat,
+        maxWidth: CGFloat
+    ) -> CGFloat {
+        let fraction = maximum > 0 ? min(max(Double(minimum) / Double(maximum), 0), 1) : 0
+        let trackWidth = max(0, width - 2 * knobInset)
+        let idealCenter = knobInset + CGFloat(fraction) * trackWidth
+        let minCenter = minWidth / 2
+        let maxCenter = width - maxWidth - minGap - minWidth / 2
+        if minCenter <= maxCenter {
+            return min(max(idealCenter, minCenter), maxCenter)
+        }
+        return width / 2
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let height = sizes.map(\.height).max() ?? 0
+        let naturalWidth = sizes.reduce(0) { $0 + $1.width } + Self.minGap * CGFloat(max(0, sizes.count - 1))
+        let width: CGFloat
+        if let proposed = proposal.width, proposed.isFinite {
+            width = proposed
+        } else {
+            width = naturalWidth
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty else { return }
+        if subviews.count == 1 {
+            let maxSize = subviews[0].sizeThatFits(.unspecified)
+            subviews[0].place(
+                at: CGPoint(x: bounds.maxX, y: bounds.midY),
+                anchor: .trailing,
+                proposal: ProposedViewSize(maxSize)
+            )
+            return
+        }
+        guard subviews.count == 2 else { return }
+
+        let minSize = subviews[0].sizeThatFits(.unspecified)
+        let maxSize = subviews[1].sizeThatFits(.unspecified)
+
+        let centerX = bounds.minX + Self.minimumCenterX(
+            width: bounds.width,
+            minimum: minimum,
+            maximum: maximum,
+            minWidth: minSize.width,
+            maxWidth: maxSize.width
+        )
+        subviews[0].place(
+            at: CGPoint(x: centerX, y: bounds.midY),
+            anchor: .center,
+            proposal: ProposedViewSize(minSize)
+        )
+        subviews[1].place(
+            at: CGPoint(x: bounds.maxX, y: bounds.midY),
+            anchor: .trailing,
+            proposal: ProposedViewSize(maxSize)
+        )
     }
 }
 
@@ -933,6 +1274,7 @@ final class GuestSession: ObservableObject {
     @Published private(set) var sshReady = false
 
     weak var activePane: GuestPane?
+    var onStopOrPause: (() -> Void)?
     private let callbacks = MachineDelegate()
     private var generation = 0
     private(set) var machine: VZVirtualMachine?
@@ -940,6 +1282,7 @@ final class GuestSession: ObservableObject {
     private var started = false
     private var loadedPreviewPath: String?
     private var ipTimer: Timer?
+    private var ipTimerInterval: TimeInterval = 0
     private var ipProbeInFlight = false
     private var ipEpoch = 0
     private var restoredNetRetryPolls = 0
@@ -1063,6 +1406,7 @@ final class GuestSession: ObservableObject {
         guard !stopped, !paused, !pausing, let vm = machine, let disk = diskURL else { return }
         pausing = true
         stopIPMonitoring()
+        onStopOrPause?()
         headline = "Pausing Debian."
         let token = generation
         let earlier = currentPane?.screen.snapshot()
@@ -1097,6 +1441,7 @@ final class GuestSession: ObservableObject {
         let wasPausing = pausing
         stopped = true
         stopIPMonitoring()
+        onStopOrPause?()
         headline = "Debian stopped. The guest disk is the installed system."
         let running = machine
         dropMachine()
@@ -1123,6 +1468,7 @@ final class GuestSession: ObservableObject {
         stopped = true
         pausing = false
         stopIPMonitoring()
+        onStopOrPause?()
         let running = machine
         dropMachine()
         running?.stop { _ in }
@@ -1135,6 +1481,7 @@ final class GuestSession: ObservableObject {
         loadedPreviewPath = nil
         pausePreview = nil
         stopIPMonitoring()
+        onStopOrPause?()
         dropMachine()
         if let message, error == nil {
             fail(message)
@@ -1456,18 +1803,27 @@ final class GuestSession: ObservableObject {
                 rebindNetworkAttachment(generation)
             }
         }
+        if ipTimer != nil, !stopped, !paused, !pausing {
+            scheduleIPTimer(interval: resolved.sshReady ? 10.0 : 2.0)
+        }
+    }
+
+    private func scheduleIPTimer(interval: TimeInterval) {
+        if ipTimer != nil, ipTimerInterval == interval { return }
+        ipTimer?.invalidate()
+        ipTimerInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.refreshIP()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        ipTimer = timer
     }
 
     private func startIPMonitoring() {
         ipEpoch += 1
         ipProbeInFlight = false
-        ipTimer?.invalidate()
+        scheduleIPTimer(interval: 2.0)
         refreshIP()
-        let timer = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.refreshIP()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        ipTimer = timer
     }
 
     private func stopIPMonitoring(clear: Bool = true) {
@@ -1475,6 +1831,7 @@ final class GuestSession: ObservableObject {
         ipProbeInFlight = false
         ipTimer?.invalidate()
         ipTimer = nil
+        ipTimerInterval = 0
         if clear {
             if ip != nil { ip = nil }
             if sshReady { sshReady = false }

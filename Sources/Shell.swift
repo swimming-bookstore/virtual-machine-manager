@@ -27,6 +27,7 @@ struct TermCell: Equatable {
     var fg: TermColor = .defaultFG
     var bg: TermColor = .defaultBG
     var style: TermStyle = []
+    var isContinuation = false
 
     static let blank = TermCell()
 }
@@ -60,8 +61,10 @@ final class TerminalBuffer {
     private(set) var inAltScreen = false
     private(set) var windowTitle = ""
     private(set) var renderRevision: UInt64 = 0
+    var onReply: ((String) -> Void)?
 
     private var autoWrap = true
+    private var originMode = false
     private var wrapPending = false
     private var scrollTop = 0
     private var scrollBottom: Int
@@ -149,7 +152,7 @@ final class TerminalBuffer {
             let c0 = lineIdx == lo.line ? max(0, min(lo.col, cells.count)) : 0
             let c1 = lineIdx == hi.line ? max(0, min(hi.col, cells.count)) : cells.count
             if c0 <= c1, c0 < cells.count {
-                let slice = String(cells[c0..<min(c1, cells.count)].map(\.ch))
+                let slice = String(cells[c0..<min(c1, cells.count)].compactMap { $0.isContinuation ? nil : $0.ch })
                 pieces.append(lineIdx == hi.line ? slice : slice.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression))
             } else {
                 pieces.append("")
@@ -160,10 +163,10 @@ final class TerminalBuffer {
 
     private static func trimmedLine(_ cells: [TermCell]) -> String {
         var end = cells.count
-        while end > 0, cells[end - 1].ch == " " {
+        while end > 0, cells[end - 1].ch == " " && !cells[end - 1].isContinuation {
             end -= 1
         }
-        return end == 0 ? "" : String(cells[0..<end].map(\.ch))
+        return end == 0 ? "" : String(cells[0..<end].compactMap { $0.isContinuation ? nil : $0.ch })
     }
 
     func clearScrollbackAndScreen() {
@@ -187,6 +190,7 @@ final class TerminalBuffer {
         applicationCursorKeys = false
         bracketedPaste = false
         autoWrap = true
+        originMode = false
         wrapPending = false
         scrollTop = 0
         scrollBottom = rows - 1
@@ -330,8 +334,11 @@ final class TerminalBuffer {
 
         switch state {
         case .ground:
+            if v == 0x7F {
+                return
+            }
             if v >= 0x20 {
-                putChar(Character(scalar))
+                putScalar(scalar)
             }
         case .escape:
             switch scalar {
@@ -414,24 +421,113 @@ final class TerminalBuffer {
         }
     }
 
-    private func putChar(_ raw: Character) {
-        let mapped = ((useG1 ? g1Graphics : g0Graphics) ? Self.decGraphics(raw) : raw)
+    private func clearDamagedWideCell(row: Int, col: Int) {
+        guard row >= 0, row < rows, col >= 0, col < cols else { return }
+        if grid[row][col].isContinuation {
+            grid[row][col] = blankCell()
+            if col > 0 {
+                grid[row][col - 1] = blankCell()
+            }
+        } else if col + 1 < cols, grid[row][col + 1].isContinuation {
+            grid[row][col + 1] = blankCell()
+        }
+    }
+
+    private func putScalar(_ scalar: UnicodeScalar) {
+        let graphicsActive = useG1 ? g1Graphics : g0Graphics
+        if !graphicsActive && Self.isZeroWidth(scalar) {
+            let targetCol: Int? = wrapPending
+                ? (cols > 0 ? cols - 1 : nil)
+                : (cursorCol > 0 ? cursorCol - 1 : nil)
+            if var col = targetCol, col >= 0, col < cols {
+                if grid[cursorRow][col].isContinuation, col > 0 {
+                    col -= 1
+                }
+                var combined = String(grid[cursorRow][col].ch)
+                combined.unicodeScalars.append(scalar)
+                if let ch = combined.first {
+                    grid[cursorRow][col].ch = ch
+                }
+            }
+            return
+        }
+
+        let raw = Character(scalar)
+        let mapped = graphicsActive ? Self.decGraphics(raw) : raw
+        let wide = !graphicsActive && Self.isWide(scalar) && cols >= 2
+
         if wrapPending {
             wrapPending = false
             cursorCol = 0
             lineFeed()
         }
+        if wide && cursorCol + 1 >= cols {
+            clearDamagedWideCell(row: cursorRow, col: cursorCol)
+            grid[cursorRow][cursorCol] = blankCell()
+            if autoWrap {
+                cursorCol = 0
+                lineFeed()
+            } else {
+                return
+            }
+        }
+
+        clearDamagedWideCell(row: cursorRow, col: cursorCol)
         grid[cursorRow][cursorCol] = TermCell(
             ch: mapped,
             fg: curFG,
             bg: curBG,
             style: curStyle
         )
-        if cursorCol + 1 < cols {
+        if wide {
+            clearDamagedWideCell(row: cursorRow, col: cursorCol + 1)
+            grid[cursorRow][cursorCol + 1] = TermCell(
+                ch: " ",
+                fg: curFG,
+                bg: curBG,
+                style: curStyle,
+                isContinuation: true
+            )
+            if cursorCol + 2 < cols {
+                cursorCol += 2
+            } else if autoWrap {
+                cursorCol = cols - 1
+                wrapPending = true
+            }
+        } else if cursorCol + 1 < cols {
             cursorCol += 1
         } else if autoWrap {
             wrapPending = true
         }
+    }
+
+    private static func isZeroWidth(_ s: UnicodeScalar) -> Bool {
+        let v = s.value
+        return (0x0300...0x036F).contains(v)
+            || (0x1AB0...0x1AFF).contains(v)
+            || (0x1DC0...0x1DFF).contains(v)
+            || (0x20D0...0x20FF).contains(v)
+            || v == 0x200B || v == 0x200C || v == 0x200D
+            || (0xFE00...0xFE0F).contains(v)
+            || (0xFE20...0xFE2F).contains(v)
+            || (0xE0100...0xE01EF).contains(v)
+    }
+
+    private static func isWide(_ s: UnicodeScalar) -> Bool {
+        let v = s.value
+        return (0x1100...0x115F).contains(v)
+            || (0x2E80...0x303E).contains(v)
+            || (0x3041...0x33BF).contains(v)
+            || (0x3400...0x4DBF).contains(v)
+            || (0x4E00...0xA4CF).contains(v)
+            || (0xAC00...0xD7A3).contains(v)
+            || (0xF900...0xFAFF).contains(v)
+            || (0xFE10...0xFE19).contains(v)
+            || (0xFE30...0xFE6F).contains(v)
+            || (0xFF01...0xFF60).contains(v)
+            || (0xFFE0...0xFFE6).contains(v)
+            || (0x1F300...0x1FAFF).contains(v)
+            || (0x20000...0x3FFFD).contains(v)
     }
 
     private static func decGraphics(_ ch: Character) -> Character {
@@ -530,6 +626,7 @@ final class TerminalBuffer {
         saveCursor()
         primaryBackup = grid
         inAltScreen = true
+        originMode = false
         scrollTop = 0
         scrollBottom = rows - 1
         if clear {
@@ -547,6 +644,7 @@ final class TerminalBuffer {
             primaryBackup = nil
         }
         inAltScreen = false
+        originMode = false
         scrollTop = 0
         scrollBottom = rows - 1
         restoreCursor()
@@ -562,14 +660,30 @@ final class TerminalBuffer {
     }
 
     private func parseNums() -> [Int] {
-        let cleaned = csiParams.replacingOccurrences(of: ":", with: ";")
-        if cleaned.isEmpty { return [] }
-        return cleaned.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
+        if csiParams.isEmpty { return [] }
+        return csiParams.split(separator: ";", omittingEmptySubsequences: false).map { part in
+            let head = part.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            return Int(head) ?? 0
+        }
+    }
+
+    private func parseSGRGroups() -> [[Int]] {
+        if csiParams.isEmpty { return [[0]] }
+        return csiParams.split(separator: ";", omittingEmptySubsequences: false).map { group in
+            group.split(separator: ":", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
+        }
     }
 
     private func dispatchCSI(final: Character) {
         let nums = parseNums()
         let p0 = nums.first ?? 0
+
+        if csiPrivate == ">" {
+            if final == "c" && (nums.isEmpty || p0 == 0) {
+                onReply?("\u{1b}[>0;10;1c")
+            }
+            return
+        }
 
         if csiPrivate == "?" {
             let enable = (final == "h")
@@ -578,13 +692,16 @@ final class TerminalBuffer {
                 switch mode {
                 case 1:
                     applicationCursorKeys = enable
+                case 6:
+                    originMode = enable
+                    wrapPending = false
+                    cursorRow = originMode ? scrollTop : 0
+                    cursorCol = 0
                 case 7:
                     autoWrap = enable
                 case 25:
                     cursorVisible = enable
-                case 47, 1047:
-                    if enable { enterAltScreen(clear: true) } else { leaveAltScreen() }
-                case 1049:
+                case 47, 1047, 1049:
                     if enable { enterAltScreen(clear: true) } else { leaveAltScreen() }
                 case 2004:
                     bracketedPaste = enable
@@ -629,9 +746,11 @@ final class TerminalBuffer {
             cursorRow = min(rows - 1, max(0, max(1, p0) - 1))
         case "H", "f": // CUP
             wrapPending = false
-            let r = max(1, nums.count >= 1 ? nums[0] : 1) - 1
+            let rRel = max(1, nums.count >= 1 ? nums[0] : 1) - 1
             let c = max(1, nums.count >= 2 ? nums[1] : 1) - 1
-            cursorRow = min(rows - 1, max(0, r))
+            let rBase = originMode ? scrollTop : 0
+            let rLimit = originMode ? scrollBottom : rows - 1
+            cursorRow = min(rLimit, max(rBase, rBase + rRel))
             cursorCol = min(cols - 1, max(0, c))
         case "J": // ED
             wrapPending = false
@@ -725,23 +844,35 @@ final class TerminalBuffer {
                 scrollTop = 0
                 scrollBottom = rows - 1
             }
-            cursorRow = 0
+            cursorRow = originMode ? scrollTop : 0
             cursorCol = 0
+        case "c": // DA1
+            if nums.isEmpty || p0 == 0 {
+                onReply?("\u{1b}[?62;22c")
+            }
+        case "n": // DSR
+            if p0 == 5 {
+                onReply?("\u{1b}[0n")
+            } else if p0 == 6 {
+                let repRow = (originMode ? max(0, cursorRow - scrollTop) : cursorRow) + 1
+                onReply?("\u{1b}[\(repRow);\(cursorCol + 1)R")
+            }
         case "s":
             saveCursor()
         case "u":
             restoreCursor()
         case "m": // SGR
-            applySGR(nums.isEmpty ? [0] : nums)
+            applySGR(parseSGRGroups())
         default:
             break
         }
     }
 
-    private func applySGR(_ codes: [Int]) {
+    private func applySGR(_ groups: [[Int]]) {
         var i = 0
-        while i < codes.count {
-            let code = codes[i]
+        while i < groups.count {
+            let group = groups[i]
+            let code = group.first ?? 0
             switch code {
             case 0:
                 curFG = .defaultFG
@@ -756,7 +887,11 @@ final class TerminalBuffer {
             case 3:
                 curStyle.insert(.italic)
             case 4:
-                curStyle.insert(.underline)
+                if group.count >= 2 && group[1] == 0 {
+                    curStyle.remove(.underline)
+                } else {
+                    curStyle.insert(.underline)
+                }
             case 7:
                 curStyle.insert(.inverse)
             case 8:
@@ -785,14 +920,23 @@ final class TerminalBuffer {
                 curBG = .ansi(UInt8(code - 100 + 8))
             case 38, 48:
                 let isFG = (code == 38)
-                if i + 2 < codes.count, codes[i + 1] == 5 {
-                    let idx = UInt8(clamping: codes[i + 2])
+                if group.count >= 3, group[1] == 5 {
+                    let idx = UInt8(clamping: group[2])
+                    if isFG { curFG = .ansi(idx) } else { curBG = .ansi(idx) }
+                } else if group.count == 5, group[1] == 2 {
+                    let color = TermColor.rgb(UInt8(clamping: group[2]), UInt8(clamping: group[3]), UInt8(clamping: group[4]))
+                    if isFG { curFG = color } else { curBG = color }
+                } else if group.count >= 6, group[1] == 2 {
+                    let color = TermColor.rgb(UInt8(clamping: group[3]), UInt8(clamping: group[4]), UInt8(clamping: group[5]))
+                    if isFG { curFG = color } else { curBG = color }
+                } else if i + 2 < groups.count, groups[i + 1].first == 5 {
+                    let idx = UInt8(clamping: groups[i + 2].first ?? 0)
                     if isFG { curFG = .ansi(idx) } else { curBG = .ansi(idx) }
                     i += 2
-                } else if i + 4 < codes.count, codes[i + 1] == 2 {
-                    let r = UInt8(clamping: codes[i + 2])
-                    let g = UInt8(clamping: codes[i + 3])
-                    let b = UInt8(clamping: codes[i + 4])
+                } else if i + 4 < groups.count, groups[i + 1].first == 2 {
+                    let r = UInt8(clamping: groups[i + 2].first ?? 0)
+                    let g = UInt8(clamping: groups[i + 3].first ?? 0)
+                    let b = UInt8(clamping: groups[i + 4].first ?? 0)
                     if isFG { curFG = .rgb(r, g, b) } else { curBG = .rgb(r, g, b) }
                     i += 4
                 }
@@ -804,51 +948,7 @@ final class TerminalBuffer {
     }
 }
 
-// MARK: - Persistent Per-Machine SSH Shell Session & Slot
-
-/// Constant-identity observable wrapper so `MachineShellView` never swaps `@ObservedObject` references mid-render.
-final class ShellSlot: ObservableObject {
-    private(set) var session: ShellSession
-    private let channel: AsyncStream<Void>.Continuation
-    private var reader: Task<Void, Never>?
-    private var sub: AnyCancellable?
-
-    init(_ initial: ShellSession = ShellSession()) {
-        self.session = initial
-        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        self.channel = continuation
-        self.reader = Task { @MainActor [weak self] in
-            for await _ in stream {
-                self?.objectWillChange.send()
-            }
-        }
-        watch(initial)
-    }
-
-    deinit {
-        sub?.cancel()
-        channel.finish()
-        reader?.cancel()
-    }
-
-    func select(_ next: ShellSession) {
-        guard session !== next else { return }
-        sub?.cancel()
-        sub = nil
-        let previous = session
-        session = next
-        watch(next)
-        channel.yield(())
-        _ = previous
-    }
-
-    private func watch(_ target: ShellSession) {
-        let channel = self.channel
-        sub = target.objectWillChange.sink { _ in
-            channel.yield(())
-        }
-    }
-}
+// MARK: - Persistent Per-Machine SSH Shell Session
 
 /// Persistent channel-driven interactive SSH PTY session backed by `virtual-machine-worker shell`.
 final class ShellSession: ObservableObject {
@@ -876,6 +976,10 @@ final class ShellSession: ObservableObject {
 
     init(disk: String = "") {
         self.diskPath = disk
+        self.terminal.onReply = { [weak self] reply in
+            guard let self, self.connected else { return }
+            self.sendJSON(["op": "input", "data": reply])
+        }
     }
 
     deinit {
@@ -1462,8 +1566,8 @@ final class TerminalCanvasView: NSView {
             var idx = 0
             while idx < count {
                 let cell = cells[idx]
-                if cell.ch == " " || cell.style.contains(.hidden) {
-                    if cell.style.contains(.underline) {
+                if cell.isContinuation || cell.ch == " " || cell.style.contains(.hidden) {
+                    if !cell.isContinuation && cell.style.contains(.underline) {
                         drawUnderline(colStart: idx, colCount: 1, rowY: rowY, cell: cell)
                     }
                     idx += 1
@@ -1475,7 +1579,8 @@ final class TerminalCanvasView: NSView {
                     var runChars = String(cell.ch)
                     while runEnd < count {
                         let next = cells[runEnd]
-                        if !next.style.contains(.hidden),
+                        if !next.isContinuation,
+                           !next.style.contains(.hidden),
                            next.fg == cell.fg,
                            next.bg == cell.bg,
                            next.style == cell.style,
@@ -1495,14 +1600,15 @@ final class TerminalCanvasView: NSView {
                     }
                     idx = runEnd
                 } else {
+                    let span = (idx + 1 < count && cells[idx + 1].isContinuation) ? 2 : 1
                     let font = (attrs[.font] as? NSFont) ?? regularFont
                     let dy = textYOffset + (regularFont.ascender - font.ascender)
                     let pt = NSPoint(x: insetX + CGFloat(idx) * cellWidth, y: rowY + dy)
                     (String(cell.ch) as NSString).draw(at: pt, withAttributes: attrs)
                     if cell.style.contains(.underline) {
-                        drawUnderline(colStart: idx, colCount: 1, rowY: rowY, cell: cell)
+                        drawUnderline(colStart: idx, colCount: span, rowY: rowY, cell: cell)
                     }
-                    idx += 1
+                    idx += span
                 }
             }
         }
@@ -1674,30 +1780,65 @@ final class TerminalCanvasView: NSView {
             }
         }
 
-        guard let chars = event.characters, !chars.isEmpty else { return }
-        if flags.contains(.option), let bare = event.charactersIgnoringModifiers, !bare.isEmpty {
-            // Option as Meta (ESC prefix) for readline word navigation (Alt+B / Alt+F / Alt+Backspace).
-            session.sendInput("\u{1b}" + bare)
-            return
+        guard let rawChars = event.characters, !rawChars.isEmpty else { return }
+        let filtered = String(rawChars.unicodeScalars.filter { !(0xF700...0xF8FF).contains($0.value) })
+        guard !filtered.isEmpty else { return }
+        if flags.contains(.option), let bare = event.charactersIgnoringModifiers {
+            let bareClean = String(bare.unicodeScalars.filter { !(0xF700...0xF8FF).contains($0.value) })
+            if !bareClean.isEmpty {
+                // Option as Meta (ESC prefix) for readline word navigation (Alt+B / Alt+F / Alt+Backspace).
+                session.sendInput("\u{1b}" + bareClean)
+                return
+            }
         }
-        session.sendInput(chars)
+        session.sendInput(filtered)
     }
 
     private func translateSpecialKey(_ event: NSEvent, appCursor: Bool) -> String? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let modCode: Int = {
+            var m = 1
+            if flags.contains(.shift)   { m += 1 }
+            if flags.contains(.option)  { m += 2 }
+            if flags.contains(.control) { m += 4 }
+            return m
+        }()
+        func arrow(_ final: String) -> String {
+            if flags == .option {
+                if final == "D" { return "\u{1b}b" }
+                if final == "C" { return "\u{1b}f" }
+            }
+            if modCode > 1 {
+                return "\u{1b}[1;\(modCode)\(final)"
+            }
+            return appCursor ? "\u{1b}O\(final)" : "\u{1b}[\(final)"
+        }
         switch event.keyCode {
-        case 36, 76: return "\r"                                 // Return / Keypad Enter
-        case 48:     return event.modifierFlags.contains(.shift) ? "\u{1b}[Z" : "\t" // Tab / Shift-Tab
-        case 51:     return event.modifierFlags.contains(.option) ? "\u{1b}\u{7f}" : "\u{7f}" // Backspace
-        case 53:     return "\u{1b}"                             // Escape
-        case 117:    return "\u{1b}[3~"                          // Forward Delete
-        case 126:    return appCursor ? "\u{1b}OA" : "\u{1b}[A"  // Up
-        case 125:    return appCursor ? "\u{1b}OB" : "\u{1b}[B"  // Down
-        case 124:    return appCursor ? "\u{1b}OC" : "\u{1b}[C"  // Right
-        case 123:    return appCursor ? "\u{1b}OD" : "\u{1b}[D"  // Left
-        case 115:    return appCursor ? "\u{1b}OH" : "\u{1b}[H"  // Home
-        case 119:    return appCursor ? "\u{1b}OF" : "\u{1b}[F"  // End
-        case 116:    return "\u{1b}[5~"                          // Page Up
-        case 121:    return "\u{1b}[6~"                          // Page Down
+        case 36, 76: return "\r"                                                  // Return / Keypad Enter
+        case 48:     return flags.contains(.shift) ? "\u{1b}[Z" : "\t"            // Tab / Shift-Tab
+        case 51:     return flags.contains(.option) ? "\u{1b}\u{7f}" : "\u{7f}"   // Backspace
+        case 53:     return "\u{1b}"                                              // Escape
+        case 117:    return modCode > 1 ? "\u{1b}[3;\(modCode)~" : "\u{1b}[3~"    // Forward Delete
+        case 126:    return arrow("A")                                            // Up
+        case 125:    return arrow("B")                                            // Down
+        case 124:    return arrow("C")                                            // Right
+        case 123:    return arrow("D")                                            // Left
+        case 115:    return modCode > 1 ? "\u{1b}[1;\(modCode)H" : (appCursor ? "\u{1b}OH" : "\u{1b}[H") // Home
+        case 119:    return modCode > 1 ? "\u{1b}[1;\(modCode)F" : (appCursor ? "\u{1b}OF" : "\u{1b}[F") // End
+        case 116:    return "\u{1b}[5~"                                           // Page Up
+        case 121:    return "\u{1b}[6~"                                           // Page Down
+        case 122:    return "\u{1b}OP"                                            // F1
+        case 120:    return "\u{1b}OQ"                                            // F2
+        case 99:     return "\u{1b}OR"                                            // F3
+        case 118:    return "\u{1b}OS"                                            // F4
+        case 96:     return "\u{1b}[15~"                                          // F5
+        case 97:     return "\u{1b}[17~"                                          // F6
+        case 98:     return "\u{1b}[18~"                                          // F7
+        case 100:    return "\u{1b}[19~"                                          // F8
+        case 101:    return "\u{1b}[20~"                                          // F9
+        case 109:    return "\u{1b}[21~"                                          // F10
+        case 103:    return "\u{1b}[23~"                                          // F11
+        case 111:    return "\u{1b}[24~"                                          // F12
         default:     return nil
         }
     }
@@ -1886,8 +2027,6 @@ struct MachineShellView: View {
     @ObservedObject var slot: ShellSlot
     var onExpand: (() -> Void)? = nil
 
-    @State private var copiedIP = false
-
     private var shell: ShellSession { slot.session }
 
     /// Machine IPv4 address is shown as soon as resolved, independent of whether SSH is available.
@@ -1900,23 +2039,6 @@ struct MachineShellView: View {
 
     private var canSSH: Bool {
         running && !paused && (shell.connected || sshReady || shell.sshReady)
-    }
-
-    private var sshStatusDotColor: Color {
-        if !running { return Color.secondary.opacity(0.45) }
-        if shell.connected { return .green }
-        if shell.error != nil { return .red }
-        if canSSH { return .green }
-        return .orange
-    }
-
-    private var sshStatusLabel: String {
-        if !running { return paused ? "Paused" : "Stopped" }
-        if shell.connected { return "Connected" }
-        if shell.connecting { return "Connecting…" }
-        if shell.error != nil { return "SSH unavailable" }
-        if canSSH { return "SSH ready" }
-        return "Waiting for SSH…"
     }
 
     var body: some View {
@@ -1934,7 +2056,6 @@ struct MachineShellView: View {
             shell.syncMachineAddress(disk: disk, ip: ip, sshReady: sshReady, autoConnect: expanded && running)
         }
         .onChange(of: disk) { _, next in
-            copiedIP = false
             shell.syncMachineAddress(disk: next, ip: ip, sshReady: sshReady, autoConnect: expanded && running)
         }
         .onChange(of: running) { _, isRunning in
@@ -1986,56 +2107,6 @@ struct MachineShellView: View {
             }
             .buttonStyle(.plain)
 
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(sshStatusDotColor)
-                    .frame(width: 7, height: 7)
-                Text(sshStatusLabel)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-
-            if running {
-                Divider()
-                    .frame(height: 13)
-
-                HStack(spacing: 6) {
-                    if let ip = activeIP, !ip.isEmpty {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 7, height: 7)
-
-                        Text(ip)
-                            .font(.system(.callout, design: .monospaced))
-                            .foregroundStyle(.primary)
-                            .textSelection(.enabled)
-
-                        Button {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(ip, forType: .string)
-                            copiedIP = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                copiedIP = false
-                            }
-                        } label: {
-                            Image(systemName: copiedIP ? "checkmark" : "doc.on.doc")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(copiedIP ? .green : .secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Copy IP address")
-                    } else {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 7, height: 7)
-
-                        Text("Waiting for IP…")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-
             Spacer()
 
             if let ip = activeIP, !ip.isEmpty {
@@ -2047,24 +2118,6 @@ struct MachineShellView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .help("Open SSH session in Terminal.app")
-            }
-
-            if expanded && running {
-                Button("Ctrl-C") {
-                    shell.sendCtrlC()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!shell.connected)
-                .help("Send Ctrl-C (SIGINT)")
-
-                Button("Clear") {
-                    shell.clearScrollback()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!shell.connected && shell.terminal.plainText().isEmpty)
-                .help("Clear terminal")
             }
         }
         .frame(minHeight: 24)
@@ -2151,13 +2204,6 @@ struct MachineShellView: View {
     }
 
     private func openInExternalTerminal(ip: String) {
-        let cmd = GuestSSH.commandString(beside: URL(fileURLWithPath: disk), ip: ip)
-        let scriptDir = SupportDir.url.appendingPathComponent("ssh", isDirectory: true)
-        try? FileManager.default.createDirectory(at: scriptDir, withIntermediateDirectories: true)
-        let scriptURL = scriptDir.appendingPathComponent("open-ssh.command")
-        let body = "#!/bin/sh\nexec \(cmd)\n"
-        try? Data(body.utf8).write(to: scriptURL, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
-        NSWorkspace.shared.open(scriptURL)
+        GuestSSH.openTerminal(beside: URL(fileURLWithPath: disk), ip: ip)
     }
 }

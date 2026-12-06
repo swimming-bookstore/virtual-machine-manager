@@ -1,8 +1,8 @@
 //! Persistent interactive SSH PTY bridge over JSON lines.
 //! Allocates a local PTY (`openpty` + `TIOCSWINSZ`) attached to `ssh -tt`, allowing OpenSSH
 //! to propagate cooked PTY modes (`ONLCR`, `ECHO`, `ISIG`) to the remote guest before entering
-//! local raw mode, and forwards keystrokes, resizes (`SIGWINCH`), and UTF-8 / ANSI output
-//! over `std::sync::mpsc` channels (zero mutexes, zero unwrap).
+//! local raw mode, verifies guest MAC ownership in-band before emitting readiness, and forwards
+//! keystrokes, resizes (`SIGWINCH`), and UTF-8 / ANSI output over `mpsc` channels (zero mutexes).
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::net::IpAddr;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Stdio};
 use std::ptr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -25,9 +25,12 @@ use crate::ssh;
 const READY_MARKER: &[u8] = b"\x1b]777;vmm-ready\x07";
 const DEFAULT_COLS: u16 = 100;
 const DEFAULT_ROWS: u16 = 28;
-const CONNECT_BUDGET: Duration = Duration::from_secs(12);
+const CONNECT_BUDGET: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
-const RETRY_INTERVAL: Duration = Duration::from_millis(400);
+const FAST_RETRY_INTERVAL: Duration = Duration::from_millis(350);
+const IP_WAIT_INTERVAL: Duration = Duration::from_millis(900);
+// Spaced above OpenSSH 9.8+ `PerSourcePenalties` decay so pre-cloud-init retries never trip `min:15`.
+const AUTH_RETRY_INTERVAL: Duration = Duration::from_millis(2200);
 
 // macOS / Darwin ioctl & signal constants (`<sys/ttycom.h>`, `<signal.h>`).
 const TIOCSWINSZ: usize = 0x8008_7467;
@@ -73,6 +76,7 @@ enum StdinMsg {
 enum StreamEvent {
     Pty(Vec<u8>),
     PtyClosed,
+    CallerClosed,
     Stderr(String),
 }
 
@@ -132,9 +136,6 @@ impl StreamDecoder {
                             cursor += bad_len;
                         }
                         None => {
-                            // Incomplete multi-byte UTF-8 sequence at `emit_end`.
-                            // Only hold it back if there is no marker suffix holding bytes after it;
-                            // otherwise it precedes `\x1b` and is genuinely truncated.
                             if hold == 0 {
                                 break;
                             }
@@ -252,8 +253,15 @@ fn resize_pty(master_fd: i32, ssh_pid: Option<u32>, cols: u16, rows: u16) {
         ws_ypixel: 0,
     };
     unsafe {
-        let _ = ioctl(master_fd, TIOCSWINSZ, &ws as *const WinSize as *const c_void);
-        if let Some(pid) = ssh_pid.and_then(|p| i32::try_from(p).ok()).filter(|&p| p > 0) {
+        let _ = ioctl(
+            master_fd,
+            TIOCSWINSZ,
+            &ws as *const WinSize as *const c_void,
+        );
+        if let Some(pid) = ssh_pid
+            .and_then(|p| i32::try_from(p).ok())
+            .filter(|&p| p > 0)
+        {
             let _ = kill(pid, SIGWINCH);
         }
     }
@@ -264,6 +272,21 @@ fn kill_ssh(ssh_pid: u32) {
         if pid > 0 {
             unsafe {
                 let _ = kill(pid, SIGTERM);
+            }
+        }
+    }
+}
+
+fn terminate_and_reap(child: &mut Child, grace: Duration) -> Option<i32> {
+    kill_ssh(child.id());
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(15)),
+            _ => {
+                let _ = child.kill();
+                return child.wait().ok().and_then(|s| s.code());
             }
         }
     }
@@ -317,9 +340,22 @@ fn wait_before_retry(state: &mut SessionState, wait: Duration) -> bool {
     }
 }
 
+fn remote_session_command(want_mac: &str) -> String {
+    debug_assert!(ssh::is_hex_mac(want_mac));
+    format!(
+        "m=$(grep -h ':' /sys/class/net/*/address 2>/dev/null | tr 'A-F' 'a-f' | grep -vx '00:00:00:00:00:00' || true); \
+if [ -n \"$m\" ] && ! printf '%s\\n' \"$m\" | grep -qx '{want_mac}'; then \
+echo 'SSH address belongs to another virtual machine.' >&2; exit 42; fi; \
+stty sane 2>/dev/null; printf '\\033]777;vmm-ready\\007'; \
+export TERM=xterm-256color COLORTERM=truecolor; \
+exec \"${{SHELL:-/bin/bash}}\" -l || exec /bin/sh -i"
+    )
+}
+
 fn attempt_ssh_session(
     private: &Path,
     host: &str,
+    want_mac: &str,
     mut state: SessionState,
 ) -> Result<AttemptOutcome> {
     let pty = open_raw_pty(state.cols, state.rows)?;
@@ -330,43 +366,29 @@ fn attempt_ssh_session(
     let master_reader = pty.master;
     let master_fd = pty.master_fd;
 
-    let port = ssh::ssh_port().to_string();
-    let remote_cmd =
-        "stty sane 2>/dev/null; printf '\\033]777;vmm-ready\\007'; export TERM=xterm-256color COLORTERM=truecolor; exec bash -l";
-
-    let mut child = Command::new("ssh")
+    let remote_cmd = remote_session_command(want_mac);
+    let mut cmd = ssh::isolated_ssh_command(private, ssh::ssh_port(), 4);
+    let mut child = cmd
         .args([
             "-tt",
-            "-o",
-            "LogLevel=ERROR",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "ConnectTimeout=4",
-            "-o",
-            "ConnectionAttempts=1",
             "-o",
             "ServerAliveInterval=10",
             "-o",
             "ServerAliveCountMax=3",
-            "-p",
-            &port,
-            "-i",
+            "-l",
+            USER,
+            "--",
+            host,
+            &remote_cmd,
         ])
-        .arg(private)
-        .args(["-l", USER, "--", host, remote_cmd])
-        .env_remove("SSH_AUTH_SOCK")
         .stdin(Stdio::from(pty.slave_in))
         .stdout(Stdio::from(pty.slave_out))
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|err| anyhow!("Could not start ssh: {err}"))?;
+    // Drop `cmd` immediately so the parent closes its copies of `slave_in` / `slave_out`;
+    // otherwise `master_reader` never observes EOF when `ssh` exits.
+    drop(cmd);
 
     let ssh_pid = child.id();
     let child_stderr = child
@@ -393,15 +415,17 @@ fn attempt_ssh_session(
             }
         }
     });
+    let err_tx = tx.clone();
     thread::spawn(move || {
         let mut reader = child_stderr;
         let mut err_text = String::new();
         if reader.read_to_string(&mut err_text).is_ok() && !err_text.trim().is_empty() {
-            let _ = tx.send(StreamEvent::Stderr(err_text));
+            let _ = err_tx.send(StreamEvent::Stderr(err_text));
         }
     });
 
     let mut decoder = StreamDecoder::default();
+    let mut pre_ready_text = String::new();
     let mut ready_emitted = false;
     let mut pty_closed = false;
     let mut ssh_errors = String::new();
@@ -409,18 +433,14 @@ fn attempt_ssh_session(
 
     while !ready_emitted && !pty_closed {
         if drain_nonblocking(&mut state) {
-            kill_ssh(ssh_pid);
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = terminate_and_reap(&mut child, Duration::from_millis(250));
             return Ok(AttemptOutcome::ClosedByCaller);
         }
         resize_pty(master_fd, Some(ssh_pid), state.cols, state.rows);
 
         let now = Instant::now();
         if now >= handshake_deadline {
-            kill_ssh(ssh_pid);
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = terminate_and_reap(&mut child, Duration::from_millis(250));
             return Ok(AttemptOutcome::FailedBeforeReady(
                 state,
                 format!("Timed out establishing SSH session to {host}."),
@@ -430,15 +450,16 @@ fn attempt_ssh_session(
         match rx.recv_timeout(step_wait) {
             Ok(StreamEvent::Pty(buf)) => {
                 let (saw_ready, text) = decoder.push(&buf);
-                if saw_ready || !text.is_empty() {
+                pre_ready_text.push_str(&text);
+                if saw_ready {
                     ready_emitted = true;
                     crate::emit_shell("ready", Some(host.to_string()), None);
-                    if !text.is_empty() {
-                        crate::emit_shell("data", None, Some(text));
+                    if !pre_ready_text.is_empty() {
+                        crate::emit_shell("data", None, Some(std::mem::take(&mut pre_ready_text)));
                     }
                 }
             }
-            Ok(StreamEvent::PtyClosed) => {
+            Ok(StreamEvent::PtyClosed | StreamEvent::CallerClosed) => {
                 pty_closed = true;
             }
             Ok(StreamEvent::Stderr(err)) => {
@@ -452,23 +473,21 @@ fn attempt_ssh_session(
     }
 
     if !ready_emitted {
-        let trailing = decoder.flush();
-        if !trailing.is_empty() {
-            ready_emitted = true;
-            crate::emit_shell("ready", Some(host.to_string()), None);
-            crate::emit_shell("data", None, Some(trailing));
-        }
-    }
-
-    if !ready_emitted {
+        pre_ready_text.push_str(&decoder.flush());
         let status = child
             .wait()
             .map_err(|err| anyhow!("ssh wait failed: {err}"))?;
         let code = status.code().unwrap_or(-1);
-        while let Ok(StreamEvent::Stderr(err)) = rx.recv_timeout(Duration::from_millis(50)) {
-            ssh_errors.push_str(&err);
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
+            if let StreamEvent::Stderr(err) = ev {
+                ssh_errors.push_str(&err);
+            }
         }
         if status.success() {
+            if !pre_ready_text.is_empty() {
+                crate::emit_shell("ready", Some(host.to_string()), None);
+                crate::emit_shell("data", None, Some(pre_ready_text));
+            }
             crate::emit_shell("done", None, Some(format!("exit {code}")));
             return Ok(AttemptOutcome::Finished);
         }
@@ -489,6 +508,7 @@ fn attempt_ssh_session(
     let _ = master_writer.flush();
 
     let op_rx = state.op_rx;
+    let close_tx = tx;
     thread::spawn(move || {
         let mut writer = master_writer;
         while let Ok(msg) = op_rx.recv() {
@@ -509,9 +529,12 @@ fn attempt_ssh_session(
                 StdinMsg::Op(InputOp::Close) | StdinMsg::Eof => break,
             }
         }
+        drop(writer);
         kill_ssh(ssh_pid);
+        let _ = close_tx.send(StreamEvent::CallerClosed);
     });
 
+    let mut caller_closed = false;
     if !pty_closed {
         for msg in rx {
             match msg {
@@ -521,7 +544,11 @@ fn attempt_ssh_session(
                         crate::emit_shell("data", None, Some(text));
                     }
                 }
-                StreamEvent::PtyClosed => {}
+                StreamEvent::PtyClosed => break,
+                StreamEvent::CallerClosed => {
+                    caller_closed = true;
+                    break;
+                }
                 StreamEvent::Stderr(err) => {
                     ssh_errors.push_str(&err);
                 }
@@ -534,18 +561,32 @@ fn attempt_ssh_session(
         crate::emit_shell("data", None, Some(trailing));
     }
 
-    let status = child
-        .wait()
-        .map_err(|err| anyhow!("ssh wait failed: {err}"))?;
-    let code = status.code().unwrap_or(-1);
+    let code = if caller_closed {
+        terminate_and_reap(&mut child, Duration::from_millis(250)).unwrap_or(-1)
+    } else {
+        child
+            .wait()
+            .map_err(|err| anyhow!("ssh wait failed: {err}"))?
+            .code()
+            .unwrap_or(-1)
+    };
     crate::emit_shell("done", None, Some(format!("exit {code}")));
     Ok(AttemptOutcome::Finished)
 }
 
-pub fn run(disk: &Path, explicit_ip: Option<&str>, cols: Option<u16>, rows: Option<u16>) -> Result<()> {
+pub fn run(
+    disk: &Path,
+    explicit_ip: Option<&str>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<()> {
     ssh::own_group();
+    if let Some(support) = ssh::support_dir_for_disk(disk) {
+        let _ = ssh::ensure_for_support(&support);
+    }
     let private = ssh::private_key(disk)
         .ok_or_else(|| anyhow!("Host SSH key is missing. Run Quick start first."))?;
+    let want_mac = ssh::normalize_mac(&ssh::mac_string(disk));
     let mut initial_explicit = match explicit_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
         Some(ip) => Some(validate_host(ip)?),
         None => None,
@@ -572,6 +613,7 @@ pub fn run(disk: &Path, explicit_ip: Option<&str>, cols: Option<u16>, rows: Opti
         pending_writes: Vec::new(),
     };
 
+    let fast_test = std::env::var_os("VMM_SSH_PORT").is_some();
     let deadline = Instant::now() + CONNECT_BUDGET;
     let mut last_emitted_ip: Option<String> = None;
     let mut last_error: Option<String> = None;
@@ -581,8 +623,15 @@ pub fn run(disk: &Path, explicit_ip: Option<&str>, cols: Option<u16>, rows: Opti
             return Ok(());
         }
 
+        let mut retry_delay = if fast_test {
+            FAST_RETRY_INTERVAL
+        } else {
+            IP_WAIT_INTERVAL
+        };
+
         let candidate_host = if let Some(ip) = initial_explicit.take() {
-            if ssh::is_conflicting_arp(disk, &ip) {
+            if ssh::is_conflicting_host(disk, &ip) {
+                ssh::clear_beside(disk);
                 None
             } else {
                 Some(ip)
@@ -597,10 +646,11 @@ pub fn run(disk: &Path, explicit_ip: Option<&str>, cols: Option<u16>, rows: Opti
                     if addr.ready {
                         Some(addr.ip)
                     } else {
-                        last_error = Some(format!(
-                            "{} is not accepting SSH connections yet.",
-                            addr.ip
-                        ));
+                        if !fast_test {
+                            retry_delay = AUTH_RETRY_INTERVAL;
+                        }
+                        last_error =
+                            Some(format!("{} is not accepting SSH connections yet.", addr.ip));
                         None
                     }
                 }
@@ -619,12 +669,15 @@ pub fn run(disk: &Path, explicit_ip: Option<&str>, cols: Option<u16>, rows: Opti
         };
 
         if let Some(host) = candidate_host {
-            match attempt_ssh_session(&private, &host, state)? {
+            match attempt_ssh_session(&private, &host, &want_mac, state)? {
                 AttemptOutcome::Finished | AttemptOutcome::ClosedByCaller => return Ok(()),
                 AttemptOutcome::FailedBeforeReady(returned_state, err_detail) => {
                     ssh::clear_beside(disk);
                     state = returned_state;
                     last_error = Some(err_detail);
+                    if !fast_test {
+                        retry_delay = AUTH_RETRY_INTERVAL;
+                    }
                 }
             }
         }
@@ -636,7 +689,7 @@ pub fn run(disk: &Path, explicit_ip: Option<&str>, cols: Option<u16>, rows: Opti
             );
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if wait_before_retry(&mut state, remaining.min(RETRY_INTERVAL)) {
+        if wait_before_retry(&mut state, remaining.min(retry_delay)) {
             return Ok(());
         }
     }
@@ -649,7 +702,6 @@ mod tests {
     #[test]
     fn stream_decoder_preserves_ansi_and_split_utf8_and_strips_ready_marker() {
         let mut d = StreamDecoder::default();
-        // Split READY_MARKER byte-by-byte across chunks, followed by colored prompt:
         let mut saw = false;
         let mut collected = String::new();
         for b in READY_MARKER.chunks(3) {
@@ -660,18 +712,18 @@ mod tests {
         assert!(saw, "ready marker must be detected across chunks");
         assert_eq!(collected, "");
 
-        // Preserve ANSI colors + OSC window title intact:
         let (r2, s2) = d.push(b"\x1b]0;debian@vm: ~\x07\x1b[01;32mdebian@vm\x1b[00m:~$ ");
         assert!(!r2);
-        assert_eq!(s2, "\x1b]0;debian@vm: ~\x07\x1b[01;32mdebian@vm\x1b[00m:~$ ");
+        assert_eq!(
+            s2,
+            "\x1b]0;debian@vm: ~\x07\x1b[01;32mdebian@vm\x1b[00m:~$ "
+        );
 
-        // Split 3-byte box-drawing `─` (E2 94 80) and 4-byte `🦀` (F0 9F A6 80) across read boundaries:
         let (_, a1) = d.push(&[0xE2, 0x94]);
         let (_, a2) = d.push(&[0x80, 0xF0, 0x9F]);
         let (_, a3) = d.push(&[0xA6, 0x80, b'!']);
         assert_eq!(format!("{a1}{a2}{a3}"), "─🦀!");
 
-        // Near-miss OSC `\x1b]7;file://host\x07` split right after `\x1b]7` must pass through cleanly:
         let (r3, o1) = d.push(b"hi\x1b]7");
         let (r4, o2) = d.push(b";file://host\x07ok");
         assert!(!r3 && !r4);
@@ -679,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn input_parser_and_host_validator_handle_all_ops_safely() {
+    fn input_parser_and_host_validator_and_remote_cmd_handle_all_ops_safely() {
         assert_eq!(
             parse_input(r#"{"op":"input","data":"uname -a\r"}"#),
             InputOp::Input {
@@ -701,9 +753,18 @@ mod tests {
                 data: "ls -la\r".to_string()
             }
         );
-        assert_eq!(validate_host(" 192.168.64.5 ").ok().as_deref(), Some("192.168.64.5"));
+        assert_eq!(
+            validate_host(" 192.168.64.5 ").ok().as_deref(),
+            Some("192.168.64.5")
+        );
         assert!(validate_host("-oProxyCommand=evil").is_err());
         assert!(validate_host("not-an-ip").is_err());
+
+        let cmd = remote_session_command("02:56:4d:4d:09:35");
+        assert!(cmd.contains("02:56:4d:4d:09:35"));
+        assert!(cmd.contains("exit 42"));
+        assert!(cmd.contains("vmm-ready"));
+        assert!(cmd.contains("${SHELL:-/bin/bash}"));
     }
 
     #[test]
@@ -717,7 +778,13 @@ mod tests {
             ws_xpixel: 0,
             ws_ypixel: 0,
         };
-        let rc = unsafe { ioctl(pty.master_fd, TIOCGWINSZ, &mut ws as *mut WinSize as *mut c_void) };
+        let rc = unsafe {
+            ioctl(
+                pty.master_fd,
+                TIOCGWINSZ,
+                &mut ws as *mut WinSize as *mut c_void,
+            )
+        };
         assert_eq!(rc, 0);
         assert_eq!(ws.ws_col, 140);
         assert_eq!(ws.ws_row, 42);
