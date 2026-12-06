@@ -143,9 +143,7 @@ struct Install: View {
                             MachineSettings(
                                 disk: disk,
                                 running: !guest.stopped,
-                                paused: guest.paused || guest.pausing,
-                                ip: isGuestRunning ? guest.ip : nil,
-                                shellSlot: shellSlot
+                                paused: guest.paused || guest.pausing
                             )
                             .id("settings")
                         }
@@ -344,13 +342,11 @@ struct Install: View {
     }
 }
 
-/// Hardware, storage, and SSH connectivity settings below the shell in the main library window.
+/// Hardware and storage settings below the shell in the main library window.
 private struct MachineSettings: View {
     let disk: String
     var running: Bool
     var paused: Bool
-    var ip: String? = nil
-    @ObservedObject var shellSlot: ShellSlot
 
     @State private var cpu = GuestHardware.defaultCPU
     @State private var memory = GuestHardware.defaultMemoryGB
@@ -371,19 +367,10 @@ private struct MachineSettings: View {
     @State private var ignoreSlider = false
     @State private var readEpoch = 0
     @State private var settleReads = 0
-    @State private var leasedIP: String?
-    @State private var copiedIP = false
     @State private var diskWatch = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var maxCPU: Int { max(1, VZVirtualMachineConfiguration.maximumAllowedCPUCount) }
     private var maxMemory: Int { max(1, Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize / (1024 * 1024 * 1024))) }
-
-    private var effectiveIP: String? {
-        guard running && !paused else { return nil }
-        if let ip, !ip.isEmpty { return ip }
-        if let shellIP = shellSlot.session.ip, !shellIP.isEmpty { return shellIP }
-        return leasedIP
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -425,36 +412,12 @@ private struct MachineSettings: View {
             }
 
             settingsCard(title: "Details") {
-                VStack(alignment: .leading, spacing: 14) {
-                    infoRow(icon: "network", label: "IPv4 Address") {
-                        if let ip = effectiveIP {
-                            HStack(spacing: 8) {
-                                Text(ip)
-                                    .font(.system(.body, design: .monospaced))
-                                    .textSelection(.enabled)
-                                Button(copiedIP ? "Copied" : "Copy") {
-                                    copyToClipboard(ip)
-                                    copiedIP = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedIP = false }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        } else {
-                            Text(running && !paused ? "Waiting for DHCP lease…" : "Assigned when running")
-                                .foregroundStyle(.secondary)
-                        }
+                infoRow(icon: "folder", label: "Disk Image") {
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: disk)])
                     }
-
-                    Divider()
-
-                    infoRow(icon: "folder", label: "Disk Image") {
-                        Button("Show in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: disk)])
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
         }
@@ -463,7 +426,6 @@ private struct MachineSettings: View {
         .background(.background)
         .onAppear { load() }
         .onChange(of: disk) { _, _ in
-            copiedIP = false
             load()
         }
         .onChange(of: running) { _, isRunning in
@@ -471,7 +433,6 @@ private struct MachineSettings: View {
                 settleReads = 0
                 refreshEnds()
             } else {
-                leasedIP = nil
                 settleReads = 2
                 load(keepError: true)
             }
@@ -524,11 +485,6 @@ private struct MachineSettings: View {
             Spacer()
             trailing()
         }
-    }
-
-    private func copyToClipboard(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
     }
 
     private var diskRow: some View {
@@ -661,7 +617,6 @@ private struct MachineSettings: View {
                 memory = hardware.memoryGB
                 savedCPU = cpu
                 savedMemory = memory
-                leasedIP = status.ip
                 apply(status.diskBounds)
             }
         }
@@ -676,7 +631,6 @@ private struct MachineSettings: View {
             let status = Worker.status(disk: URL(fileURLWithPath: path))
             DispatchQueue.main.async {
                 guard epoch == readEpoch, path == disk, running, !resizing, !draggingDisk else { return }
-                leasedIP = status.ip
                 applyEnds(status.diskBounds)
             }
         }
