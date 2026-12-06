@@ -20,6 +20,7 @@ final class QuickStartModel: ObservableObject {
 
 @main
 struct VirtualMachinesApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @StateObject private var quickStart = QuickStartModel()
     @StateObject private var library = LibraryModel()
@@ -27,6 +28,7 @@ struct VirtualMachinesApp: App {
     var body: some Scene {
         WindowGroup("Virtual Machine Manager", id: "main") {
             Welcome(library: library, wizard: quickStart.wizard)
+                .onAppear { appDelegate.library = library }
         }
         .windowResizability(.automatic)
         .defaultSize(
@@ -49,8 +51,10 @@ struct VirtualMachinesApp: App {
         WindowGroup(id: "machine", for: String.self) { key in
             if let key = key.wrappedValue, !key.isEmpty {
                 MachineWindow(library: library, machineKey: key)
+                    .onAppear { appDelegate.library = library }
             } else {
                 EmptyMachineWindow(library: library)
+                    .onAppear { appDelegate.library = library }
             }
         }
         .windowResizability(.automatic)

@@ -1353,6 +1353,104 @@ func testInstallerSSHVerificationAndVMTurnOnSSHCheck() throws {
     guest.halt()
 }
 
+func testQuitPausesAllRunningMachines() throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    let snapDir = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+    let snapDisk = snapDir.appendingPathComponent("disk.img")
+    try writePartitionedDisk(at: snapDisk, gib: 8)
+    try Data("efi".utf8).write(to: snapDir.appendingPathComponent("nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+    try checkEqual(Worker.snapshot(dir: support), nil)
+
+    guard case .success(let diskA) = Worker.cloneMachine(dir: support, name: "QuitAlpha"),
+          case .success(let diskB) = Worker.cloneMachine(dir: support, name: "QuitBeta") else {
+        throw CheckError(description: "failed to clone QuitAlpha and QuitBeta")
+    }
+
+    let library = LibraryModel()
+    library.refresh()
+    let sessionA = library.session(for: diskA)
+    let sessionB = library.session(for: diskB)
+
+    let delegate = AppDelegate()
+    delegate.library = library
+
+    // No running machines -> quit immediately.
+    try check(!library.hasRunningMachinesToPause, "stopped machines do not defer quit")
+    try checkEqual(delegate.applicationShouldTerminate(app), .terminateNow)
+
+    var stoppedPauseCompleted = false
+    sessionA.pauseGuest { stoppedPauseCompleted = true }
+    try check(stoppedPauseCompleted, "pauseGuest completion fires immediately when stopped")
+
+    // Boot both machines when Virtualization entitlement is available in this test binary.
+    sessionA.bootDisk(diskA, pointer: true)
+    sessionB.bootDisk(diskB, pointer: true)
+    defer {
+        sessionA.halt()
+        sessionB.halt()
+    }
+
+    let bootDeadline = Date().addingTimeInterval(5.0)
+    while Date() < bootDeadline {
+        let aReady = sessionA.machine?.state == .running && !sessionA.stopped
+        let bReady = sessionB.machine?.state == .running && !sessionB.stopped
+        let failed = (sessionA.error != nil) || (sessionB.error != nil)
+        if (aReady && bReady) || failed { break }
+        pumpMainRunLoop(0.05)
+    }
+
+    guard sessionA.machine?.state == .running, sessionB.machine?.state == .running else {
+        // Unsigned environment without virtualization entitlement: skip live VZ pause check.
+        return
+    }
+
+    try check(library.hasRunningMachinesToPause, "running machines defer quit")
+    var replyCount = 0
+    var shouldTerminateReply = false
+    delegate.replyToTerminate = { _, allow in
+        replyCount += 1
+        shouldTerminateReply = allow
+    }
+
+    try checkEqual(delegate.applicationShouldTerminate(app), .terminateLater, "quit defers while pausing running VMs")
+    try checkEqual(delegate.applicationShouldTerminate(app), .terminateLater, "duplicate quit while pausing stays deferred")
+
+    let pauseDeadline = Date().addingTimeInterval(20.0)
+    while replyCount == 0 && Date() < pauseDeadline {
+        pumpMainRunLoop(0.05)
+    }
+
+    try checkEqual(replyCount, 1, "terminate reply fired exactly once after pausing all VMs")
+    try check(shouldTerminateReply, "terminate reply allows app to quit")
+    try check(sessionA.paused && sessionA.stopped && !sessionA.pausing, "QuitAlpha is paused after quit")
+    try check(sessionB.paused && sessionB.stopped && !sessionB.pausing, "QuitBeta is paused after quit")
+    try check(GuestPause.isPaused(beside: URL(fileURLWithPath: diskA)), "QuitAlpha pause files persisted on disk")
+    try check(GuestPause.isPaused(beside: URL(fileURLWithPath: diskB)), "QuitBeta pause files persisted on disk")
+
+    // Simulate reopening the app: a fresh LibraryModel loads both machines as paused and resumable.
+    let reopened = LibraryModel()
+    reopened.refresh()
+    let reopenedA = reopened.session(for: diskA)
+    let reopenedB = reopened.session(for: diskB)
+    try check(reopenedA.paused && reopenedA.stopped, "reopened app sees QuitAlpha as paused")
+    try check(reopenedB.paused && reopenedB.stopped, "reopened app sees QuitBeta as paused")
+
+    // Quitting again when all machines are already paused terminates immediately.
+    delegate.library = reopened
+    try checkEqual(delegate.applicationShouldTerminate(app), .terminateNow)
+}
+
 func testAppIconAssetAndPlist() throws {
     let plistURL = URL(fileURLWithPath: "Info.plist")
     if FileManager.default.fileExists(atPath: plistURL.path) {
@@ -1414,6 +1512,7 @@ enum AppIntegrationTests {
             try testTerminalBufferAndPersistentShellSessions()
             try testStorageScaleLayout()
             try testInstallerSSHVerificationAndVMTurnOnSSHCheck()
+            try testQuitPausesAllRunningMachines()
             try testAppIconAssetAndPlist()
             print("SWIFT_APP_TESTS_OK")
         } catch {
