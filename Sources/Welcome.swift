@@ -350,6 +350,84 @@ final class LibraryModel: ObservableObject {
         shellSessions[key] = created
         return created
     }
+
+    var hasRunningMachinesToPause: Bool {
+        sessions.values.contains(where: \.needsPauseOnQuit)
+    }
+
+    /// Pauses every running machine (and waits for any already mid-pause) so they can resume on next launch.
+    /// Returns `true` when async pausing was started and `completion` will be called on the main queue.
+    @discardableResult
+    func pauseRunningMachines(completion: @escaping () -> Void) -> Bool {
+        let targets = sessions.values.filter(\.needsPauseOnQuit)
+        guard !targets.isEmpty else { return false }
+        for shell in shellSessions.values {
+            shell.stopForGuestHalt()
+        }
+        var remaining = targets.count
+        var done = false
+        let oneFinished: () -> Void = {
+            guard !done else { return }
+            remaining -= 1
+            if remaining <= 0 {
+                done = true
+                completion()
+            }
+        }
+        for session in targets {
+            session.pauseGuest {
+                if Thread.isMainThread {
+                    oneFinished()
+                } else {
+                    DispatchQueue.main.async(execute: oneFinished)
+                }
+            }
+        }
+        return true
+    }
+}
+
+/// Defers app termination while running virtual machines save their paused state to disk.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var library: LibraryModel?
+    private var terminating = false
+    /// Test hook so `applicationShouldTerminate` can be verified without exiting the test process.
+    var replyToTerminate: ((NSApplication, Bool) -> Void)?
+    var terminationTimeout: TimeInterval = 60
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminating {
+            return .terminateLater
+        }
+        guard let library, library.hasRunningMachinesToPause else {
+            return .terminateNow
+        }
+        terminating = true
+        var replied = false
+        let finish: () -> Void = { [weak self] in
+            guard !replied else { return }
+            replied = true
+            DispatchQueue.main.async {
+                if let custom = self?.replyToTerminate {
+                    self?.terminating = false
+                    custom(sender, true)
+                } else {
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+            }
+        }
+        let started = library.pauseRunningMachines {
+            finish()
+        }
+        if !started {
+            terminating = false
+            return .terminateNow
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + terminationTimeout) {
+            finish()
+        }
+        return .terminateLater
+    }
 }
 
 enum AppWindow {

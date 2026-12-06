@@ -1239,6 +1239,7 @@ final class GuestSession: ObservableObject {
     private var diskURL: URL?
     private var started = false
     private var loadedPreviewPath: String?
+    private var pauseCompletions: [() -> Void] = []
     private var ipTimer: Timer?
     private var ipTimerInterval: TimeInterval = 0
     private var ipProbeInFlight = false
@@ -1273,6 +1274,7 @@ final class GuestSession: ObservableObject {
 
     deinit {
         ipTimer?.invalidate()
+        finishPauseCompletions()
         let running = machine
         machine = nil
         running?.delegate = nil
@@ -1280,6 +1282,20 @@ final class GuestSession: ObservableObject {
             pane.screen.virtualMachine = nil
         }
         running?.stop { _ in }
+    }
+
+    /// True when this guest is actively running or already mid-pause and should finish saving state before app quit.
+    var needsPauseOnQuit: Bool {
+        pausing || (!stopped && !paused && machine != nil)
+    }
+
+    private func finishPauseCompletions() {
+        guard !pauseCompletions.isEmpty else { return }
+        let callbacks = pauseCompletions
+        pauseCompletions.removeAll()
+        for callback in callbacks {
+            callback()
+        }
     }
 
     func retarget(_ path: String) {
@@ -1360,8 +1376,16 @@ final class GuestSession: ObservableObject {
         boot { try Guest.boot(disk: target, pointer: pointer) }
     }
 
-    func pauseGuest() {
-        guard !stopped, !paused, !pausing, let vm = machine, let disk = diskURL else { return }
+    func pauseGuest(completion: (() -> Void)? = nil) {
+        if pausing {
+            if let completion { pauseCompletions.append(completion) }
+            return
+        }
+        guard !stopped, !paused, let vm = machine, let disk = diskURL else {
+            completion?()
+            return
+        }
+        if let completion { pauseCompletions.append(completion) }
         pausing = true
         stopIPMonitoring()
         onStopOrPause?()
@@ -1619,6 +1643,7 @@ final class GuestSession: ObservableObject {
         error = message
         headline = "Debian is running from the guest disk."
         startIPMonitoring()
+        finishPauseCompletions()
     }
 
     private func writePause(_ token: Int, disk: URL, frame: NSImage?) {
@@ -1651,6 +1676,7 @@ final class GuestSession: ObservableObject {
             }
             vm.resume { _ in }
             startIPMonitoring()
+            finishPauseCompletions()
             return
         }
         let shot = [frame, pausePreview, currentPane?.screen.cachedPixels()].compactMap { $0 }.first(where: visiblePixels)
@@ -1665,8 +1691,8 @@ final class GuestSession: ObservableObject {
             let err = Worker.markPaused(disk: disk)
             DispatchQueue.main.async {
                 guard let self, token == self.generation, self.machine != nil else { return }
-                self.pausing = false
                 if let err {
+                    self.pausing = false
                     self.error = err
                     self.headline = "Debian is running from the guest disk."
                     self.pausePreview = nil
@@ -1678,6 +1704,7 @@ final class GuestSession: ObservableObject {
                     self.startIPMonitoring()
                     _ = try? FileManager.default.removeItem(at: url)
                     _ = try? FileManager.default.removeItem(at: previewURL)
+                    self.finishPauseCompletions()
                     return
                 }
                 let resolvedPreview = shot ?? previewData.flatMap { NSImage(data: $0) }
@@ -1698,6 +1725,7 @@ final class GuestSession: ObservableObject {
                             self.stopped = true
                             self.headline = "Debian is paused."
                             self.publishLibrary()
+                            self.finishPauseCompletions()
                         }
                     }
                 } else {
@@ -1706,6 +1734,7 @@ final class GuestSession: ObservableObject {
                     self.stopped = true
                     self.headline = "Debian is paused."
                     self.publishLibrary()
+                    self.finishPauseCompletions()
                 }
             }
         }
@@ -1728,6 +1757,7 @@ final class GuestSession: ObservableObject {
         callbacks.token = generation
         if !keepPausing {
             pausing = false
+            finishPauseCompletions()
         }
         restoredNetRetryPolls = 0
         let running = machine
