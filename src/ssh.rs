@@ -864,16 +864,6 @@ pub fn record_login_beside(disk: &Path) -> Result<()> {
     crate::write_atomic(&guest.join(PROOF), format!("{USER} ok\n").as_bytes())
 }
 
-/// Own process group so closing Quick start or Shell can terminate child `ssh` cleanly.
-pub fn own_group() {
-    extern "C" {
-        fn setpgid(pid: i32, pgid: i32) -> i32;
-    }
-    unsafe {
-        let _ = setpgid(0, 0);
-    }
-}
-
 /// Fast, MAC-verified installer SSH check:
 /// 1. Exact MAC matches from `/var/db/dhcpd_leases` (newest first) and live `arp -an`,
 ///    probing extra historic leases in parallel and rejecting any host whose

@@ -1674,6 +1674,23 @@ fn swift_app_and_wizard_integration() -> Result<()> {
 
     let target = format!("{}-apple-macosx14.0", std::env::consts::ARCH);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let profile_dir = Path::new(worker_bin())
+        .parent()
+        .ok_or_else(|| anyhow!("worker binary has no parent dir"))?;
+    let staticlib = profile_dir.join("libvirtual_machine_worker.a");
+    let needs_staticlib = match (fs::metadata(&staticlib), fs::metadata(worker_bin())) {
+        (Ok(lib_meta), Ok(bin_meta)) => lib_meta.modified()? < bin_meta.modified()?,
+        _ => true,
+    };
+    if needs_staticlib {
+        let mut build_lib = Command::new(env!("CARGO"));
+        build_lib.current_dir(root).args(["build", "--lib", "--quiet"]);
+        if profile_dir.ends_with("release") {
+            build_lib.arg("--release");
+        }
+        let status = build_lib.status()?;
+        assert!(status.success(), "cargo build --lib failed");
+    }
 
     // 1. Typecheck the full app entry point including Sources/App.swift with warnings-as-errors.
     let typecheck = Command::new("swiftc")
@@ -1685,10 +1702,14 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "-module-cache-path",
         ])
         .arg(&cache)
+        .arg("-pch-output-dir")
+        .arg(&cache)
         .args([
             "-parse-as-library",
             "-target",
             &target,
+            "-import-objc-header",
+            "Sources/Bridge.h",
             "-framework",
             "SwiftUI",
             "-framework",
@@ -1703,6 +1724,7 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "Sources/Guest.swift",
             "Sources/Install.swift",
             "Sources/Shell.swift",
+            "Sources/SidePanel.swift",
         ])
         .output()?;
     assert!(
@@ -1720,10 +1742,14 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "-module-cache-path",
         ])
         .arg(&cache)
+        .arg("-pch-output-dir")
+        .arg(&cache)
         .args([
             "-parse-as-library",
             "-target",
             &target,
+            "-import-objc-header",
+            "Sources/Bridge.h",
             "-framework",
             "SwiftUI",
             "-framework",
@@ -1737,9 +1763,11 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "Sources/Guest.swift",
             "Sources/Install.swift",
             "Sources/Shell.swift",
+            "Sources/SidePanel.swift",
             "tests/app_test.swift",
-            "-o",
         ])
+        .arg(&staticlib)
+        .arg("-o")
         .arg(&bin)
         .output()?;
     assert!(

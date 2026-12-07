@@ -4,14 +4,12 @@
 //! local raw mode, verifies guest MAC ownership in-band before emitting readiness, and forwards
 //! keystrokes, resizes (`SIGWINCH`), and UTF-8 / ANSI output over `mpsc` channels (zero mutexes).
 
-use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::net::IpAddr;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::ptr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -32,31 +30,119 @@ const IP_WAIT_INTERVAL: Duration = Duration::from_millis(900);
 // Spaced above OpenSSH 9.8+ `PerSourcePenalties` decay so pre-cloud-init retries never trip `min:15`.
 const AUTH_RETRY_INTERVAL: Duration = Duration::from_millis(2200);
 
-// macOS / Darwin ioctl & signal constants (`<sys/ttycom.h>`, `<signal.h>`).
-const TIOCSWINSZ: usize = 0x8008_7467;
-const SIGTERM: i32 = 15;
-const SIGWINCH: i32 = 28;
+/// Minimal safe boundary over Darwin PTY and process-group syscalls not exposed in Rust `std`.
+#[allow(unsafe_code)]
+mod pty_sys {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::ptr;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct WinSize {
-    ws_row: u16,
-    ws_col: u16,
-    ws_xpixel: u16,
-    ws_ypixel: u16,
-}
+    use anyhow::{bail, Result};
 
-extern "C" {
-    fn openpty(
-        amaster: *mut i32,
-        aslave: *mut i32,
-        name: *mut i8,
-        termp: *const c_void,
-        winp: *const WinSize,
-    ) -> i32;
-    fn dup(fildes: i32) -> i32;
-    fn ioctl(fd: i32, request: usize, ...) -> i32;
-    fn kill(pid: i32, sig: i32) -> i32;
+    const TIOCSWINSZ: usize = 0x8008_7467;
+    #[cfg(test)]
+    const TIOCGWINSZ: usize = 0x4008_7468;
+    pub const SIGTERM: i32 = 15;
+    pub const SIGWINCH: i32 = 28;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct WinSize {
+        ws_row: u16,
+        ws_col: u16,
+        ws_xpixel: u16,
+        ws_ypixel: u16,
+    }
+
+    extern "C" {
+        fn openpty(
+            amaster: *mut i32,
+            aslave: *mut i32,
+            name: *mut i8,
+            termp: *const c_void,
+            winp: *const WinSize,
+        ) -> i32;
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    pub fn own_group() {
+        let _ = unsafe { setpgid(0, 0) };
+    }
+
+    pub fn signal(pid: u32, sig: i32) {
+        if let Ok(raw) = i32::try_from(pid) {
+            if raw > 0 {
+                let _ = unsafe { kill(raw, sig) };
+            }
+        }
+    }
+
+    pub fn open(cols: u16, rows: u16) -> Result<(File, OwnedFd)> {
+        let ws = WinSize {
+            ws_row: rows.max(2),
+            ws_col: cols.max(10),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let mut master_fd: i32 = -1;
+        let mut slave_fd: i32 = -1;
+        // SAFETY: `master_fd`, `slave_fd`, and `ws` are valid stack pointers; on success `openpty`
+        // returns two newly allocated file descriptors whose ownership transfers to `File`/`OwnedFd`.
+        unsafe {
+            let rc = openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                ptr::null_mut(),
+                ptr::null(),
+                &ws,
+            );
+            if rc != 0 || master_fd < 0 || slave_fd < 0 {
+                bail!("openpty failed: {}", io::Error::last_os_error());
+            }
+            Ok((File::from_raw_fd(master_fd), OwnedFd::from_raw_fd(slave_fd)))
+        }
+    }
+
+    pub fn set_size(master: BorrowedFd<'_>, cols: u16, rows: u16) {
+        let ws = WinSize {
+            ws_row: rows.max(2),
+            ws_col: cols.max(10),
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let _ = unsafe {
+            ioctl(
+                master.as_raw_fd(),
+                TIOCSWINSZ,
+                &ws as *const WinSize as *const c_void,
+            )
+        };
+    }
+
+    #[cfg(test)]
+    pub fn get_size(master: BorrowedFd<'_>) -> Result<(u16, u16)> {
+        let mut ws = WinSize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe {
+            ioctl(
+                master.as_raw_fd(),
+                TIOCGWINSZ,
+                &mut ws as *mut WinSize as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("TIOCGWINSZ failed: {}", io::Error::last_os_error());
+        }
+        Ok((ws.ws_col, ws.ws_row))
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -198,83 +284,36 @@ pub fn validate_host(raw: &str) -> Result<String> {
 
 struct PtyPair {
     master: File,
-    master_fd: i32,
     slave_in: OwnedFd,
     slave_out: OwnedFd,
 }
 
+/// Put the worker process in its own process group so cancelling Quick start or Shell reaps child `ssh`.
+pub fn own_group() {
+    pty_sys::own_group();
+}
+
 fn open_raw_pty(cols: u16, rows: u16) -> Result<PtyPair> {
-    let ws = WinSize {
-        ws_row: rows.max(2),
-        ws_col: cols.max(10),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    let mut master_fd: i32 = -1;
-    let mut slave_fd: i32 = -1;
-    // SAFETY: `master_fd`, `slave_fd`, and `ws` are valid stack pointers; `name` and `termp` may be NULL.
-    let rc = unsafe {
-        openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            ptr::null_mut(),
-            ptr::null(),
-            &ws,
-        )
-    };
-    if rc != 0 || master_fd < 0 || slave_fd < 0 {
-        bail!("openpty failed: {}", io::Error::last_os_error());
-    }
-    // SAFETY: `master_fd` and `slave_fd` are newly allocated file descriptors owned by us.
-    let master = unsafe { File::from_raw_fd(master_fd) };
-    let slave_in = unsafe { OwnedFd::from_raw_fd(slave_fd) };
-
-    // Keep standard cooked termios on `slave_fd` so `ssh -tt` reads `ONLCR | ECHO | ISIG | ICRNL`
+    let (master, slave_in) = pty_sys::open(cols, rows)?;
+    // Keep standard cooked termios on `slave_in` so `ssh -tt` reads `ONLCR | ECHO | ISIG | ICRNL`
     // for the remote `pty-req` before OpenSSH puts the local tty into raw mode itself.
-    let dup_out = unsafe { dup(slave_fd) };
-    if dup_out < 0 {
-        bail!("dup(slave_fd) failed: {}", io::Error::last_os_error());
-    }
-    let slave_out = unsafe { OwnedFd::from_raw_fd(dup_out) };
-
+    let slave_out = slave_in.try_clone()?;
     Ok(PtyPair {
         master,
-        master_fd,
         slave_in,
         slave_out,
     })
 }
 
-fn resize_pty(master_fd: i32, ssh_pid: Option<u32>, cols: u16, rows: u16) {
-    let ws = WinSize {
-        ws_row: rows.max(2),
-        ws_col: cols.max(10),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    unsafe {
-        let _ = ioctl(
-            master_fd,
-            TIOCSWINSZ,
-            &ws as *const WinSize as *const c_void,
-        );
-        if let Some(pid) = ssh_pid
-            .and_then(|p| i32::try_from(p).ok())
-            .filter(|&p| p > 0)
-        {
-            let _ = kill(pid, SIGWINCH);
-        }
+fn resize_pty(master: BorrowedFd<'_>, ssh_pid: Option<u32>, cols: u16, rows: u16) {
+    pty_sys::set_size(master, cols, rows);
+    if let Some(pid) = ssh_pid {
+        pty_sys::signal(pid, pty_sys::SIGWINCH);
     }
 }
 
 fn kill_ssh(ssh_pid: u32) {
-    if let Ok(pid) = i32::try_from(ssh_pid) {
-        if pid > 0 {
-            unsafe {
-                let _ = kill(pid, SIGTERM);
-            }
-        }
-    }
+    pty_sys::signal(ssh_pid, pty_sys::SIGTERM);
 }
 
 fn terminate_and_reap(child: &mut Child, grace: Duration) -> Option<i32> {
@@ -348,7 +387,9 @@ if [ -n \"$m\" ] && ! printf '%s\\n' \"$m\" | grep -qx '{want_mac}'; then \
 echo 'SSH address belongs to another virtual machine.' >&2; exit 42; fi; \
 stty sane 2>/dev/null; printf '\\033]777;vmm-ready\\007'; \
 export TERM=xterm-256color COLORTERM=truecolor; \
-s=\"${{SHELL:-/bin/bash}}\"; if [ -x \"$s\" ]; then exec \"$s\" -l; else exec /bin/sh -i; fi"
+s=\"${{SHELL:-/bin/bash}}\"; \
+if [ -x \"$s\" ]; then printf '\\033]777;vmm-shell;%s\\007' \"${{s##*/}}\"; exec \"$s\" -l; \
+else printf '\\033]777;vmm-shell;sh\\007'; exec /bin/sh -i; fi"
     )
 }
 
@@ -364,7 +405,6 @@ fn attempt_ssh_session(
         .try_clone()
         .map_err(|err| anyhow!("dup pty master: {err}"))?;
     let master_reader = pty.master;
-    let master_fd = pty.master_fd;
 
     let remote_cmd = remote_session_command(want_mac);
     let mut cmd = ssh::isolated_ssh_command(private, ssh::ssh_port(), 4);
@@ -439,7 +479,7 @@ fn attempt_ssh_session(
         }
         let next_size = (state.cols, state.rows);
         if next_size != applied_size {
-            resize_pty(master_fd, Some(ssh_pid), next_size.0, next_size.1);
+            resize_pty(master_writer.as_fd(), Some(ssh_pid), next_size.0, next_size.1);
             applied_size = next_size;
         }
 
@@ -526,7 +566,7 @@ fn attempt_ssh_session(
                     }
                 }
                 StdinMsg::Op(InputOp::Resize { cols, rows }) => {
-                    resize_pty(master_fd, Some(ssh_pid), cols, rows);
+                    resize_pty(writer.as_fd(), Some(ssh_pid), cols, rows);
                 }
                 StdinMsg::Op(InputOp::CtrlC) => {
                     if writer.write_all(b"\x03").is_err() || writer.flush().is_err() {
@@ -587,7 +627,7 @@ pub fn run(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<()> {
-    ssh::own_group();
+    own_group();
     if let Some(support) = ssh::support_dir_for_disk(disk) {
         let _ = ssh::ensure_for_support(&support);
     }
@@ -771,30 +811,15 @@ mod tests {
         assert!(cmd.contains("02:56:4d:4d:09:35"));
         assert!(cmd.contains("exit 42"));
         assert!(cmd.contains("vmm-ready"));
+        assert!(cmd.contains("vmm-shell"));
         assert!(cmd.contains("${SHELL:-/bin/bash}"));
     }
 
     #[test]
     fn open_raw_pty_and_resize_round_trip() -> Result<()> {
-        const TIOCGWINSZ: usize = 0x4008_7468;
         let pty = open_raw_pty(120, 36)?;
-        resize_pty(pty.master_fd, None, 140, 42);
-        let mut ws = WinSize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let rc = unsafe {
-            ioctl(
-                pty.master_fd,
-                TIOCGWINSZ,
-                &mut ws as *mut WinSize as *mut c_void,
-            )
-        };
-        assert_eq!(rc, 0);
-        assert_eq!(ws.ws_col, 140);
-        assert_eq!(ws.ws_row, 42);
+        resize_pty(pty.master.as_fd(), None, 140, 42);
+        assert_eq!(pty_sys::get_size(pty.master.as_fd())?, (140, 42));
         Ok(())
     }
 }

@@ -3,6 +3,144 @@ import AppKit
 import CoreGraphics
 import Virtualization
 
+enum RustBridge {
+    static func packShort(_ s: String) -> vmm_str64_t {
+        var out = vmm_str64_t()
+        let utf8 = Array(s.utf8)
+        let count = min(utf8.count, 62)
+        out.len = UInt8(count)
+        out.present = 1
+        if count > 0 {
+            withUnsafeMutableBytes(of: &out.data) { dst in
+                utf8.withUnsafeBytes { src in
+                    if let srcBase = src.baseAddress {
+                        dst.baseAddress?.copyMemory(from: srcBase, byteCount: count)
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    static func unpackOptionalShort(_ raw: vmm_str64_t) -> String? {
+        guard raw.present != 0 else { return nil }
+        let count = min(Int(raw.len), 62)
+        guard count > 0 else { return "" }
+        var copy = raw.data
+        return withUnsafeBytes(of: &copy) { ptr in
+            String(decoding: UnsafeRawBufferPointer(start: ptr.baseAddress, count: count), as: UTF8.self)
+        }
+    }
+
+    static func unpackShort(_ raw: vmm_str64_t) -> String {
+        unpackOptionalShort(raw) ?? ""
+    }
+
+    static func packInput(_ s: String) -> vmm_in_chunk_t {
+        let utf8 = Array(s.utf8)
+        let cap = 4080
+        if utf8.count <= cap {
+            var chunk = vmm_in_chunk_t()
+            chunk.len = UInt16(utf8.count)
+            chunk.finish = 1
+            if !utf8.isEmpty {
+                withUnsafeMutableBytes(of: &chunk.data) { dst in
+                    utf8.withUnsafeBytes { src in
+                        if let srcBase = src.baseAddress {
+                            dst.baseAddress?.copyMemory(from: srcBase, byteCount: utf8.count)
+                        }
+                    }
+                }
+            }
+            return chunk
+        }
+        var streamID: UInt64 = 0
+        var offset = 0
+        while utf8.count - offset > cap {
+            var part = vmm_in_chunk_t()
+            part.stream_id = streamID
+            part.len = UInt16(cap)
+            part.finish = 0
+            withUnsafeMutableBytes(of: &part.data) { dst in
+                utf8.withUnsafeBytes { src in
+                    if let srcBase = src.baseAddress {
+                        dst.baseAddress?.copyMemory(from: srcBase.advanced(by: offset), byteCount: cap)
+                    }
+                }
+            }
+            streamID = vmm_in_push(part)
+            offset += cap
+        }
+        let tailCount = utf8.count - offset
+        var finalChunk = vmm_in_chunk_t()
+        finalChunk.stream_id = streamID
+        finalChunk.len = UInt16(tailCount)
+        finalChunk.finish = 1
+        if tailCount > 0 {
+            withUnsafeMutableBytes(of: &finalChunk.data) { dst in
+                utf8.withUnsafeBytes { src in
+                    if let srcBase = src.baseAddress {
+                        dst.baseAddress?.copyMemory(from: srcBase.advanced(by: offset), byteCount: tailCount)
+                    }
+                }
+            }
+        }
+        return finalChunk
+    }
+
+    static func unpackOptionalOutput(_ first: vmm_out_chunk_t) -> (Int32, String?) {
+        guard first.present != 0 else { return (first.code, nil) }
+        let cap = 4080
+        if first.more == 0 {
+            let count = min(Int(first.len), cap)
+            guard count > 0 else { return (first.code, "") }
+            var copy = first.data
+            let str = withUnsafeBytes(of: &copy) { ptr in
+                String(decoding: UnsafeRawBufferPointer(start: ptr.baseAddress, count: count), as: UTF8.self)
+            }
+            return (first.code, str)
+        }
+        var acc = Data()
+        var cur = first
+        while true {
+            let count = min(Int(cur.len), cap)
+            if count > 0 {
+                var copy = cur.data
+                withUnsafeBytes(of: &copy) { ptr in
+                    if let base = ptr.baseAddress {
+                        acc.append(base.assumingMemoryBound(to: UInt8.self), count: count)
+                    }
+                }
+            }
+            guard cur.more != 0, cur.stream_id != 0 else { break }
+            cur = vmm_out_pull(cur.stream_id)
+        }
+        return (first.code, String(decoding: acc, as: UTF8.self))
+    }
+
+    static func unpackOutput(_ first: vmm_out_chunk_t) -> String {
+        unpackOptionalOutput(first).1 ?? ""
+    }
+
+    static func call(_ payload: [String: Any]) -> (Int32, String) {
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return (1, "")
+        }
+        let (code, text) = unpackOptionalOutput(vmm_call(packInput(json)))
+        return (code, text ?? "")
+    }
+
+    static func colorFromRGBA(_ rgba: UInt32) -> NSColor {
+        NSColor(
+            srgbRed: CGFloat((rgba >> 24) & 0xFF) / 255.0,
+            green: CGFloat((rgba >> 16) & 0xFF) / 255.0,
+            blue: CGFloat((rgba >> 8) & 0xFF) / 255.0,
+            alpha: CGFloat(rgba & 0xFF) / 255.0
+        )
+    }
+}
+
 /// Shared window sizes across scenes and views.
 enum WindowMetrics {
     static let pagePad: CGFloat = 24
@@ -20,10 +158,7 @@ enum WindowMetrics {
             ?? NSRect(origin: .zero, size: fallbackStage)
     }
 
-    static var defaultStage: CGSize {
-        visibleFrame().size
-    }
-
+    static var defaultStage: CGSize { visibleFrame().size }
     static var quickStart: CGSize { defaultStage }
     static var library: CGSize { defaultStage }
 }
@@ -39,10 +174,7 @@ enum Guest {
     static let aspect = CGFloat(scanout.width) / CGFloat(scanout.height)
     static let installerMin = CGSize(width: CGFloat(scanout.width) / 2, height: CGFloat(scanout.height) / 2)
     static let thumbnail = CGSize(width: CGFloat(scanout.width) / 8, height: CGFloat(scanout.height) / 8)
-    static let cloneGuest: CGSize = {
-        let width: CGFloat = 800
-        return CGSize(width: width, height: width / aspect)
-    }()
+    static let cloneGuest = CGSize(width: 800, height: 800 / aspect)
 
     static func boot(iso: URL, preseed: URL, disk: URL) throws -> VZVirtualMachine {
         try machine(disk: disk, extra: [iso, preseed], pointer: false)
@@ -52,7 +184,6 @@ enum Guest {
         try machine(disk: disk, extra: [], pointer: pointer, keyboard: pointer)
     }
 
-    /// Locally administered MAC, stable for this disk, computed in Rust so the DHCP lease matches.
     static func macString(for disk: URL) -> String? {
         Worker.status(disk: disk).mac
     }
@@ -82,14 +213,13 @@ enum Guest {
         let loader = VZEFIBootLoader()
         loader.variableStore = try efiStore(beside: disk, fresh: isInstaller)
         config.bootLoader = loader
-        var devices: [VZStorageDeviceConfiguration] = []
-        for url in extra {
-            devices.append(try usb(url, readOnly: true))
+        var devices: [VZStorageDeviceConfiguration] = try extra.map {
+            VZUSBMassStorageDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(url: $0, readOnly: true))
         }
-        devices.append(try guestDisk(disk))
+        devices.append(VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(url: disk, readOnly: false)))
         let seed = disk.deletingLastPathComponent().appendingPathComponent("cidata.img")
         if FileManager.default.fileExists(atPath: seed.path) {
-            devices.append(try virtioReadOnly(seed))
+            devices.append(VZVirtioBlockDeviceConfiguration(attachment: try VZDiskImageStorageDeviceAttachment(url: seed, readOnly: true)))
         }
         config.storageDevices = devices
         let graphics = VZVirtioGraphicsDeviceConfiguration()
@@ -136,24 +266,9 @@ enum Guest {
         try id.dataRepresentation.write(to: url, options: .atomic)
         return id
     }
-
-    private static func usb(_ url: URL, readOnly: Bool) throws -> VZUSBMassStorageDeviceConfiguration {
-        let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: readOnly)
-        return VZUSBMassStorageDeviceConfiguration(attachment: attachment)
-    }
-
-    private static func guestDisk(_ url: URL) throws -> VZVirtioBlockDeviceConfiguration {
-        let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: false)
-        return VZVirtioBlockDeviceConfiguration(attachment: attachment)
-    }
-
-    private static func virtioReadOnly(_ url: URL) throws -> VZVirtioBlockDeviceConfiguration {
-        let attachment = try VZDiskImageStorageDeviceAttachment(url: url, readOnly: true)
-        return VZVirtioBlockDeviceConfiguration(attachment: attachment)
-    }
 }
 
-/// CPU and memory beside the disk. Rust stores the file. Swift only clamps to what this Mac will boot.
+/// CPU and memory beside the disk. Rust stores the file; Swift clamps to what this Mac will boot.
 enum GuestHardware {
     static let defaultCPU = 2
     static let defaultMemoryGB = 2
@@ -166,19 +281,17 @@ enum GuestHardware {
     static func clamp(cpuCount: Int, memoryGB: Int) -> (cpu: Int, memoryGB: Int) {
         let minCPU = max(1, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
         let maxCPU = max(minCPU, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
+        let gib: UInt64 = 1024 * 1024 * 1024
         let minBytes = VZVirtualMachineConfiguration.minimumAllowedMemorySize
         let maxBytes = max(minBytes, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
-        let minGB = max(1, Int((minBytes + (1024 * 1024 * 1024) - 1) / (1024 * 1024 * 1024)))
-        let maxGB = max(minGB, Int(maxBytes / (1024 * 1024 * 1024)))
-        return (
-            min(max(cpuCount, minCPU), maxCPU),
-            min(max(memoryGB, minGB), maxGB)
-        )
+        let minGB = max(1, Int((minBytes + gib - 1) / gib))
+        let maxGB = max(minGB, Int(maxBytes / gib))
+        return (min(max(cpuCount, minCPU), maxCPU), min(max(memoryGB, minGB), maxGB))
     }
 
     static func save(beside disk: URL, cpu: Int, memoryGB: Int) -> String? {
-        let hardware = clamp(cpuCount: cpu, memoryGB: memoryGB)
-        return Worker.hardware(disk: disk, cpu: hardware.cpu, memoryGB: hardware.memoryGB) == nil
+        let hw = clamp(cpuCount: cpu, memoryGB: memoryGB)
+        return Worker.hardware(disk: disk, cpu: hw.cpu, memoryGB: hw.memoryGB) == nil
             ? "Could not save CPU and memory."
             : nil
     }
@@ -190,16 +303,17 @@ struct SSHProbeStatus: Equatable {
     var ip: String?
 }
 
-/// Rust checks the login proof, queries DHCP leases / ARP / open port 22, and logs in with the host key.
+/// Rust checks the login proof, queries DHCP leases / ARP / open port 22, and builds isolated SSH commands.
 enum GuestSSH {
-    static func loggedIn(beside disk: URL) -> Bool {
-        Worker.status(disk: disk).loggedIn
+    static func activeIP(running: Bool, paused: Bool, primary: String?, fallback: String?) -> String? {
+        guard running && !paused else { return nil }
+        if let primary, !primary.isEmpty { return primary }
+        if let fallback, !fallback.isEmpty { return fallback }
+        return nil
     }
 
-    static func probe(beside disk: URL, done: @escaping (Bool) -> Void) {
-        Worker.probe(disk: disk) { status in
-            done(status.verified)
-        }
+    static func loggedIn(beside disk: URL) -> Bool {
+        Worker.status(disk: disk).loggedIn
     }
 
     static func probeStatus(beside disk: URL, done: @escaping (SSHProbeStatus) -> Void) {
@@ -215,18 +329,7 @@ enum GuestSSH {
     }
 
     static func commandString(beside disk: URL, ip: String) -> String {
-        let cleanIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cmd = Worker.sshCommand(disk: disk, ip: cleanIP) {
-            return cmd
-        }
-        let support = disk
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let keyPath = support.appendingPathComponent("ssh/id_ed25519").path
-        let quotedKey = "'" + keyPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let target = cleanIP.contains(":") && !cleanIP.hasPrefix("[") ? "[\(cleanIP)]" : cleanIP
-        return "ssh -F /dev/null -i \(quotedKey) -o IdentityAgent=none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -- \(Guest.user)@\(target)"
+        Worker.sshCommand(disk: disk, ip: ip.trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
     }
 
     static func openTerminal(beside disk: URL, ip: String?) {

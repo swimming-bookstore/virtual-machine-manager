@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Disk worker for Virtual Machine Manager. Downloads the Debian installer and checks its signature."
 
+[lib]
+name = "virtual_machine_worker"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
 [[bin]]
 name = "virtual-machine-worker"
 path = "src/main.rs"
