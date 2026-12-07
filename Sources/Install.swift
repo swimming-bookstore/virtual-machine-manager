@@ -1160,6 +1160,7 @@ final class GuestSession: ObservableObject {
     var onStopOrPause: ((Bool) -> Void)?
     private let callbacks = MachineDelegate()
     private var generation = 0
+    var currentGeneration: Int { generation }
     private(set) var machine: VZVirtualMachine?
     private var diskURL: URL?
     private var started = false
@@ -1417,6 +1418,7 @@ final class GuestSession: ObservableObject {
     }
 
     private func boot(_ make: () throws -> VZVirtualMachine) {
+        starting = true
         do {
             let vm = try make()
             bind(vm)
@@ -1464,17 +1466,19 @@ final class GuestSession: ObservableObject {
         }
     }
 
-    private func restorePaused(pointer: Bool) {
+    private func restorePaused(pointer: Bool, attachAudio: Bool = true) {
         guard let disk = diskURL else { return }
         if !GuestPause.hasMachineID(beside: disk) {
             dropUnrestorablePause(disk, pointer: pointer)
             return
         }
+        #if arch(arm64)
+        starting = true
         paused = true
         headline = "Resuming Debian."
         let vm: VZVirtualMachine
         do {
-            vm = try Guest.boot(disk: disk, pointer: pointer)
+            vm = try Guest.boot(disk: disk, pointer: pointer, attachAudio: attachAudio)
         } catch {
             starting = false
             paused = true
@@ -1486,17 +1490,23 @@ final class GuestSession: ObservableObject {
         }
         bind(vm)
         let token = generation
-        let failed: (String) -> Void = { [weak self] message in
-            DispatchQueue.main.async { self?.restoreFailed(token, message) }
-        }
         let resumed: (String?) -> Void = { [weak self] message in
             DispatchQueue.main.async {
                 self?.resumeFinished(token, disk: disk, restoredFromFile: true, message: message)
             }
         }
         vm.restoreMachineStateFrom(url: GuestPause.state(beside: disk)) { [weak self] (error: Error?) in
-            if let message = failureText(error) {
-                failed(message)
+            if let error {
+                DispatchQueue.main.async {
+                    self?.handleRestoreError(
+                        token,
+                        vm: vm,
+                        disk: disk,
+                        pointer: pointer,
+                        attachAudio: attachAudio,
+                        error: error
+                    )
+                }
                 return
             }
             DispatchQueue.main.async {
@@ -1509,18 +1519,70 @@ final class GuestSession: ObservableObject {
                 }
             }
         }
+        #else
+        dropUnrestorablePause(disk, pointer: pointer)
+        #endif
     }
 
-    private func dropUnrestorablePause(_ disk: URL, pointer: Bool) {
+    func handleRestoreError(
+        _ token: Int,
+        vm: VZVirtualMachine?,
+        disk: URL,
+        pointer: Bool,
+        attachAudio: Bool,
+        error: Error,
+        retryLegacyAudio: ((URL, Bool) -> Void)? = nil,
+        fallbackColdBoot: ((URL, Bool) -> Void)? = nil
+    ) {
+        guard token == generation, machine === vm else { return }
+        let nsError = error as NSError
+        if nsError.domain == VZErrorDomain && nsError.code == VZError.Code.restore.rawValue {
+            dropMachine(keepStarting: true)
+            if attachAudio {
+                if let retryLegacyAudio {
+                    retryLegacyAudio(disk, pointer)
+                } else {
+                    restorePaused(pointer: pointer, attachAudio: false)
+                }
+            } else if let fallbackColdBoot {
+                fallbackColdBoot(disk, pointer)
+            } else {
+                dropUnrestorablePause(disk, pointer: pointer)
+            }
+            return
+        }
+        restoreFailed(token, failureText(error) ?? error.localizedDescription)
+    }
+
+    func dropUnrestorablePause(
+        _ disk: URL,
+        pointer: Bool,
+        startBoot: ((URL, Bool) -> Void)? = nil
+    ) {
+        generation += 1
+        callbacks.token = generation
+        let clearToken = generation
+        diskURL = disk
+        started = true
+        starting = true
+        stopped = false
         paused = false
         loadedPreviewPath = nil
         pausePreview = nil
+        headline = "Saved state could not be restored. Starting Debian."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = Worker.clearPaused(disk: disk)
-            DispatchQueue.main.async { self?.publishLibrary() }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.publishLibrary()
+                guard clearToken == self.generation, !self.stopped else { return }
+                if let startBoot {
+                    startBoot(disk, pointer)
+                } else {
+                    self.boot { try Guest.boot(disk: disk, pointer: pointer) }
+                }
+            }
         }
-        headline = "Starting Debian."
-        boot { try Guest.boot(disk: disk, pointer: pointer) }
     }
 
     private func restoreFailed(_ token: Int, _ message: String) {
@@ -1606,12 +1668,17 @@ final class GuestSession: ObservableObject {
         guard token == generation, let vm = machine else { return }
         let url = GuestPause.state(beside: disk)
         _ = try? FileManager.default.removeItem(at: url)
+        #if arch(arm64)
         let saved: (String?) -> Void = { [weak self] message in
             DispatchQueue.main.async { self?.pauseSaved(token, disk: disk, url: url, frame: frame, message: message) }
         }
         vm.saveMachineStateTo(url: url) { (error: Error?) in
             saved(failureText(error))
         }
+        #else
+        _ = vm
+        pauseSaved(token, disk: disk, url: url, frame: frame, message: "Saving paused virtual machine state requires Apple silicon.")
+        #endif
     }
 
     private var currentPane: GuestPane? {
@@ -1708,10 +1775,12 @@ final class GuestSession: ObservableObject {
         }
     }
 
-    private func dropMachine(keepPausing: Bool = false) {
+    private func dropMachine(keepPausing: Bool = false, keepStarting: Bool = false) {
         generation += 1
         callbacks.token = generation
-        starting = false
+        if !keepStarting {
+            starting = false
+        }
         if !keepPausing {
             pausing = false
             finishPauseCompletions()

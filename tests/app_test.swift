@@ -2360,6 +2360,283 @@ func testRightMenuEndToEnd() throws {
     }, "Confirming Stop in sheet dismisses sheet and stops VM")
 }
 
+func testGuestAudioDeviceConfiguration() throws {
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    let dir = support.appendingPathComponent("machines/AudioTest", isDirectory: true)
+    let disk = dir.appendingPathComponent("disk.img")
+    try writePartitionedDisk(at: disk, gib: 8)
+    let iso = support.appendingPathComponent("boot.iso")
+    let preseed = support.appendingPathComponent("preseed.img")
+    try writePartitionedDisk(at: iso, gib: 1)
+    try writePartitionedDisk(at: preseed, gib: 1)
+
+    let guestConfig = try Guest.configuration(disk: disk, extra: [], pointer: true, keyboard: true)
+    try checkEqual(guestConfig.audioDevices.count, 1, "guest VM attaches one VirtIO sound device")
+    guard let sound = guestConfig.audioDevices.first as? VZVirtioSoundDeviceConfiguration else {
+        throw CheckError(description: "guest audio device is not VZVirtioSoundDeviceConfiguration")
+    }
+    try checkEqual(sound.streams.count, 1, "VirtIO sound device exposes output stream")
+    guard let output = sound.streams.first as? VZVirtioSoundDeviceOutputStreamConfiguration else {
+        throw CheckError(description: "VirtIO sound stream is not VZVirtioSoundDeviceOutputStreamConfiguration")
+    }
+    try check(output.sink is VZHostAudioOutputStreamSink, "VirtIO sound output routes to host audio output sink")
+
+    let headlessConfig = try Guest.configuration(
+        disk: disk,
+        extra: [],
+        pointer: false,
+        keyboard: false,
+        attachAudio: true,
+        hostAudio: false
+    )
+    try checkEqual(headlessConfig.audioDevices.count, 1, "headless SSH-verify VM preserves VirtIO sound PCI device")
+    guard let headlessSound = headlessConfig.audioDevices.first as? VZVirtioSoundDeviceConfiguration,
+          let headlessOutput = headlessSound.streams.first as? VZVirtioSoundDeviceOutputStreamConfiguration else {
+        throw CheckError(description: "headless audio stream missing")
+    }
+    try check(headlessOutput.sink == nil, "headless SSH-verify VM omits host audio sink so CoreAudio stays untouched")
+
+    let legacyConfig = try Guest.configuration(
+        disk: disk,
+        extra: [],
+        pointer: true,
+        keyboard: true,
+        attachAudio: false
+    )
+    try check(legacyConfig.audioDevices.isEmpty, "legacy restore configuration omits audio device")
+
+    let installerConfig = try Guest.configuration(disk: disk, extra: [iso, preseed], pointer: false, keyboard: false)
+    try check(installerConfig.audioDevices.isEmpty, "installer VM does not attach an audio device")
+
+    if ProcessInfo.processInfo.environment["VMM_VZ_TESTS"] == "1" {
+        try guestConfig.validate()
+        try headlessConfig.validate()
+        try legacyConfig.validate()
+        #if arch(arm64)
+        try guestConfig.validateSaveRestoreSupport()
+        try headlessConfig.validateSaveRestoreSupport()
+        try legacyConfig.validateSaveRestoreSupport()
+        #endif
+    }
+}
+
+func testRestoreErrorFallbackAndPauseCleanupRace() throws {
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    let snapDir = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+    try writePartitionedDisk(at: snapDir.appendingPathComponent("disk.img"), gib: 8)
+    try Data("efi".utf8).write(to: snapDir.appendingPathComponent("nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+    try checkEqual(Worker.snapshot(dir: support), nil)
+
+    guard case .success(let alphaDisk) = Worker.cloneMachine(dir: support, name: "RestoreAlpha") else {
+        throw CheckError(description: "failed to clone RestoreAlpha")
+    }
+    let alphaURL = URL(fileURLWithPath: alphaDisk)
+    let alphaDir = alphaURL.deletingLastPathComponent()
+    try Data("vz-legacy".utf8).write(to: GuestPause.state(beside: alphaURL))
+    try makeSolidPNG(color: .green).write(to: GuestPause.preview(beside: alphaURL))
+    try checkEqual(Worker.markPaused(disk: alphaURL), nil)
+
+    // Renaming while paused intentionally defers rewriting cidata.img until the next unpaused prepare_boot.
+    guard case .success(let renamedDisk) = Worker.renameMachine(dir: support, disk: alphaDisk, name: "RestoreRenamed") else {
+        throw CheckError(description: "failed to rename paused RestoreAlpha")
+    }
+    let renamedURL = URL(fileURLWithPath: renamedDisk)
+    let renamedDir = renamedURL.deletingLastPathComponent()
+    let seedBefore = try Data(contentsOf: renamedDir.appendingPathComponent("cidata.img"))
+    try check(
+        seedBefore.range(of: Data("local-hostname: restorerenamed".utf8)) == nil,
+        "paused rename defers cidata.img rewrite until unpaused boot"
+    )
+
+    // 1. VZError.restore with attachAudio == true retries legacy attachAudio == false first without deleting pause state.
+    let session = GuestSession(
+        disk: renamedDisk,
+        paused: true,
+        previewPath: GuestPause.preview(beside: renamedURL).path
+    )
+    let restoreErr = NSError(domain: VZErrorDomain, code: VZError.Code.restore.rawValue)
+    var retriedLegacy = false
+    session.stopped = false
+    session.handleRestoreError(
+        session.currentGeneration,
+        vm: nil,
+        disk: renamedURL,
+        pointer: true,
+        attachAudio: true,
+        error: restoreErr,
+        retryLegacyAudio: { disk, pointer in
+            retriedLegacy = (disk == renamedURL && pointer)
+        }
+    )
+    try check(retriedLegacy, "VZError.restore with attachAudio=true retries legacy audio-less restore first")
+    try check(GuestPause.isPaused(beside: renamedURL), "legacy retry preserves paused.vzvmsave on disk")
+
+    // 2. Non-VZError.restore errors fail cleanly without deleting paused.vzvmsave.
+    let internalErr = NSError(
+        domain: VZErrorDomain,
+        code: VZError.Code.internalError.rawValue,
+        userInfo: [NSLocalizedDescriptionKey: "Internal error"]
+    )
+    session.handleRestoreError(
+        session.currentGeneration,
+        vm: nil,
+        disk: renamedURL,
+        pointer: true,
+        attachAudio: false,
+        error: internalErr
+    )
+    try check(session.paused && session.stopped && !session.starting, "non-restore error returns session to paused+stopped")
+    try checkEqual(session.error, "Internal error")
+    try check(GuestPause.isPaused(beside: renamedURL), "non-restore error keeps paused.vzvmsave intact")
+
+    // 3. VZError.restore after legacy retry falls back via dropUnrestorablePause:
+    //    keeps starting == true throughout, finishes clearPaused BEFORE cold boot, and lets prepare_boot refresh cidata.img.
+    session.error = nil
+    try Data("192.168.64.55\n".utf8).write(to: renamedDir.appendingPathComponent("ip"))
+    try Data("ok\n".utf8).write(to: renamedDir.appendingPathComponent("ssh-ready"))
+
+    var coldBootRan = false
+    var startingAtBoot = false
+    var pausedClearedBeforeBoot = false
+    var staleSSHFilesClearedBeforeBoot = false
+    session.stopped = false
+    session.handleRestoreError(
+        session.currentGeneration,
+        vm: nil,
+        disk: renamedURL,
+        pointer: true,
+        attachAudio: false,
+        error: restoreErr,
+        fallbackColdBoot: { disk, pointer in
+            session.dropUnrestorablePause(disk, pointer: pointer) { bootDisk, bootPointer in
+                startingAtBoot = session.starting
+                pausedClearedBeforeBoot = !GuestPause.isPaused(beside: bootDisk)
+                staleSSHFilesClearedBeforeBoot = !FileManager.default.fileExists(atPath: renamedDir.appendingPathComponent("ip").path)
+                    && !FileManager.default.fileExists(atPath: renamedDir.appendingPathComponent("ssh-ready").path)
+                _ = try? Guest.configuration(disk: bootDisk, extra: [], pointer: bootPointer, keyboard: bootPointer)
+                coldBootRan = true
+            }
+        }
+    )
+    try check(session.starting, "fallback cold boot keeps starting == true so Pause and quit-pause cannot fire early")
+    try check(!session.paused && !session.stopped, "fallback cold boot transitions out of paused while starting")
+    try check(session.pausePreview == nil, "fallback cold boot clears stale pause preview")
+    try check(!session.needsPauseOnQuit, "starting fallback cold boot does not trigger needsPauseOnQuit")
+
+    let fallbackDeadline = Date().addingTimeInterval(3.0)
+    while !coldBootRan && Date() < fallbackDeadline {
+        pumpMainRunLoop(0.02)
+    }
+    try check(coldBootRan, "dropUnrestorablePause invoked cold boot after clearing pause state")
+    try check(startingAtBoot, "starting remained true until cold boot began")
+    try check(pausedClearedBeforeBoot, "Worker.clearPaused completed before Guest.configuration ran")
+    try check(staleSSHFilesClearedBeforeBoot, "stale ip and ssh-ready were removed before cold boot")
+    let seedAfter = try Data(contentsOf: renamedDir.appendingPathComponent("cidata.img"))
+    try check(
+        seedAfter.range(of: Data("local-hostname: restorerenamed".utf8)) != nil,
+        "prepare_boot refreshed cidata.img for renamed VM once clearPaused finished first"
+    )
+    session.halt()
+
+    // 4. Calling halt() while clearPaused is in flight cancels the pending cold boot.
+    guard case .success(let cancelDisk) = Worker.cloneMachine(dir: support, name: "RestoreCancel") else {
+        throw CheckError(description: "failed to clone RestoreCancel")
+    }
+    let cancelURL = URL(fileURLWithPath: cancelDisk)
+    try Data("vz-cancel".utf8).write(to: GuestPause.state(beside: cancelURL))
+    try checkEqual(Worker.markPaused(disk: cancelURL), nil)
+    let cancelSession = GuestSession(disk: cancelDisk, paused: true, previewPath: nil)
+    var cancelledBootRan = false
+    cancelSession.dropUnrestorablePause(cancelURL, pointer: true) { _, _ in
+        cancelledBootRan = true
+    }
+    cancelSession.halt()
+    let clearDeadline = Date().addingTimeInterval(3.0)
+    while GuestPause.isPaused(beside: cancelURL) && Date() < clearDeadline {
+        pumpMainRunLoop(0.02)
+    }
+    pumpMainRunLoop(0.05)
+    try check(!GuestPause.isPaused(beside: cancelURL), "clearPaused still cleans up pause files after halt()")
+    try check(!cancelledBootRan, "halt() during clearPaused cancels cold boot")
+    try check(cancelSession.stopped && !cancelSession.starting, "cancelled session stays stopped")
+    _ = alphaDir
+
+    // 5. Live Virtualization check (signed + hypervisor): a VM saved without audio resumes cleanly via legacy retry.
+    #if arch(arm64)
+    if ProcessInfo.processInfo.environment["VMM_VZ_TESTS"] == "1" {
+        guard case .success(let liveDisk) = Worker.cloneMachine(dir: support, name: "RestoreLiveLegacy") else {
+            throw CheckError(description: "failed to clone RestoreLiveLegacy")
+        }
+        let liveURL = URL(fileURLWithPath: liveDisk)
+        if let legacyVM = try? Guest.boot(disk: liveURL, pointer: true, attachAudio: false) {
+            var started = false
+            legacyVM.start { res in
+                if case .success = res { started = true }
+            }
+            let startLimit = Date().addingTimeInterval(5.0)
+            while !started && legacyVM.state != .error && Date() < startLimit {
+                pumpMainRunLoop(0.05)
+            }
+            if started {
+                var pausedOK = false
+                legacyVM.pause { res in
+                    if case .success = res { pausedOK = true }
+                }
+                let pauseLimit = Date().addingTimeInterval(5.0)
+                while !pausedOK && Date() < pauseLimit {
+                    pumpMainRunLoop(0.05)
+                }
+                try check(pausedOK, "legacy audio-less VM paused")
+
+                let saveURL = GuestPause.state(beside: liveURL)
+                var saveErr: Error?
+                var saveDone = false
+                legacyVM.saveMachineStateTo(url: saveURL) { err in
+                    saveErr = err
+                    saveDone = true
+                }
+                let saveLimit = Date().addingTimeInterval(10.0)
+                while !saveDone && Date() < saveLimit {
+                    pumpMainRunLoop(0.05)
+                }
+                try check(saveErr == nil, "legacy audio-less VM saved state: \(String(describing: saveErr))")
+                try checkEqual(Worker.markPaused(disk: liveURL), nil)
+
+                var stopDone = false
+                legacyVM.stop { _ in stopDone = true }
+                let stopLimit = Date().addingTimeInterval(5.0)
+                while !stopDone && Date() < stopLimit {
+                    pumpMainRunLoop(0.05)
+                }
+
+                let liveSession = GuestSession(disk: liveDisk, paused: true, previewPath: nil)
+                defer { liveSession.halt() }
+                liveSession.bootDisk(liveDisk, pointer: true)
+                let resumeLimit = Date().addingTimeInterval(10.0)
+                while (liveSession.starting || liveSession.paused || liveSession.stopped) && liveSession.error == nil && Date() < resumeLimit {
+                    pumpMainRunLoop(0.05)
+                }
+                try checkEqual(liveSession.error, nil, "resuming pre-audio paused VM succeeded via legacy retry")
+                try check(!liveSession.stopped && !liveSession.paused && !liveSession.starting, "pre-audio paused VM resumed to running")
+                try check(!GuestPause.isPaused(beside: liveURL), "resumed pre-audio VM cleared pause files")
+            }
+        }
+    }
+    #endif
+}
+
 @main
 enum AppIntegrationTests {
     static func main() {
@@ -2407,6 +2684,8 @@ enum AppIntegrationTests {
             try testSidePanelStateAndSharedShellSlot()
             try testRunningSidePanelDoesNotPaintOverMainAreaOrHeader()
             try testRightMenuEndToEnd()
+            try testGuestAudioDeviceConfiguration()
+            try testRestoreErrorFallbackAndPauseCleanupRace()
             print("SWIFT_APP_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))
