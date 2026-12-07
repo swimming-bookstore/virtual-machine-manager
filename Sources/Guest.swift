@@ -190,6 +190,12 @@ enum Guest {
 
     /// A HID boot keyboard makes Keyboard configuration a critical question, so the installer does not get one.
     private static func machine(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachine {
+        let config = try configuration(disk: disk, extra: extra, pointer: pointer, keyboard: keyboard)
+        try config.validate()
+        return VZVirtualMachine(configuration: config)
+    }
+
+    static func configuration(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachineConfiguration {
         let isInstaller = !extra.isEmpty
         if isInstaller {
             let dir = disk.deletingLastPathComponent()
@@ -225,11 +231,19 @@ enum Guest {
         let graphics = VZVirtioGraphicsDeviceConfiguration()
         graphics.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: scanout.width, heightInPixels: scanout.height)]
         config.graphicsDevices = [graphics]
+        config.audioDevices = isInstaller ? [] : [audio()]
         config.keyboards = extra.isEmpty && keyboard ? [VZUSBKeyboardConfiguration()] : []
         config.pointingDevices = pointer ? [VZUSBScreenCoordinatePointingDeviceConfiguration()] : []
         config.networkDevices = [try network(disk: disk, macText: prepared.mac)]
-        try config.validate()
-        return VZVirtualMachine(configuration: config)
+        return config
+    }
+
+    static func audio() -> VZVirtioSoundDeviceConfiguration {
+        let sound = VZVirtioSoundDeviceConfiguration()
+        let output = VZVirtioSoundDeviceOutputStreamConfiguration()
+        output.sink = VZHostAudioOutputStreamSink()
+        sound.streams = [output]
+        return sound
     }
 
     private static func network(disk: URL, macText: String?) throws -> VZVirtioNetworkDeviceConfiguration {

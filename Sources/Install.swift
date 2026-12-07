@@ -1495,8 +1495,17 @@ final class GuestSession: ObservableObject {
             }
         }
         vm.restoreMachineStateFrom(url: GuestPause.state(beside: disk)) { [weak self] (error: Error?) in
-            if let message = failureText(error) {
-                failed(message)
+            if let error {
+                let nsError = error as NSError
+                if nsError.domain == VZErrorDomain && nsError.code == VZError.Code.restore.rawValue {
+                    DispatchQueue.main.async {
+                        guard let self, token == self.generation, self.machine === vm else { return }
+                        self.dropMachine()
+                        self.dropUnrestorablePause(disk, pointer: pointer)
+                    }
+                    return
+                }
+                failed(failureText(error) ?? error.localizedDescription)
                 return
             }
             DispatchQueue.main.async {

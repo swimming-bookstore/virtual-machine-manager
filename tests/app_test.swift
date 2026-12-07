@@ -2360,6 +2360,35 @@ func testRightMenuEndToEnd() throws {
     }, "Confirming Stop in sheet dismisses sheet and stops VM")
 }
 
+func testGuestAudioDeviceConfiguration() throws {
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    let dir = support.appendingPathComponent("machines/AudioTest", isDirectory: true)
+    let disk = dir.appendingPathComponent("disk.img")
+    try writePartitionedDisk(at: disk, gib: 8)
+    let iso = support.appendingPathComponent("boot.iso")
+    let preseed = support.appendingPathComponent("preseed.img")
+    try writePartitionedDisk(at: iso, gib: 1)
+    try writePartitionedDisk(at: preseed, gib: 1)
+
+    let guestConfig = try Guest.configuration(disk: disk, extra: [], pointer: true, keyboard: true)
+    try checkEqual(guestConfig.audioDevices.count, 1, "guest VM attaches one VirtIO sound device")
+    guard let sound = guestConfig.audioDevices.first as? VZVirtioSoundDeviceConfiguration else {
+        throw CheckError(description: "guest audio device is not VZVirtioSoundDeviceConfiguration")
+    }
+    try checkEqual(sound.streams.count, 1, "VirtIO sound device exposes output stream")
+    guard let output = sound.streams.first as? VZVirtioSoundDeviceOutputStreamConfiguration else {
+        throw CheckError(description: "VirtIO sound stream is not VZVirtioSoundDeviceOutputStreamConfiguration")
+    }
+    try check(output.sink is VZHostAudioOutputStreamSink, "VirtIO sound output routes to host audio output sink")
+
+    let installerConfig = try Guest.configuration(disk: disk, extra: [iso, preseed], pointer: false, keyboard: false)
+    try check(installerConfig.audioDevices.isEmpty, "installer VM does not attach an audio device")
+}
+
 @main
 enum AppIntegrationTests {
     static func main() {
@@ -2407,6 +2436,7 @@ enum AppIntegrationTests {
             try testSidePanelStateAndSharedShellSlot()
             try testRunningSidePanelDoesNotPaintOverMainAreaOrHeader()
             try testRightMenuEndToEnd()
+            try testGuestAudioDeviceConfiguration()
             print("SWIFT_APP_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))
