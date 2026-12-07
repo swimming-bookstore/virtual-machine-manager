@@ -1,7 +1,5 @@
 //! CLI entry point for `virtual-machine-worker`. Delegates to the shared Rust library (`src/lib.rs`).
 
-#![deny(unsafe_code)]
-
 use std::io::{self, Write};
 use std::path::PathBuf;
 

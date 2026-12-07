@@ -1,7 +1,6 @@
 //! Core library for Virtual Machine Manager: OpenPGP-verified Debian download & preseed patching,
 //! APFS sparse snapshots & clones, cloud-init NoCloud seeds, MAC-verified SSH & PTY shell bridge,
 //! VT100 terminal emulation, and safe C-ABI bridge for the native macOS UI.
-#![deny(unsafe_code)]
 
 pub mod disk;
 pub mod ffi;

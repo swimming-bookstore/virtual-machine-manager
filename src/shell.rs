@@ -31,7 +31,6 @@ const IP_WAIT_INTERVAL: Duration = Duration::from_millis(900);
 const AUTH_RETRY_INTERVAL: Duration = Duration::from_millis(2200);
 
 /// Minimal safe boundary over Darwin PTY and process-group syscalls not exposed in Rust `std`.
-#[allow(unsafe_code)]
 mod pty_sys {
     use std::ffi::c_void;
     use std::fs::File;
