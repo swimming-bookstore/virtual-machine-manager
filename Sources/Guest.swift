@@ -180,8 +180,20 @@ enum Guest {
         try machine(disk: disk, extra: [iso, preseed], pointer: false)
     }
 
-    static func boot(disk: URL, pointer: Bool = false) throws -> VZVirtualMachine {
-        try machine(disk: disk, extra: [], pointer: pointer, keyboard: pointer)
+    static func boot(
+        disk: URL,
+        pointer: Bool = false,
+        attachAudio: Bool = true,
+        hostAudio: Bool? = nil
+    ) throws -> VZVirtualMachine {
+        try machine(
+            disk: disk,
+            extra: [],
+            pointer: pointer,
+            keyboard: pointer,
+            attachAudio: attachAudio,
+            hostAudio: hostAudio ?? pointer
+        )
     }
 
     static func macString(for disk: URL) -> String? {
@@ -189,13 +201,34 @@ enum Guest {
     }
 
     /// A HID boot keyboard makes Keyboard configuration a critical question, so the installer does not get one.
-    private static func machine(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachine {
-        let config = try configuration(disk: disk, extra: extra, pointer: pointer, keyboard: keyboard)
+    private static func machine(
+        disk: URL,
+        extra: [URL],
+        pointer: Bool,
+        keyboard: Bool = false,
+        attachAudio: Bool = true,
+        hostAudio: Bool = true
+    ) throws -> VZVirtualMachine {
+        let config = try configuration(
+            disk: disk,
+            extra: extra,
+            pointer: pointer,
+            keyboard: keyboard,
+            attachAudio: attachAudio,
+            hostAudio: hostAudio
+        )
         try config.validate()
         return VZVirtualMachine(configuration: config)
     }
 
-    static func configuration(disk: URL, extra: [URL], pointer: Bool, keyboard: Bool = false) throws -> VZVirtualMachineConfiguration {
+    static func configuration(
+        disk: URL,
+        extra: [URL],
+        pointer: Bool,
+        keyboard: Bool = false,
+        attachAudio: Bool = true,
+        hostAudio: Bool = true
+    ) throws -> VZVirtualMachineConfiguration {
         let isInstaller = !extra.isEmpty
         if isInstaller {
             let dir = disk.deletingLastPathComponent()
@@ -231,17 +264,19 @@ enum Guest {
         let graphics = VZVirtioGraphicsDeviceConfiguration()
         graphics.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: scanout.width, heightInPixels: scanout.height)]
         config.graphicsDevices = [graphics]
-        config.audioDevices = isInstaller ? [] : [audio()]
-        config.keyboards = extra.isEmpty && keyboard ? [VZUSBKeyboardConfiguration()] : []
+        config.audioDevices = (!isInstaller && attachAudio) ? [audio(hostOutput: hostAudio)] : []
+        config.keyboards = (!isInstaller && keyboard) ? [VZUSBKeyboardConfiguration()] : []
         config.pointingDevices = pointer ? [VZUSBScreenCoordinatePointingDeviceConfiguration()] : []
         config.networkDevices = [try network(disk: disk, macText: prepared.mac)]
         return config
     }
 
-    static func audio() -> VZVirtioSoundDeviceConfiguration {
+    private static func audio(hostOutput: Bool = true) -> VZVirtioSoundDeviceConfiguration {
         let sound = VZVirtioSoundDeviceConfiguration()
         let output = VZVirtioSoundDeviceOutputStreamConfiguration()
-        output.sink = VZHostAudioOutputStreamSink()
+        if hostOutput {
+            output.sink = VZHostAudioOutputStreamSink()
+        }
         sound.streams = [output]
         return sound
     }
