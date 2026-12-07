@@ -178,6 +178,7 @@ func testWorkerLibraryAndSession() throws {
     LibraryModel.noteWizardAsk()
     library.offerFirstName()
     try check(library.naming, "wizard completion prompts for first VM name")
+    try check(library.draftName.hasPrefix("My Debian "), "askName synchronously populates suggested name from Rust")
     library.cancelName()
     library.offerFirstName()
     try check(!library.naming, "prompt is one-shot")
@@ -267,6 +268,8 @@ func testWorkerLibraryAndSession() throws {
     try check(session.stopped)
     try check(!session.paused)
     try check(!session.pausing)
+    try check(!session.starting)
+    try check(!session.stopping)
     session.pauseGuest()
     try check(!session.pausing, "cannot start pausing while stopped")
 
@@ -932,6 +935,8 @@ func testTerminalBufferAndPersistentShellSessions() throws {
     // 1. OSC window title + SGR 256/TrueColor + bold + CR progress overwrite + BS
     buf.feed("\u{1b}]0;debian@vm: ~/app\u{07}")
     try checkEqual(buf.windowTitle, "debian@vm: ~/app", "OSC 0 sets terminal window title")
+    buf.feed("\u{1b}]777;vmm-shell;bash\u{07}")
+    try checkEqual(buf.shellName, "bash", "OSC 777 vmm-shell sets terminal shell name")
 
     buf.feed("Progress: 10%\rProgress: \u{1b}[1;38;2;80;220;120m100%\u{1b}[0m!\u{08}?")
     try checkEqual(buf.plainText(), "Progress: 100%?", "CR overwrite and BS edit line cleanly")
@@ -980,6 +985,45 @@ func testTerminalBufferAndPersistentShellSessions() throws {
     vt.feed("\u{1b}[6n\u{1b}[5n\u{1b}[c")
     try checkEqual(replies, ["\u{1b}[2;8R", "\u{1b}[0n", "\u{1b}[?62;22c"], "DSR cursor/status and DA1 replies emitted")
 
+    // Wide-glyph partial erase and narrow resize must never leave orphaned continuation cells.
+    let wide = TerminalBuffer(cols: 10, rows: 2)
+    wide.feed("🦀🦀🦀🦀🦀")
+    wide.feed("\u{1b}[1;2H\u{1b}[1X") // erase continuation cell of first wide glyph
+    try checkEqual(wide.grid[0][0].ch, " ", "erasing wide continuation clears leading cell")
+    try check(!wide.grid[0][1].isContinuation, "erased continuation cell cleared")
+    wide.resize(cols: 10, rows: 2)
+    wide.clearScrollbackAndScreen()
+    wide.feed("AAAA🦀") // wide glyph occupies cols 4..5; shrinking to 10->5 splits col 4
+    let wideShrink = TerminalBuffer(cols: 12, rows: 2)
+    wideShrink.feed("AAAAAAAAA🦀") // cols 9..10; shrink to 10 splits col 9
+    wideShrink.resize(cols: 10, rows: 2)
+    try checkEqual(wideShrink.grid[0][9].ch, " ", "shrinking terminal clears split wide glyph at right edge")
+
+    // 4c. Reconnecting after pause/halt starts the new prompt on a fresh line and resets dirty modes
+    let recon = TerminalBuffer(cols: 60, rows: 6)
+    recon.prepareForNewSession()
+    try checkEqual(recon.cursorRow, 0, "prepareForNewSession on empty buffer stays at row 0")
+    try checkEqual(recon.cursorCol, 0, "prepareForNewSession on empty buffer stays at col 0")
+    recon.feed("debian@my-debian-98t6:~$ ")
+    recon.prepareForNewSession()
+    recon.prepareForNewSession() // idempotent once on a blank line
+    recon.feed("debian@my-debian-98t6:~$ ")
+    try checkEqual(
+        recon.plainText(),
+        "debian@my-debian-98t6:~$\ndebian@my-debian-98t6:~$",
+        "prepareForNewSession places reconnected prompt on a new line instead of next to the old prompt"
+    )
+    recon.feed("\u{1b}[?1049h\u{1b}[?25l\u{1b}[?1h\u{1b}[?2004hALT_SCREEN_TUI")
+    recon.prepareForNewSession()
+    try check(!recon.inAltScreen && recon.cursorVisible && !recon.applicationCursorKeys && !recon.bracketedPaste,
+              "prepareForNewSession leaves alt screen and resets transient modes")
+    recon.feed("debian@my-debian-98t6:~$ ")
+    try checkEqual(
+        recon.plainText(),
+        "debian@my-debian-98t6:~$\ndebian@my-debian-98t6:~$\ndebian@my-debian-98t6:~$",
+        "reconnecting after alt-screen pause resumes cleanly on a new primary line"
+    )
+
     // 5. Persistent per-machine ShellSession across VM selection & rename in LibraryModel
     let support = SupportDir.url
     try? FileManager.default.removeItem(at: support)
@@ -1003,15 +1047,18 @@ func testTerminalBufferAndPersistentShellSessions() throws {
     let library = LibraryModel()
     library.refresh()
     library.selected = alphaDisk
-    let alphaShell = library.detailShellSlot.session
+    try checkEqual(library.detailSideTabsSlot.session.activeTab?.tool, .newTab, "Alpha starts with default New Tab")
+    let alphaShell = library.shellSession(for: alphaDisk)
     alphaShell.terminal.feed("debian@alpha:~$ uname -r\r\n6.12-arm64")
 
     library.selected = betaDisk
-    try check(library.detailShellSlot.session !== alphaShell, "selecting Beta switches detailShellSlot to Beta's shell")
-    try checkEqual(library.detailShellSlot.session.terminal.plainText(), "", "Beta shell starts clean")
+    try checkEqual(library.detailSideTabsSlot.session.activeTab?.tool, .newTab, "Beta starts with default New Tab")
+    let betaShell = library.shellSession(for: betaDisk)
+    try check(betaShell !== alphaShell, "selecting Beta switches detailSideTabsSlot to Beta's shell")
+    try checkEqual(betaShell.terminal.plainText(), "", "Beta shell starts clean")
 
     library.selected = alphaDisk
-    try check(library.detailShellSlot.session === alphaShell, "returning to Alpha preserves live ShellSession")
+    try check(library.detailSideTabsSlot.session.primaryShellSession === alphaShell, "returning to Alpha preserves live ShellSession")
     try check(alphaShell.terminal.plainText().contains("6.12-arm64"), "Alpha terminal scrollback preserved across VM switches")
 
     guard case .success(let renamedDisk) = Worker.renameMachine(dir: support, disk: alphaDisk, name: "Alpha-Prod") else {
@@ -1042,19 +1089,19 @@ func testTerminalBufferAndPersistentShellSessions() throws {
     alphaGuest.refreshIP()
     alphaGuest.paused = false
 
-    var shellExpanded = false
+    var sidePanel = MachineSidePanelState(isPresented: true, activeTool: .shell)
     let host = NSHostingView(
-        rootView: MachineShellView(
+        rootView: MachineSidePanel(
             disk: renamedDisk,
             running: true,
             paused: false,
             ip: alphaGuest.ip,
             sshReady: false,
-            expanded: Binding(get: { shellExpanded }, set: { shellExpanded = $0 }),
-            slot: ShellSlot(library.shellSession(for: renamedDisk))
+            tabsSlot: SideTabsSlot(library.sideTabs(for: renamedDisk)),
+            panel: Binding(get: { sidePanel }, set: { sidePanel = $0 })
         )
     )
-    host.frame = NSRect(x: 0, y: 0, width: 800, height: 60)
+    host.frame = NSRect(x: 0, y: 0, width: 440, height: 600)
     host.layoutSubtreeIfNeeded()
     try checkEqual(alphaGuest.ip, "192.168.64.210", "IP remains available while rendered without SSH")
 
@@ -1290,6 +1337,13 @@ func testInstallerSSHVerificationAndVMTurnOnSSHCheck() throws {
     try checkEqual(wizard.steps.first { $0.id == "snapshot" }?.state, "done", "snapshot step marked done")
     try check(SupportDir.snapshotReady, "snapshotReady is true after installer SSH verify")
 
+    // 3. Resetting a finished/active Wizard clears state, sets --rebuild, and restarts cleanly.
+    wizard.resetWizard()
+    try checkEqual(wizard.phase, .downloading, "resetWizard restarts wizard in downloading phase")
+    try check(wizard.passedRebuild, "resetWizard passes --rebuild to worker")
+    try checkEqual(wizard.steps.first { $0.id == "snapshot" }?.state, "wait", "resetWizard resets step states")
+    wizard.stopAll()
+
     // Part B: VM turn-on SSH check via GuestSession.refreshIP() + GuestSSH.ip() + ShellSession.
     guard case .success(let cloneDisk) = Worker.cloneMachine(dir: support, name: "VerifiedVM") else {
         throw CheckError(description: "failed to clone VerifiedVM from verified snapshot")
@@ -1342,6 +1396,65 @@ func testInstallerSSHVerificationAndVMTurnOnSSHCheck() throws {
     try check(shell.exitedRemotely, "ShellSession drains final done event before process cleanup")
     try check(shell.terminal.plainText().contains("HI_BEFORE_EXIT"), "ShellSession preserves final PTY output before exit")
 
+    // Pausing preserves shell history and prints pause/resume markers on separate lines;
+    // stopping clears the terminal cleanly.
+    let pauseShell = ShellSession(disk: cloneDisk)
+    try writeMockSSH("#!/bin/sh\nprintf '\\033]777;vmm-ready\\007debian@my-debian-98t6:~$ '\nsleep 30\n")
+    pauseShell.connect(disk: cloneDisk, ip: "127.0.0.1")
+    let firstPromptDeadline = Date().addingTimeInterval(4.0)
+    while !(pauseShell.connected && pauseShell.terminal.plainText().contains("debian@my-debian-98t6:~$")) && Date() < firstPromptDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try checkEqual(pauseShell.terminal.plainText(), "debian@my-debian-98t6:~$", "First session renders initial prompt")
+    pauseShell.stopForGuestHalt(paused: true)
+    pauseShell.stopForGuestHalt(paused: true) // idempotent when triggered by multiple observers
+    try checkEqual(
+        pauseShell.terminal.plainText(),
+        "debian@my-debian-98t6:~$\n[Virtual machine paused]",
+        "Pausing preserves shell history and prints pause message once on a new line"
+    )
+    let pausedHost = NSHostingView(
+        rootView: MachineShellPane(
+            disk: cloneDisk,
+            running: false,
+            paused: true,
+            slot: ShellSlot(pauseShell)
+        )
+    )
+    pausedHost.frame = NSRect(x: 0, y: 0, width: 440, height: 300)
+    pausedHost.layoutSubtreeIfNeeded()
+    try check(!findViews(of: TerminalCanvasView.self, in: pausedHost).isEmpty, "Paused shell keeps TerminalCanvasView visible instead of placeholder")
+
+    pauseShell.connect(disk: cloneDisk, ip: "127.0.0.1")
+    let secondPromptDeadline = Date().addingTimeInterval(4.0)
+    while !(pauseShell.connected && pauseShell.terminal.plainText().components(separatedBy: "debian@my-debian-98t6:~$").count >= 3) && Date() < secondPromptDeadline {
+        pumpMainRunLoop(0.05)
+    }
+    try checkEqual(
+        pauseShell.terminal.plainText(),
+        "debian@my-debian-98t6:~$\n[Virtual machine paused]\n[Virtual machine resumed]\ndebian@my-debian-98t6:~$",
+        "Resuming prints resume message and places new prompt on a fresh line"
+    )
+    pauseShell.stopForGuestHalt(paused: false)
+    pauseShell.stopForGuestHalt(paused: false) // idempotent when triggered by multiple observers
+    try checkEqual(
+        pauseShell.terminal.plainText(),
+        "debian@my-debian-98t6:~$\n[Virtual machine paused]\n[Virtual machine resumed]\ndebian@my-debian-98t6:~$\n[Virtual machine stopped]",
+        "Full stop preserves shell history and prints stopped message once on a new line"
+    )
+    let stoppedHost = NSHostingView(
+        rootView: MachineShellPane(
+            disk: cloneDisk,
+            running: false,
+            paused: false,
+            slot: ShellSlot(pauseShell)
+        )
+    )
+    stoppedHost.frame = NSRect(x: 0, y: 0, width: 440, height: 300)
+    stoppedHost.layoutSubtreeIfNeeded()
+    try check(!findViews(of: TerminalCanvasView.self, in: stoppedHost).isEmpty, "Stopped shell keeps TerminalCanvasView visible instead of placeholder")
+    pauseShell.disconnect()
+
     // Invalid IP error line emitted right before worker exit is preserved on ShellSession.error.
     shell.connect(disk: cloneDisk, ip: "not-an-ip")
     let errDeadline = Date().addingTimeInterval(3.0)
@@ -1373,20 +1486,25 @@ func testQuitPausesAllRunningMachines() throws {
     try checkEqual(Worker.snapshot(dir: support), nil)
 
     guard case .success(let diskA) = Worker.cloneMachine(dir: support, name: "QuitAlpha"),
-          case .success(let diskB) = Worker.cloneMachine(dir: support, name: "QuitBeta") else {
-        throw CheckError(description: "failed to clone QuitAlpha and QuitBeta")
+          case .success(let diskB) = Worker.cloneMachine(dir: support, name: "QuitBeta"),
+          case .success(let diskIdle) = Worker.cloneMachine(dir: support, name: "QuitIdle") else {
+        throw CheckError(description: "failed to clone QuitAlpha, QuitBeta, and QuitIdle")
     }
 
     let library = LibraryModel()
     library.refresh()
     let sessionA = library.session(for: diskA)
     let sessionB = library.session(for: diskB)
+    let idleShell = library.shellSession(for: diskIdle)
 
     let delegate = AppDelegate()
     delegate.library = library
 
-    // No running machines -> quit immediately.
+    // No running machines -> quit immediately, and stopped VMs' shells never receive a false pause banner.
+    try checkEqual(idleShell.terminal.plainText(), "", "stopped VM shell starts empty")
     try check(!library.hasRunningMachinesToPause, "stopped machines do not defer quit")
+    try check(!library.pauseRunningMachines {}, "pauseRunningMachines returns false when all VMs are stopped")
+    try check(!idleShell.terminal.plainText().contains("paused"), "quitting never marks stopped VM shell as paused")
     try checkEqual(delegate.applicationShouldTerminate(app), .terminateNow)
 
     var stoppedPauseCompleted = false
@@ -1435,6 +1553,7 @@ func testQuitPausesAllRunningMachines() throws {
     try check(shouldTerminateReply, "terminate reply allows app to quit")
     try check(sessionA.paused && sessionA.stopped && !sessionA.pausing, "QuitAlpha is paused after quit")
     try check(sessionB.paused && sessionB.stopped && !sessionB.pausing, "QuitBeta is paused after quit")
+    try check(!idleShell.terminal.plainText().contains("paused"), "stopped QuitIdle shell is not marked paused when running VMs pause on quit")
     try check(GuestPause.isPaused(beside: URL(fileURLWithPath: diskA)), "QuitAlpha pause files persisted on disk")
     try check(GuestPause.isPaused(beside: URL(fileURLWithPath: diskB)), "QuitBeta pause files persisted on disk")
 
@@ -1468,6 +1587,777 @@ func testAppIconAssetAndPlist() throws {
         try checkEqual(maxPixels, 1024, "AppIcon.icns includes 1024x1024 representation")
         try checkEqual(minPixels, 16, "AppIcon.icns includes 16x16 representation")
     }
+}
+
+func testSidePanelStateAndSharedShellSlot() throws {
+    var panel = MachineSidePanelState()
+    try check(!panel.isPresented, "Right side panel starts hidden by default")
+    try checkEqual(panel.activeTool, .shell, "Default tool is Shell")
+    try checkEqual(panel.width, 480, "Default right panel width is double the 240pt left sidebar")
+    try checkEqual(panel.clampedWidth(for: 1200), 480, "Wide detail container keeps default 480pt right panel width")
+    try checkEqual(panel.clampedWidth(for: 660), 340, "Narrow detail container clamps right panel to preserve main area")
+
+    panel.toggle()
+    try check(panel.isPresented, "toggle() shows the panel")
+    try checkEqual(panel.activeTool, .shell)
+
+    panel.toggle(.shell)
+    try check(!panel.isPresented, "toggle(.shell) hides when already showing Shell")
+
+    panel.open(.shell)
+    try check(panel.isPresented, "open(.shell) shows the panel")
+    try checkEqual(panel.activeTool, .shell)
+
+    panel.hide()
+    try check(!panel.isPresented, "hide() closes the panel")
+
+    let lib = LibraryModel()
+    let disk = "/tmp/vmm-test-side-panel/disk.img"
+    let detailTabs = lib.sideTabs(for: disk)
+    let windowTabs = lib.windowSideTabsSlot(for: "machine-key-1", disk: disk)
+    try check(detailTabs === windowTabs.session, "Dedicated machine window shares the same MachineSideTabs")
+    try checkEqual(detailTabs.tabs.count, 1, "New machine starts with one default New Tab")
+    try checkEqual(detailTabs.activeTab?.tool, .newTab, "Default tab tool is New Tab")
+    try checkEqual(detailTabs.activeTab?.title, "New Tab", "Default tab is titled New Tab")
+
+    let firstTab = detailTabs.replaceTab(detailTabs.tabs[0].id, with: .shell)
+    try checkEqual(firstTab.title, "Terminal", "Replaced tab is titled Terminal")
+
+    let secondTab = detailTabs.addTab(.shell)
+    try checkEqual(detailTabs.tabs.count, 2, "addTab(.shell) appends a second independent Terminal tab")
+    try checkEqual(secondTab.title, "Terminal", "Additional terminal tab stays titled Terminal without numbering")
+    try checkEqual(detailTabs.activeTabID, secondTab.id, "Newly opened tab becomes active")
+    try check(detailTabs.tabs[0].shellSlot?.session !== secondTab.shellSlot?.session, "Each shell tab owns its own ShellSession")
+
+    let firstTabID = firstTab.id
+    detailTabs.closeTab(secondTab.id)
+    try checkEqual(detailTabs.tabs.count, 1, "Closing second tab leaves first tab open")
+    try checkEqual(detailTabs.activeTabID, firstTabID, "Closing active tab activates adjacent remaining tab")
+
+    detailTabs.closeTab(firstTabID)
+    try check(detailTabs.tabs.isEmpty, "Closing last tab leaves zero open tabs")
+    try checkEqual(detailTabs.activeTabID, nil, "Zero tabs has nil activeTabID")
+
+    let reopened = detailTabs.addTab(.shell)
+    try checkEqual(reopened.title, "Terminal", "Opening a new terminal tab after closing all is titled Terminal")
+
+    let settingsTab = detailTabs.addTab(.settings)
+    try checkEqual(settingsTab.tool, .settings, "addTab(.settings) creates a Settings tab")
+    try checkEqual(settingsTab.title, "Settings", "Settings tab is titled Settings")
+    try check(settingsTab.shellSlot == nil, "Settings tab does not own a ShellSession")
+    try checkEqual(detailTabs.activeTabID, settingsTab.id, "Newly opened settings tab becomes active")
+}
+
+func testRunningSidePanelDoesNotPaintOverMainAreaOrHeader() throws {
+    let disk = "/tmp/vmm-test-side-panel-clip/disk.img"
+    let tabs = MachineSideTabs(disk: disk)
+    _ = tabs.replaceTab(tabs.tabs[0].id, with: .shell)
+    let tabsSlot = SideTabsSlot(tabs)
+    var panel = MachineSidePanelState(isPresented: true, activeTool: .shell)
+
+    let root = Color(red: 0.1, green: 0.4, blue: 0.9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .inspector(isPresented: .constant(true)) {
+            MachineSidePanel(
+                disk: disk,
+                running: true,
+                paused: false,
+                ip: nil,
+                sshReady: false,
+                tabsSlot: tabsSlot,
+                panel: Binding(get: { panel }, set: { panel = $0 })
+            )
+            .inspectorColumnWidth(min: 320, ideal: 480, max: 820)
+        }
+        .frame(width: 1000, height: 600)
+
+    let hc = NSHostingController(rootView: root)
+    let window = NSWindow(contentViewController: hc)
+    window.isReleasedWhenClosed = false
+    window.styleMask.insert(.fullSizeContentView)
+    window.toolbarStyle = .unified
+    window.setContentSize(NSSize(width: 1000, height: 600))
+    window.orderBack(nil)
+    defer {
+        tabs.disconnectAll()
+        window.orderOut(nil)
+        window.close()
+        pumpMainRunLoop(0.05)
+    }
+
+    pumpMainRunLoop(0.25)
+    guard let hosting = window.contentView else {
+        throw CheckError(description: "Missing contentView in side panel clipping test")
+    }
+    hosting.layoutSubtreeIfNeeded()
+
+    func findTerminalCanvas(in view: NSView) -> TerminalCanvasView? {
+        if let canvas = view as? TerminalCanvasView { return canvas }
+        for sub in view.subviews {
+            if let found = findTerminalCanvas(in: sub) { return found }
+        }
+        return nil
+    }
+
+    guard let canvas = findTerminalCanvas(in: hosting) else {
+        throw CheckError(description: "Expected TerminalCanvasView when machine is running")
+    }
+    try check(canvas.clipsToBounds, "TerminalCanvasView must clip to bounds")
+    try check(canvas.layer?.masksToBounds == true, "TerminalCanvasView layer must mask to bounds")
+    let canvasInWin = canvas.convert(canvas.bounds, to: nil)
+    try check(canvasInWin.maxY <= window.contentLayoutRect.maxY + 1,
+              "TerminalCanvasView must stay below the right menu top bar: canvas=\(canvasInWin), contentLayoutRect=\(window.contentLayoutRect)")
+
+    guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else {
+        throw CheckError(description: "Failed to allocate bitmap image rep for side panel clipping test")
+    }
+    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+
+    let scaleX = CGFloat(rep.pixelsWide) / max(1, hosting.bounds.width)
+    let scaleY = CGFloat(rep.pixelsHigh) / max(1, hosting.bounds.height)
+
+    // Main area center (x=250, y=300) must remain blue, not overwritten by TerminalCanvasView background.
+    let mainColor = rep.colorAt(x: Int(250 * scaleX), y: Int(300 * scaleY))?.usingColorSpace(.sRGB)
+    try check(mainColor != nil, "Main area pixel must be readable")
+    try check((mainColor?.blueComponent ?? 0) > 0.7 && (mainColor?.redComponent ?? 1) < 0.3,
+              "Main area must not be painted over by TerminalCanvasView (got \(String(describing: mainColor)))")
+}
+
+func testRightMenuEndToEnd() throws {
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: support) }
+
+    // 1. Create a real snapshot and clone two VMs (Alpha, Beta) via the Rust worker.
+    let snapDir = support.appendingPathComponent("snapshots/debian", isDirectory: true)
+    try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+    try writePartitionedDisk(at: snapDir.appendingPathComponent("disk.img"), gib: 8)
+    try Data("efi".utf8).write(to: snapDir.appendingPathComponent("nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("fake-key".utf8).write(to: sshDir.appendingPathComponent("id_ed25519"))
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sshDir.appendingPathComponent("id_ed25519").path)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+    try checkEqual(Worker.snapshot(dir: support), nil)
+
+    guard case .success(let diskA) = Worker.cloneMachine(dir: support, name: "Alpha"),
+          case .success(let diskB) = Worker.cloneMachine(dir: support, name: "Beta") else {
+        throw CheckError(description: "failed to clone Alpha and Beta for right menu e2e test")
+    }
+
+    // 2. Wire up a real loopback TCP listener and mock `ssh` executable so `virtual-machine-worker shell`
+    //    establishes an interactive PTY session end-to-end inside the right menu.
+    let listener = try openLoopbackListener()
+    defer { Darwin.close(listener.fd) }
+
+    let binDir = support.appendingPathComponent("bin", isDirectory: true)
+    try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+    let mockSSH = binDir.appendingPathComponent("ssh")
+    let mockScript = """
+    #!/bin/sh
+    printf '\\033]777;vmm-ready\\007RIGHT_MENU_E2E_READY\\r\\n'
+    while IFS= read -r line; do
+        printf 'ECHO:%s\\r\\n' "$line"
+    done
+    """
+    try Data(mockScript.utf8).write(to: mockSSH, options: .atomic)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockSSH.path)
+
+    let savedPath = ProcessInfo.processInfo.environment["PATH"]
+    let savedPort = ProcessInfo.processInfo.environment["VMM_SSH_PORT"]
+    defer {
+        if let savedPath { setenv("PATH", savedPath, 1) } else { unsetenv("PATH") }
+        if let savedPort { setenv("VMM_SSH_PORT", savedPort, 1) } else { unsetenv("VMM_SSH_PORT") }
+    }
+    let combinedPath = savedPath.map { "\(binDir.path):\($0)" } ?? binDir.path
+    setenv("PATH", combinedPath, 1)
+    setenv("VMM_SSH_PORT", "\(listener.port)", 1)
+
+    func waitUntil(_ timeout: TimeInterval = 3.0, _ predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if predicate() { return true }
+            pumpMainRunLoop(0.05)
+        }
+        return predicate()
+    }
+
+    func clickPoint(_ pointInWin: NSPoint, in win: NSWindow) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: pointInWin,
+            modifierFlags: [],
+            timestamp: now,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ) {
+            win.sendEvent(down)
+        }
+        if let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: pointInWin,
+            modifierFlags: [],
+            timestamp: now + 0.01,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0.0
+        ) {
+            win.sendEvent(up)
+        }
+    }
+
+    func clickView(_ view: NSView, in win: NSWindow) {
+        let targetWin = view.window ?? win
+        let centerInWin = view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+        clickPoint(centerInWin, in: targetWin)
+    }
+
+    func findToolbarItem(help: String, in win: NSWindow) -> NSToolbarItem? {
+        guard let items = win.toolbar?.items else { return nil }
+        for item in items {
+            if item.toolTip == help || item.label == help {
+                return item
+            }
+            if let group = item as? NSToolbarItemGroup {
+                if let sub = group.subitems.first(where: { $0.toolTip == help || $0.label == help }) {
+                    return sub
+                }
+            }
+        }
+        return nil
+    }
+
+    func clickToolbarItem(help: String, in win: NSWindow) -> Bool {
+        guard waitUntil(2.0, {
+            win.contentView?.superview?.layoutSubtreeIfNeeded()
+            guard let item = findToolbarItem(help: help, in: win), item.isEnabled else { return false }
+            if let view = item.view {
+                return view.window != nil && !view.isHiddenOrHasHiddenAncestor && view.bounds.width > 1
+            }
+            return item.action != nil
+        }), let item = findToolbarItem(help: help, in: win) else {
+            return false
+        }
+        if let view = item.view {
+            if let btn = (view as? NSButton) ?? findViews(of: NSButton.self, in: view).first, btn.isEnabled {
+                btn.performClick(nil)
+            } else {
+                clickView(view, in: win)
+            }
+            return true
+        }
+        if let action = item.action {
+            return NSApp.sendAction(action, to: item.target, from: item)
+        }
+        return false
+    }
+
+    func findVisibleInspector(in win: NSWindow) -> NSView? {
+        guard let root = win.contentView?.superview ?? win.contentView else { return nil }
+        return findViews(of: NSView.self, in: root).first { view in
+            guard String(describing: type(of: view)).contains("InspectorStyleContext"),
+                  !view.isHiddenOrHasHiddenAncestor else { return false }
+            let frame = view.convert(view.bounds, to: nil)
+            return frame.width >= 200 && frame.minX < win.frame.width - 10
+        }
+    }
+
+    func findVisibleToolbarItem(help: String, in win: NSWindow) -> NSToolbarItem? {
+        guard let items = win.toolbar?.visibleItems else { return nil }
+        for item in items {
+            if item.toolTip == help || item.label == help {
+                return item
+            }
+            if let group = item as? NSToolbarItemGroup {
+                if let sub = group.subitems.first(where: { $0.toolTip == help || $0.label == help }) {
+                    return sub
+                }
+            }
+        }
+        return nil
+    }
+
+    func countToolbarItems(help: String, in win: NSWindow) -> Int {
+        guard let items = win.toolbar?.items else { return 0 }
+        var count = 0
+        for item in items {
+            if item.toolTip == help || item.label == help {
+                count += 1
+            }
+            if let group = item as? NSToolbarItemGroup {
+                count += group.subitems.filter { $0.toolTip == help || $0.label == help }.count
+            }
+        }
+        return count
+    }
+
+    func clickSidePanelCloseButton(in win: NSWindow) -> Bool {
+        clickToolbarItem(help: "Hide Right Panel", in: win)
+    }
+
+    // 3. Launch the real Welcome library window with Alpha selected.
+    let library = LibraryModel()
+    library.refresh()
+    library.selected = diskA
+    guard let alphaKey = library.machines.first(where: { $0.disk == diskA })?.key else {
+        throw CheckError(description: "missing Alpha machine key")
+    }
+    let sessionA = library.session(for: diskA)
+    let shellA = library.shellSession(for: diskA)
+    let shellB = library.shellSession(for: diskB)
+
+    let wizard = Wizard()
+    wizard.autoBootVM = false
+    let hc = NSHostingController(rootView: Welcome(library: library, wizard: wizard))
+    let win = NSWindow(contentViewController: hc)
+    win.isReleasedWhenClosed = false
+    win.setContentSize(NSSize(width: 1200, height: 720))
+    win.makeKeyAndOrderFront(nil)
+    defer {
+        shellA.disconnect()
+        shellB.disconnect()
+        sessionA.halt()
+        win.orderOut(nil)
+        win.close()
+        pumpMainRunLoop(0.05)
+    }
+
+    try check(waitUntil(3.0) {
+        guard let content = win.contentView else { return false }
+        return !findViews(of: GuestPane.self, in: content).isEmpty
+            && findToolbarItem(help: "Show Right Panel", in: win) != nil
+    }, "Welcome window renders GuestPane and Show Right Panel toolbar button")
+
+    try check(findToolbarItem(help: "New virtual machine", in: win) != nil,
+              "Welcome toolbar includes + New virtual machine button")
+    try check(findToolbarItem(help: "Scroll to top", in: win) == nil,
+              "Welcome toolbar omits Scroll to top button")
+    try check(findToolbarItem(help: "Settings", in: win) == nil,
+              "Welcome toolbar omits Settings button")
+    if let toolbar = win.toolbar {
+        try check(toolbar.displayMode == .iconOnly, "Welcome toolbar uses icon-only display mode")
+        try check(!toolbar.allowsUserCustomization, "Welcome toolbar disables user customization")
+        try check(!toolbar.autosavesConfiguration, "Welcome toolbar disables configuration autosave")
+        if #available(macOS 15.0, *) {
+            try check(!toolbar.allowsDisplayModeCustomization, "Welcome toolbar disables icon-and-text mode customization")
+        }
+        toolbar.displayMode = .iconAndLabel
+        try check(toolbar.displayMode == .iconOnly, "Welcome toolbar rejects switching to icon-and-text mode")
+    } else {
+        throw CheckError(description: "Welcome window missing toolbar")
+    }
+
+    // Normalize window size after Welcome's initial frame setup so width assertions are deterministic.
+    win.setContentSize(NSSize(width: 1200, height: 720))
+    pumpMainRunLoop(0.1)
+    guard let contentView = win.contentView else {
+        throw CheckError(description: "Welcome window missing contentView")
+    }
+
+    // 4. Right menu starts hidden by default (and its top-bar items are not in the toolbar).
+    try check(findVisibleInspector(in: win) == nil, "Right menu starts hidden")
+    try check(findToolbarItem(help: "Terminal", in: win) == nil, "Right menu Terminal tab is hidden when panel is closed")
+    try check(findToolbarItem(help: "Hide Right Panel", in: win) == nil, "Right menu hide button is hidden when panel is closed")
+    try check(findToolbarItem(help: "Hide right panel", in: win) == nil, "Legacy xmark close button does not exist")
+    try check(findViews(of: TerminalCanvasView.self, in: contentView).isEmpty, "No terminal canvas while right menu is hidden")
+    guard let paneHidden = findViews(of: GuestPane.self, in: contentView).first else {
+        throw CheckError(description: "Expected GuestPane in Welcome")
+    }
+    let paneWidthHidden = paneHidden.convert(paneHidden.bounds, to: nil).width
+    try check(paneWidthHidden > 700, "GuestPane uses full detail width when right menu is hidden (got \(paneWidthHidden))")
+
+    // 5. Click toolbar toggle button ("Show Right Panel") -> right menu opens beside GuestPane with its own top bar.
+    try check(clickToolbarItem(help: "Show Right Panel", in: win), "Clicking Show Right Panel toolbar button succeeds")
+    try check(waitUntil(2.0) {
+        findVisibleInspector(in: win) != nil
+            && findToolbarItem(help: "Show Right Panel", in: win) == nil
+            && findToolbarItem(help: "Hide right panel", in: win) == nil
+            && findToolbarItem(help: "Terminal", in: win)?.view?.window != nil
+            && findVisibleToolbarItem(help: "Hide Right Panel", in: win)?.view?.window != nil
+    }, "Clicking toolbar toggle opens right menu and moves Hide Right Panel to its far-right top bar")
+    pumpMainRunLoop(0.25)
+
+    try checkEqual(countToolbarItems(help: "Hide Right Panel", in: win), 1,
+                   "Expanded right menu has a single Hide Right Panel button (not duplicated in main toolbar)")
+    try check(findToolbarItem(help: "Open SSH session in Terminal.app", in: win) == nil,
+              "Open SSH session in Terminal.app button is not in the right menu toolbar")
+    guard let inspectorOpen = findVisibleInspector(in: win) else {
+        throw CheckError(description: "Right menu inspector missing after opening")
+    }
+    let inspectorFrame = inspectorOpen.convert(inspectorOpen.bounds, to: nil)
+    try check(inspectorFrame.width >= 470 && inspectorFrame.width <= 490, "Right menu opens at default 480pt width: \(inspectorFrame.width)")
+    try check(inspectorFrame.maxY >= win.contentLayoutRect.maxY + 30, "Right menu extends all the way to the window top bar: inspector=\(inspectorFrame), contentLayoutRect=\(win.contentLayoutRect)")
+    if let shellView = findToolbarItem(help: "Terminal", in: win)?.view,
+       let hideView = findVisibleToolbarItem(help: "Hide Right Panel", in: win)?.view {
+        let shellFrame = shellView.convert(shellView.bounds, to: nil)
+        let hideFrame = hideView.convert(hideView.bounds, to: nil)
+        try check(!hideView.isHiddenOrHasHiddenAncestor, "Hide Right Panel button is visible and not hidden in overflow")
+        try check(shellFrame.minY >= win.contentLayoutRect.maxY - 2, "Right menu Shell tab sits in the top bar: \(shellFrame) vs \(win.contentLayoutRect)")
+        try check(shellFrame.minX >= inspectorFrame.minX - 2, "Right menu Shell tab sits inside the right menu column: \(shellFrame) vs \(inspectorFrame)")
+        try check(hideFrame.minY >= win.contentLayoutRect.maxY - 2, "Hide Right Panel button sits in the top bar: \(hideFrame) vs \(win.contentLayoutRect)")
+        try check(hideFrame.minX > shellFrame.maxX, "Hide Right Panel button sits to the right of the Shell tab")
+        try check(hideFrame.maxX >= inspectorFrame.maxX - 40, "Hide Right Panel button stays at the rightmost edge of the right menu: hide=\(hideFrame) vs inspector=\(inspectorFrame)")
+        for visibleItem in win.toolbar?.visibleItems ?? [] {
+            guard let itemView = visibleItem.view, itemView !== hideView, !itemView.isHiddenOrHasHiddenAncestor else { continue }
+            let itemFrame = itemView.convert(itemView.bounds, to: nil)
+            try check(itemFrame.maxX <= hideFrame.maxX + 2, "Hide Right Panel button is the rightmost visible toolbar item: other=\(visibleItem.toolTip ?? visibleItem.label) \(itemFrame) vs hide=\(hideFrame)")
+        }
+    } else {
+        throw CheckError(description: "Expected visible top-bar views for right menu Shell and Hide Right Panel buttons")
+    }
+    try check(!findViews(of: TerminalCanvasView.self, in: contentView).isEmpty, "Stopped VM keeps TerminalCanvasView visible with stopped status")
+    try checkEqual(shellA.terminal.plainText(), "[Virtual machine stopped]", "Stopped VM prints stopped message in shell")
+
+    let tables = findViews(of: NSTableView.self, in: win.contentView?.superview ?? contentView)
+    try check(!tables.isEmpty, "Left sidebar NSTableView stays mounted when right menu opens")
+    let sidebarFrame = tables[0].convert(tables[0].bounds, to: nil)
+    try check(sidebarFrame.width >= 180, "Left sidebar stays expanded when right menu opens: \(sidebarFrame)")
+
+    guard let paneOpen = findViews(of: GuestPane.self, in: contentView).first else {
+        throw CheckError(description: "GuestPane missing after opening right menu")
+    }
+    let paneFrameOpen = paneOpen.convert(paneOpen.bounds, to: nil)
+    try check(paneFrameOpen.width < paneWidthHidden - 300, "Opening right menu narrows main area to make room: \(paneFrameOpen.width) vs \(paneWidthHidden)")
+    try check(paneFrameOpen.maxX <= inspectorFrame.minX + 2, "GuestPane stays strictly to the left of right menu: pane=\(paneFrameOpen), inspector=\(inspectorFrame)")
+
+    // 6. Bring Alpha online with verified IP & SSH readiness -> right menu auto-connects real PTY shell.
+    sessionA.stopped = false
+    sessionA.paused = false
+    sessionA.applyResolvedAddress(GuestIP(ip: "127.0.0.1", sshReady: true))
+
+    try check(waitUntil(5.0) {
+        shellA.connected && shellA.terminal.plainText().contains("RIGHT_MENU_E2E_READY")
+    }, "Right menu auto-connects live SSH shell when VM becomes running and SSH-ready (error=\(String(describing: shellA.error)))")
+
+    shellA.sendInput("ping\r")
+    try check(waitUntil(3.0) {
+        shellA.terminal.plainText().contains("ECHO:ping")
+    }, "Interactive input sent through right menu shell round-trips over real worker PTY")
+
+    try check(waitUntil(2.0) {
+        !findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+    }, "TerminalCanvasView mounts in right menu when VM is running")
+    pumpMainRunLoop(0.1)
+
+    guard let canvas = findViews(of: TerminalCanvasView.self, in: contentView).first else {
+        throw CheckError(description: "Expected TerminalCanvasView in open right menu")
+    }
+    let canvasFrame = canvas.convert(canvas.bounds, to: nil)
+    let paneFrameRunning = paneOpen.convert(paneOpen.bounds, to: nil)
+    try check(canvasFrame.minX >= paneFrameRunning.maxX - 1, "Terminal canvas never overlaps GuestPane: canvas=\(canvasFrame), pane=\(paneFrameRunning)")
+    try check(canvasFrame.width >= 470 && canvasFrame.width <= 490, "Right menu terminal uses default 480pt width on 1200pt window: \(canvasFrame.width)")
+    try check(canvasFrame.maxY <= win.contentLayoutRect.maxY + 1, "Terminal canvas renders strictly below the right menu top bar: canvas=\(canvasFrame), contentLayoutRect=\(win.contentLayoutRect)")
+
+    // 6b. Multi-tab shell workflow: open a second Shell tab, verify independent PTYs, close both to 0 tabs, and reopen.
+    let tabsA = library.sideTabs(for: diskA)
+    guard let firstTabA = tabsA.activeTab else {
+        throw CheckError(description: "Expected active first Shell tab on Alpha")
+    }
+    let secondTabA = tabsA.addTab(.shell)
+    guard let secondShellA = secondTabA.shellSlot?.session else {
+        throw CheckError(description: "Expected ShellSession on second Shell tab")
+    }
+    defer { secondShellA.disconnect() }
+    try check(waitUntil(5.0) {
+        secondShellA.connected && secondShellA.terminal.plainText().contains("RIGHT_MENU_E2E_READY")
+    }, "Second Shell tab auto-connects its own live SSH PTY")
+    secondShellA.sendInput("tab2\r")
+    try check(waitUntil(3.0) {
+        secondShellA.terminal.plainText().contains("ECHO:tab2")
+    }, "Second Shell tab round-trips input independently")
+    try check(!shellA.terminal.plainText().contains("ECHO:tab2"), "First Shell tab stays isolated from second tab's output")
+    try check(!secondShellA.terminal.plainText().contains("ECHO:ping"), "Second Shell tab stays isolated from first tab's output")
+
+    // Closing the second tab disconnects it and returns to the first tab with its preserved scrollback.
+    tabsA.closeTab(secondTabA.id)
+    try check(waitUntil(2.0) {
+        !secondShellA.connected && tabsA.activeTabID == firstTabA.id && shellA.connected
+    }, "Closing second Shell tab disconnects its PTY and reactivates first Shell tab")
+
+    // Closing the last tab leaves 0 tabs and closes the right panel.
+    tabsA.closeTab(firstTabA.id)
+    try check(waitUntil(2.0) {
+        tabsA.tabs.isEmpty
+            && !shellA.connected
+            && findVisibleInspector(in: win) == nil
+            && findToolbarItem(help: "Show Right Panel", in: win) != nil
+            && findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+    }, "Closing the last tab leaves 0 tabs and closes the right panel")
+    pumpMainRunLoop(0.25)
+
+    // Reopening the right panel after closing the last tab opens a default New Tab, and choosing Terminal connects a live Terminal tab.
+    try check(clickToolbarItem(help: "Show Right Panel", in: win), "Clicking Show Right Panel reopens right menu after closing last tab")
+    try check(waitUntil(2.0) {
+        findVisibleInspector(in: win) != nil
+            && tabsA.tabs.count == 1
+            && tabsA.activeTab?.tool == .newTab
+            && findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+    }, "Reopening right menu after closing last tab opens a default New Tab (inspector=\(findVisibleInspector(in: win) != nil), count=\(tabsA.tabs.count))")
+    guard let reopenedNewTabA = tabsA.activeTab else {
+        throw CheckError(description: "Expected active New Tab on reopen")
+    }
+    let reopenedTabA = tabsA.replaceTab(reopenedNewTabA.id, with: .shell)
+    guard let reopenedShellA = reopenedTabA.shellSlot?.session else {
+        throw CheckError(description: "Expected ShellSession on reopened Shell tab")
+    }
+    defer { reopenedShellA.disconnect() }
+    try check(waitUntil(5.0) {
+        reopenedShellA.connected && reopenedShellA.terminal.plainText().contains("RIGHT_MENU_E2E_READY")
+    }, "Opening a new Shell tab from 0-tab state connects a live PTY shell")
+    reopenedShellA.sendInput("ping\r")
+    try check(waitUntil(3.0) {
+        reopenedShellA.terminal.plainText().contains("ECHO:ping")
+    }, "Reopened Shell tab round-trips interactive input")
+
+    // 6c. Clicking + opens a New Tab launcher list (no dropdown), and choosing Terminal replaces it with a live Terminal tab.
+    if let tabBarView = findToolbarItem(help: "Terminal", in: win)?.view {
+        let tabBarFrame = tabBarView.convert(tabBarView.bounds, to: nil)
+        clickPoint(NSPoint(x: tabBarFrame.maxX - 12, y: tabBarFrame.midY), in: win)
+        try check(waitUntil(2.0) {
+            tabsA.activeTab?.tool == .newTab
+                && findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+                && !findViews(of: NSScrollView.self, in: contentView).isEmpty
+        }, "Clicking + opens a New Tab view instead of a dropdown")
+
+        guard let newTab = tabsA.activeTab else {
+            throw CheckError(description: "Expected active New Tab")
+        }
+        let replacedTab = tabsA.replaceTab(newTab.id, with: .shell)
+        try check(waitUntil(5.0) {
+            tabsA.activeTab?.id == replacedTab.id
+                && tabsA.activeTab?.tool == .shell
+                && tabsA.tabs.count == 2
+                && (replacedTab.shellSlot?.session.connected ?? false)
+                && !findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+        }, "Replacing New Tab with Terminal connects a live Terminal tab in place")
+        tabsA.closeTab(replacedTab.id)
+        try check(waitUntil(2.0) {
+            tabsA.tabs.count == 1 && tabsA.activeTab?.id == reopenedTabA.id
+        }, "Closing launched Terminal tab returns to previous Terminal tab")
+    } else {
+        throw CheckError(description: "Expected tab bar view in right menu toolbar")
+    }
+
+    // 7. Narrowing the window clamps the right menu width so main area never collapses.
+    // Even with many open tabs in a narrow window, Hide Right Panel stays visible at the rightmost edge (never moves into >>).
+    let extraTabs = (0..<4).map { _ in tabsA.addTab(.shell) }
+    defer {
+        for tab in extraTabs {
+            tab.shellSlot?.session.disconnect()
+        }
+    }
+    win.setContentSize(NSSize(width: 900, height: 720))
+    try check(waitUntil(2.0) {
+        guard let c = findViews(of: TerminalCanvasView.self, in: contentView).first else { return false }
+        return c.convert(c.bounds, to: nil).width < 420
+    }, "Narrowing window clamps right menu width below 480pt")
+    guard let narrowCanvas = findViews(of: TerminalCanvasView.self, in: contentView).first else {
+        throw CheckError(description: "Expected live TerminalCanvasView after narrowing window")
+    }
+    let narrowCanvasFrame = narrowCanvas.convert(narrowCanvas.bounds, to: nil)
+    let narrowPaneFrame = paneOpen.convert(paneOpen.bounds, to: nil)
+    try check(narrowPaneFrame.width >= 280, "Main VM area keeps usable width when window is narrow: \(narrowPaneFrame.width)")
+    try check(narrowCanvasFrame.minX >= narrowPaneFrame.maxX - 1, "Clamped right menu still does not overlap GuestPane")
+    try check(waitUntil(2.0) {
+        guard let narrowHideView = findVisibleToolbarItem(help: "Hide Right Panel", in: win)?.view,
+              let narrowInspector = findVisibleInspector(in: win),
+              !narrowHideView.isHiddenOrHasHiddenAncestor else {
+            return false
+        }
+        let narrowHideFrame = narrowHideView.convert(narrowHideView.bounds, to: nil)
+        let narrowInspectorFrame = narrowInspector.convert(narrowInspector.bounds, to: nil)
+        return narrowHideFrame.maxX >= narrowInspectorFrame.maxX - 40
+    }, "Hide Right Panel stays visible at rightmost edge when window is narrow with many tabs")
+    for tab in extraTabs {
+        tabsA.closeTab(tab.id)
+    }
+
+    win.setContentSize(NSSize(width: 1200, height: 720))
+    pumpMainRunLoop(0.2)
+
+    // 8. Switching to stopped Beta in the sidebar keeps right menu open and swaps to Beta's shell.
+    library.selected = diskB
+    try check(waitUntil(2.0) {
+        findViews(of: TerminalCanvasView.self, in: contentView).first?.session === shellB
+            && findVisibleInspector(in: win) != nil
+    }, "Switching to stopped Beta keeps right menu open and swaps to Beta's TerminalCanvasView")
+    try checkEqual(shellB.terminal.plainText(), "[Virtual machine stopped]", "Beta shell shows stopped status without Alpha output")
+
+    // Switching back to Alpha restores Alpha's live terminal and scrollback.
+    library.selected = diskA
+    try check(waitUntil(2.0) {
+        !findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+            && reopenedShellA.terminal.plainText().contains("ECHO:ping")
+    }, "Switching back to Alpha restores live TerminalCanvasView and preserved PTY history")
+
+    // 9. Clicking the right menu's top-bar close (xmark) button hides the panel and expands GuestPane.
+    try check(clickSidePanelCloseButton(in: win), "Clicking right menu top-bar close button succeeds")
+    try check(waitUntil(2.0) {
+        findVisibleInspector(in: win) == nil
+            && findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+            && findToolbarItem(help: "Show Right Panel", in: win) != nil
+            && findToolbarItem(help: "Terminal", in: win) == nil
+    }, "Clicking top-bar xmark closes right menu, removes right menu toolbar items, and flips toggle back to Show Right Panel")
+    pumpMainRunLoop(0.25)
+    let paneWidthAfterClose = paneOpen.convert(paneOpen.bounds, to: nil).width
+    try check(paneWidthAfterClose > 700, "Closing right menu restores full detail width to GuestPane: \(paneWidthAfterClose)")
+
+    // 10. Reopening via toolbar toggle restores Alpha's live session, and halting Alpha cleanly resets it.
+    try check(clickToolbarItem(help: "Show Right Panel", in: win), "Clicking Show Right Panel button for reopen succeeds")
+    try check(waitUntil(2.0) {
+        findVisibleInspector(in: win) != nil
+            && !findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+    }, "Reopening right menu via toolbar restores live terminal")
+
+    sessionA.halt()
+    try check(waitUntil(2.0) {
+        !reopenedShellA.connected
+            && !findViews(of: TerminalCanvasView.self, in: contentView).isEmpty
+            && reopenedShellA.terminal.plainText().contains("[Virtual machine stopped]")
+    }, "Halting VM while right menu is open disconnects shell and prints stopped message in terminal")
+
+    // 11. Dedicated MachineWindow (windowed mode) omits the right menu and uses a combined Play/Pause button.
+    let machineHC = NSHostingController(rootView: MachineWindow(library: library, machineKey: alphaKey))
+    let machineWin = NSWindow(contentViewController: machineHC)
+    machineWin.isReleasedWhenClosed = false
+    machineWin.setContentSize(NSSize(width: 1100, height: 700))
+    machineWin.makeKeyAndOrderFront(nil)
+    defer {
+        machineWin.orderOut(nil)
+        machineWin.close()
+        pumpMainRunLoop(0.05)
+    }
+
+    try check(waitUntil(3.0) {
+        findToolbarItem(help: "Start", in: machineWin) != nil
+            && findToolbarItem(help: "Stop", in: machineWin) != nil
+    }, "Dedicated MachineWindow exposes combined Play/Pause and Stop toolbar buttons")
+    if let toolbar = machineWin.toolbar {
+        try check(toolbar.displayMode == .iconOnly, "MachineWindow toolbar uses icon-only display mode")
+        try check(!toolbar.allowsUserCustomization, "MachineWindow toolbar disables user customization")
+        try check(!toolbar.autosavesConfiguration, "MachineWindow toolbar disables configuration autosave")
+        if #available(macOS 15.0, *) {
+            try check(!toolbar.allowsDisplayModeCustomization, "MachineWindow toolbar disables icon-and-text mode customization")
+        }
+        toolbar.displayMode = .iconAndLabel
+        try check(toolbar.displayMode == .iconOnly, "MachineWindow toolbar rejects switching to icon-and-text mode")
+    } else {
+        throw CheckError(description: "MachineWindow missing toolbar")
+    }
+    try check(waitUntil(2.0) {
+        findToolbarItem(help: "Pause", in: machineWin) == nil
+    }, "MachineWindow combines Play and Pause into one button")
+    try check(waitUntil(2.0) {
+        findToolbarItem(help: "Pause", in: win) == nil
+    }, "Library toolbar combines Play and Pause into one button")
+    try check(findVisibleInspector(in: machineWin) == nil, "MachineWindow does not mount a right menu inspector")
+    try check(findToolbarItem(help: "Show Right Panel", in: machineWin) == nil, "MachineWindow omits Show Right Panel toggle")
+    try check(findToolbarItem(help: "Hide Right Panel", in: machineWin) == nil, "MachineWindow omits Hide Right Panel button")
+    try check(findToolbarItem(help: "Terminal", in: machineWin) == nil, "MachineWindow omits right menu Terminal tab")
+
+    // 12. Play/Pause toolbar button reflects running ("Pause"), paused ("Resume"), and stopped ("Start") states.
+    sessionA.stopped = false
+    sessionA.paused = false
+    try check(waitUntil(2.0) {
+        findToolbarItem(help: "Pause", in: machineWin) != nil
+            && findToolbarItem(help: "Start", in: machineWin) == nil
+            && findToolbarItem(help: "Pause", in: win) != nil
+            && findToolbarItem(help: "Start", in: win) == nil
+    }, "Running VM switches combined button to Pause in both MachineWindow and Library toolbar")
+
+    sessionA.stopped = true
+    sessionA.paused = true
+    try check(waitUntil(2.0) {
+        findToolbarItem(help: "Resume", in: machineWin) != nil
+            && findToolbarItem(help: "Pause", in: machineWin) == nil
+            && findToolbarItem(help: "Resume", in: win) != nil
+    }, "Paused VM switches combined button to Resume in both toolbars")
+
+    sessionA.halt()
+    try check(waitUntil(2.0) {
+        findToolbarItem(help: "Start", in: machineWin) != nil
+            && findToolbarItem(help: "Pause", in: machineWin) == nil
+    }, "Stopped VM switches combined button back to Start")
+
+    // 13. Stop button opens a confirmation sheet before halting in both Library and MachineWindow toolbars.
+    sessionA.stopped = false
+    sessionA.paused = false
+    try check(waitUntil(2.0) {
+        findToolbarItem(help: "Stop", in: win)?.isEnabled == true
+            && findToolbarItem(help: "Stop", in: machineWin)?.isEnabled == true
+    }, "Stop toolbar button is enabled when VM is running")
+
+    func pressSheetButton(titled title: String, in parent: NSWindow) -> Bool {
+        waitUntil(2.0) {
+            guard let sheet = parent.attachedSheet, let sheetView = sheet.contentView else { return false }
+            sheetView.layoutSubtreeIfNeeded()
+            if let btn = findViews(of: NSButton.self, in: sheetView).first(where: { $0.title == title }), btn.isEnabled {
+                btn.performClick(nil)
+                return true
+            }
+            let (chars, code): (String, UInt16) = title == "Cancel" ? ("\u{1b}", 53) : ("\r", 36)
+            if let ev = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: sheet.windowNumber,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: code
+            ), sheet.performKeyEquivalent(with: ev) {
+                return true
+            }
+            let proxies = findViews(of: NSView.self, in: sheetView)
+                .filter { String(describing: type(of: $0)).contains("KeyViewProxy") }
+                .sorted { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX }
+            if proxies.count >= 2 {
+                let target = title == "Cancel" ? proxies[0] : proxies[proxies.count - 1]
+                clickView(target, in: sheet)
+                return true
+            }
+            return false
+        }
+    }
+
+    win.makeKeyAndOrderFront(nil)
+    pumpMainRunLoop(0.05)
+    try check(clickToolbarItem(help: "Stop", in: win), "Click Stop toolbar button in Library window")
+    try check(waitUntil(2.0) {
+        win.attachedSheet != nil
+    }, "Stop button in Library window presents confirmation sheet")
+    try check(!sessionA.stopped, "Opening Stop confirmation sheet does not stop VM immediately")
+
+    try check(pressSheetButton(titled: "Cancel", in: win), "Press Cancel in Stop confirmation sheet")
+    try check(waitUntil(2.0) {
+        win.attachedSheet == nil
+    }, "Cancel dismisses Stop confirmation sheet")
+    try check(!sessionA.stopped, "Cancelling Stop confirmation leaves VM running")
+
+    machineWin.makeKeyAndOrderFront(nil)
+    pumpMainRunLoop(0.05)
+    try check(clickToolbarItem(help: "Stop", in: machineWin), "Click Stop toolbar button in MachineWindow")
+    try check(waitUntil(2.0) {
+        machineWin.attachedSheet != nil
+    }, "Stop button in MachineWindow presents confirmation sheet")
+    try check(!sessionA.stopped, "Opening Stop confirmation sheet in MachineWindow does not stop VM immediately")
+
+    try check(pressSheetButton(titled: "Stop", in: machineWin), "Press Stop in Stop confirmation sheet")
+    try check(waitUntil(2.0) {
+        machineWin.attachedSheet == nil && sessionA.stopped
+    }, "Confirming Stop in sheet dismisses sheet and stops VM")
 }
 
 @main
@@ -1514,6 +2404,9 @@ enum AppIntegrationTests {
             try testInstallerSSHVerificationAndVMTurnOnSSHCheck()
             try testQuitPausesAllRunningMachines()
             try testAppIconAssetAndPlist()
+            try testSidePanelStateAndSharedShellSlot()
+            try testRunningSidePanelDoesNotPaintOverMainAreaOrHeader()
+            try testRightMenuEndToEnd()
             print("SWIFT_APP_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))

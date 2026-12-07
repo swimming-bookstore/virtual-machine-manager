@@ -5,74 +5,30 @@ import CoreGraphics
 import Virtualization
 import Darwin
 
-struct WizardStep: Identifiable, Equatable {
+struct WizardStep: Codable, Identifiable, Equatable {
     var id: String
     var title: String
     var state: String
 
-    static let shownIDs = ["download", "partition", "snapshot"]
-
     static func face(of id: String) -> String {
-        switch id {
-        case "sshkey", "preseed", "disk", "patch", "partition", "ssh": return "partition"
-        case "snapshot": return "snapshot"
-        default: return "download"
-        }
+        RustBridge.unpackShort(vmm_step_face(RustBridge.packShort(id)))
     }
 
     static func status(_ id: String, state: String) -> String {
-        switch (id, state) {
-        case ("download", "now"): return "Downloading"
-        case ("download", "done"): return "Downloaded"
-        case ("download", "fail"): return "Failed"
-        case ("partition", "now"): return "Installing"
-        case ("partition", "done"): return "Installed"
-        case ("partition", "fail"): return "Failed"
-        case ("snapshot", "now"): return "Saving"
-        case ("snapshot", "done"): return "Saved"
-        case ("snapshot", "fail"): return "Failed"
-        default: return "Waiting"
-        }
+        RustBridge.unpackShort(vmm_step_status(RustBridge.packShort(id), RustBridge.packShort(state)))
     }
 
     static func visible(_ steps: [WizardStep], cancelled: Bool = false) -> [WizardStep] {
-        shownIDs.compactMap { id in
-            guard var step = steps.first(where: { $0.id == id }) else { return nil }
-            step.state = displayState(id, in: steps, cancelled: cancelled)
-            return step
-        }
+        guard let data = try? JSONEncoder().encode(steps),
+              let json = String(data: data, encoding: .utf8) else { return [] }
+        let out = RustBridge.unpackOutput(vmm_visible_steps_json(RustBridge.packInput(json), cancelled))
+        return (try? JSONDecoder().decode([WizardStep].self, from: Data(out.utf8))) ?? []
     }
 
-    static func displayState(_ id: String, in steps: [WizardStep], cancelled: Bool = false) -> String {
-        let group = steps.filter { face(of: $0.id) == id }
-        if group.contains(where: { $0.state == "fail" }) { return "fail" }
-        if group.contains(where: { $0.state == "now" }) { return "now" }
-        if !group.isEmpty, group.allSatisfy({ $0.state == "done" }) { return "done" }
-        if !cancelled, group.contains(where: { $0.state == "done" }) { return "now" }
-        return "wait"
+    static func allSteps() -> [WizardStep] {
+        let out = RustBridge.unpackOutput(vmm_initial_steps_json())
+        return (try? JSONDecoder().decode([WizardStep].self, from: Data(out.utf8))) ?? []
     }
-
-    static let initial = [
-        WizardStep(id: "key", title: "Download OpenPGP keyring", state: "wait"),
-        WizardStep(id: "sums", title: "Download checksums file", state: "wait"),
-        WizardStep(id: "sign", title: "Download signature file", state: "wait"),
-        WizardStep(id: "check", title: "Verify signature", state: "wait"),
-        WizardStep(id: "download", title: "Download ISO", state: "wait"),
-        WizardStep(id: "verify", title: "Verify checksum", state: "wait"),
-    ]
-
-    static let preseed = [
-        WizardStep(id: "sshkey", title: "Prepare the host key", state: "wait"),
-        WizardStep(id: "preseed", title: "Prepare preseed disk", state: "wait"),
-        WizardStep(id: "disk", title: "Prepare the guest disk", state: "wait"),
-        WizardStep(id: "patch", title: "Prepare installer", state: "wait"),
-    ]
-
-    static let setup = [
-        WizardStep(id: "partition", title: "Install guest", state: "wait"),
-        WizardStep(id: "ssh", title: "Verify with host key", state: "wait"),
-        WizardStep(id: "snapshot", title: "Create snapshot", state: "wait"),
-    ]
 }
 
 struct WorkerMachine: Decodable, Equatable {
@@ -149,7 +105,7 @@ final class InstallerMirrorModel: ObservableObject {
 
 /// Self-contained golden-image builder: download -> preseed install VM -> SSH verify VM -> snapshot.
 final class Wizard: ObservableObject {
-    @Published var steps = WizardStep.initial + WizardStep.preseed + WizardStep.setup
+    @Published var steps = WizardStep.allSteps()
     @Published var received = 0.0
     @Published var total = 0.0
     @Published var headline: String?
@@ -248,8 +204,8 @@ final class Wizard: ObservableObject {
     /// Allows non-VM unit tests to feed worker JSON events without booting Virtualization.framework.
     var autoBootVM = true
     var sshPollIntervalSeconds: TimeInterval = 1.2
-    var warmRebootVerifyTimeoutSeconds: TimeInterval = 35.0
-    var sshBootVerifyTimeoutSeconds: TimeInterval = 60.0
+    var warmRebootVerifyTimeoutSeconds: TimeInterval = 90.0
+    var sshBootVerifyTimeoutSeconds: TimeInterval = 90.0
 
     private var rebuild = false
     private var rebuildingThisRun = false
@@ -365,16 +321,43 @@ final class Wizard: ObservableObject {
             saveSnapshot(disk: disk)
             return
         }
-        stopAll()
-        resetState()
-        start()
+        restartWizard(rebuild: false)
     }
 
     func resetWizard() {
-        stopAll()
+        restartWizard(rebuild: true)
+    }
+
+    private func restartWizard(rebuild: Bool) {
+        let oldProcess = process
+        let oldMachine = stopAll(stopVMAsync: false)
         resetState()
-        rebuild = true
-        start()
+        self.rebuild = rebuild
+        let token = vmGeneration
+
+        let finishRestart = { [weak self] in
+            guard let self, self.vmGeneration == token, self.phase == .idle else { return }
+            self.start()
+        }
+
+        let waitForProcessAndStart = {
+            guard let oldProcess, oldProcess.isRunning else {
+                finishRestart()
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                oldProcess.waitUntilExit()
+                DispatchQueue.main.async(execute: finishRestart)
+            }
+        }
+
+        if let oldMachine {
+            oldMachine.stop { _ in
+                DispatchQueue.main.async(execute: waitForProcessAndStart)
+            }
+        } else {
+            waitForProcessAndStart()
+        }
     }
 
     func cancel() {
@@ -390,6 +373,10 @@ final class Wizard: ObservableObject {
     }
 
     func stopAll() {
+        _ = stopAll(stopVMAsync: true)
+    }
+
+    private func stopAll(stopVMAsync: Bool) -> VZVirtualMachine? {
         stopSSHPolling()
         cancelVerifyWatchdog()
         process?.terminate()
@@ -397,7 +384,11 @@ final class Wizard: ObservableObject {
         showInstallerWindow = false
         let running = machine
         dropMachine()
-        running?.stop { _ in }
+        if stopVMAsync {
+            running?.stop { _ in }
+            return nil
+        }
+        return running
     }
 
     func consume(_ data: Data) {
@@ -631,11 +622,15 @@ final class Wizard: ObservableObject {
         GuestSSH.stop()
     }
 
-    private func scheduleNextSSHPoll() {
+    private func scheduleNextSSHPoll(portOpen: Bool = false) {
         sshTimer?.invalidate()
         sshTimer = nil
         guard phase == .installing || phase == .verifyingSSH else { return }
-        let interval = max(0.05, sshPollIntervalSeconds)
+        // Once port 22 is open, back off in production so rapid failed auths before cloud-init
+        // finishes writing authorized_keys and 99-vmm.conf don't trigger sshd PerSourcePenalties.
+        let interval = (portOpen && sshPollIntervalSeconds >= 0.5)
+            ? max(sshPollIntervalSeconds, 5.0)
+            : max(0.05, sshPollIntervalSeconds)
         let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in
             self?.pollSSH()
         }
@@ -742,7 +737,7 @@ final class Wizard: ObservableObject {
                     return
                 }
             }
-            self.scheduleNextSSHPoll()
+            self.scheduleNextSSHPoll(portOpen: status.portOpen)
         }
     }
 
@@ -822,7 +817,7 @@ final class Wizard: ObservableObject {
         cancelVerifyWatchdog()
         installerPortOpenSince = nil
         buffer.removeAll()
-        steps = WizardStep.initial + WizardStep.preseed + WizardStep.setup
+        steps = WizardStep.allSteps()
         received = 0
         total = 0
         downloading = false
@@ -873,11 +868,7 @@ final class Wizard: ObservableObject {
     }
 
     private func byteCount(_ n: Double) -> String {
-        let mb = 1024.0 * 1024.0
-        let gb = mb * 1024.0
-        if n >= gb { return String(format: "%.1f GB", n / gb) }
-        if n >= mb { return String(format: "%.0f MB", n / mb) }
-        return String(format: "%.0f KB", n / 1024.0)
+        RustBridge.unpackShort(vmm_format_bytes(n))
     }
 }
 
@@ -943,7 +934,7 @@ struct GuestIP: Equatable {
 
 enum Worker {
     static func status(dir: URL) -> DirStatus {
-        let (code, text) = run(["status", "--dir", dir.path])
+        let (code, text) = RustBridge.call(["cmd": "status-dir", "dir": dir.path])
         guard code == 0, let event = firstEvent(text) else { return DirStatus() }
         return DirStatus(
             snapshotReady: event.snapshotReady ?? false,
@@ -953,9 +944,7 @@ enum Worker {
     }
 
     static func status(disk: URL, prepare: Bool = false) -> DiskStatus {
-        var args = ["status", "--disk", disk.path]
-        if prepare { args.append("--prepare") }
-        let (code, text) = run(args)
+        let (code, text) = RustBridge.call(["cmd": "status-disk", "disk": disk.path, "prepare": prepare])
         guard code == 0, let event = firstEvent(text) else { return DiskStatus() }
         return DiskStatus(
             key: event.key,
@@ -976,65 +965,62 @@ enum Worker {
     }
 
     static func ip(disk: URL) -> GuestIP {
-        let (code, text) = run(["ip", "--disk", disk.path])
+        let (code, text) = RustBridge.call(["cmd": "ip", "disk": disk.path])
         guard code == 0, let event = firstEvent(text) else { return GuestIP() }
         return GuestIP(ip: event.ip, sshReady: event.sshReady ?? false)
     }
 
     static func sshCommand(disk: URL, ip: String?) -> String? {
-        var args = ["ssh-command", "--disk", disk.path]
-        if let ip, !ip.isEmpty {
-            args.append(contentsOf: ["--ip", ip])
-        }
-        let (code, text) = run(args)
+        var req: [String: Any] = ["cmd": "ssh-command", "disk": disk.path]
+        if let ip, !ip.isEmpty { req["ip"] = ip }
+        let (code, text) = RustBridge.call(req)
         guard code == 0, let event = firstEvent(text) else { return nil }
         return event.sshCommand
     }
 
     static func sshLauncher(disk: URL, ip: String?) -> URL? {
-        var args = ["ssh-command", "--disk", disk.path, "--launcher"]
-        if let ip, !ip.isEmpty {
-            args.append(contentsOf: ["--ip", ip])
-        }
-        let (code, text) = run(args)
+        var req: [String: Any] = ["cmd": "ssh-command", "disk": disk.path, "launcher": true]
+        if let ip, !ip.isEmpty { req["ip"] = ip }
+        let (code, text) = RustBridge.call(req)
         guard code == 0, let path = firstEvent(text)?.path, !path.isEmpty else { return nil }
         return URL(fileURLWithPath: path)
     }
 
     static func snapshot(dir: URL) -> String? {
-        let (code, text) = run(["snapshot", "--dir", dir.path])
+        let (code, text) = RustBridge.call(["cmd": "snapshot", "dir": dir.path])
         return code == 0 ? nil : (message(text) ?? "Could not save the snapshot.")
     }
 
     static func markPaused(disk: URL) -> String? {
-        let (code, text) = run(["pause", "--disk", disk.path])
+        let (code, text) = RustBridge.call(["cmd": "pause", "disk": disk.path])
         return code == 0 ? nil : (message(text) ?? "Could not pause.")
     }
 
     static func clearPaused(disk: URL) -> String? {
-        let (code, text) = run(["unpause", "--disk", disk.path])
+        let (code, text) = RustBridge.call(["cmd": "unpause", "disk": disk.path])
         return code == 0 ? nil : (message(text) ?? "Could not clear the pause.")
     }
 
     static func hardware(disk: URL, cpu: Int? = nil, memoryGB: Int? = nil) -> (Int, Int)? {
-        var args = ["hardware", "--disk", disk.path]
+        var req: [String: Any] = ["cmd": "hardware", "disk": disk.path]
         if let cpu, let memoryGB {
-            args.append(contentsOf: ["--cpu", "\(cpu)", "--memory-gb", "\(memoryGB)"])
+            req["cpu"] = cpu
+            req["memoryGB"] = memoryGB
         }
-        let (code, text) = run(args)
+        let (code, text) = RustBridge.call(req)
         guard code == 0, let event = firstEvent(text),
               let cpu = event.cpu, let memory = event.memoryGB else { return nil }
         return (cpu, memory)
     }
 
     static func diskSize(disk: URL) -> (current: Int, min: Int, max: Int)? {
-        let (code, text) = run(["disk", "--disk", disk.path])
+        let (code, text) = RustBridge.call(["cmd": "disk", "disk": disk.path])
         guard code == 0, let event = firstEvent(text), let gb = event.diskGB else { return nil }
         return (gb, event.minDiskGB ?? gb, event.maxDiskGB ?? gb)
     }
 
     static func resizeDisk(disk: URL, gb: Int) -> ((current: Int, min: Int, max: Int)?, String?) {
-        let (code, text) = run(["disk", "--disk", disk.path, "--gb", "\(gb)"])
+        let (code, text) = RustBridge.call(["cmd": "disk", "disk": disk.path, "gb": gb])
         guard code == 0 else {
             return (nil, message(text) ?? "Could not resize the disk.")
         }
@@ -1045,17 +1031,15 @@ enum Worker {
     }
 
     static func suggestName() -> String {
-        let (code, text) = run(["name"])
+        let (code, text) = RustBridge.call(["cmd": "name"])
         guard code == 0, let name = message(text), !name.isEmpty else { return "My Debian" }
         return name
     }
 
     static func cloneMachine(dir: URL, name: String? = nil) -> ClonedDisk {
-        var args = ["clone", "--dir", dir.path]
-        if let name, !name.isEmpty {
-            args.append(contentsOf: ["--name", name])
-        }
-        let (code, text) = run(args)
+        var req: [String: Any] = ["cmd": "clone", "dir": dir.path]
+        if let name, !name.isEmpty { req["name"] = name }
+        let (code, text) = RustBridge.call(req)
         if code != 0 {
             return .failure(message(text) ?? "Could not create a virtual machine.")
         }
@@ -1066,7 +1050,7 @@ enum Worker {
     }
 
     static func renameMachine(dir: URL, disk: String, name: String) -> ClonedDisk {
-        let (code, text) = run(["rename", "--dir", dir.path, "--disk", disk, "--name", name])
+        let (code, text) = RustBridge.call(["cmd": "rename", "dir": dir.path, "disk": disk, "name": name])
         if code != 0 {
             return .failure(message(text) ?? "Could not rename the virtual machine.")
         }
@@ -1077,7 +1061,7 @@ enum Worker {
     }
 
     static func deleteMachine(dir: URL, disk: String) -> ClonedDisk {
-        let (code, text) = run(["delete", "--dir", dir.path, "--disk", disk])
+        let (code, text) = RustBridge.call(["cmd": "delete", "dir": dir.path, "disk": disk])
         if code != 0 {
             return .failure(message(text) ?? "Could not delete the virtual machine.")
         }
@@ -1101,28 +1085,6 @@ enum Worker {
         let verified = exitStatus == 0 && (ev?.state == "done" || ev?.sshReady == true)
         let portOpen = verified || ev?.detail == "port-open"
         return SSHProbeStatus(verified: verified, portOpen: portOpen, ip: ev?.ip)
-    }
-
-    private static func run(_ args: [String]) -> (Int32, String) {
-        guard let url = WorkerPath.url() else {
-            return (1, "The worker is not built. Run cargo build --release, then try again.")
-        }
-        let process = Process()
-        process.executableURL = url
-        process.arguments = args
-        let pipe = Pipe()
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = pipe
-        process.standardError = pipe
-        do {
-            try process.run()
-        } catch {
-            return (1, error.localizedDescription)
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        let text = String(data: data, encoding: .utf8) ?? ""
-        return (process.terminationStatus, text)
     }
 
     private static func firstEvent(_ text: String) -> WorkerEvent? {
@@ -1630,10 +1592,13 @@ struct InstallerPreviewPanel: NSViewRepresentable {
     }
 }
 
-/// Shared NSView base that observes window close/re-key transitions without duplicating NotificationCenter plumbing.
+/// Shared NSView base that observes window close/re-key transitions and optional icon-only toolbar locking.
 class WindowLifecycleView: NSView {
+    var locksIconOnlyToolbar = false
     private var closeObserver: NSObjectProtocol?
     private var keyObserver: NSObjectProtocol?
+    private var toolbarObserver: NSKeyValueObservation?
+    private var displayModeObserver: NSKeyValueObservation?
     private(set) var closed = false
 
     override func viewDidMoveToWindow() {
@@ -1642,8 +1607,18 @@ class WindowLifecycleView: NSView {
         if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
         closeObserver = nil
         keyObserver = nil
+        toolbarObserver?.invalidate()
+        toolbarObserver = nil
+        displayModeObserver?.invalidate()
+        displayModeObserver = nil
         closed = false
         if let window {
+            if locksIconOnlyToolbar {
+                toolbarObserver = window.observe(\.toolbar, options: [.initial, .new]) { [weak self, weak window] _, _ in
+                    guard let self, let window else { return }
+                    self.enforceToolbar(window)
+                }
+            }
             closeObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification,
                 object: window,
@@ -1669,6 +1644,18 @@ class WindowLifecycleView: NSView {
     deinit {
         if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
         if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+        toolbarObserver?.invalidate()
+        displayModeObserver?.invalidate()
+    }
+
+    func enforceToolbar(_ window: NSWindow) {
+        guard locksIconOnlyToolbar else { return }
+        AppWindow.lockIconOnlyToolbar(window)
+        displayModeObserver?.invalidate()
+        displayModeObserver = window.toolbar?.observe(\.displayMode, options: [.new]) { [weak window] _, _ in
+            guard let window else { return }
+            AppWindow.lockIconOnlyToolbar(window)
+        }
     }
 
     func didAttachWindow() {}

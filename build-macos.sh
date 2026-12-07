@@ -16,7 +16,9 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 if [ ! -f Resources/AppIcon.icns ] || [ ! -f Resources/AppIcon.png ] || [ scripts/generate_icon.swift -nt Resources/AppIcon.icns ]; then
-  swiftc -parse-as-library -O \
+  mkdir -p target/swift-module-cache
+  swiftc -parse-as-library -O -disable-sandbox \
+    -module-cache-path target/swift-module-cache \
     -target "$(uname -m)-apple-macosx14.0" \
     -framework SwiftUI \
     -framework AppKit \
@@ -27,25 +29,51 @@ if [ ! -f Resources/AppIcon.icns ] || [ ! -f Resources/AppIcon.png ] || [ script
   rm -f "$APP/Contents/MacOS/generate-icon"
 fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-swiftc -parse-as-library -O \
-  -target "$(uname -m)-apple-macosx14.0" \
-  -framework SwiftUI \
-  -framework Combine \
-  -framework Virtualization \
-  -o "$APP/Contents/MacOS/virtual-machine-manager" \
-  Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift Sources/Shell.swift
-chmod +x "$APP/Contents/MacOS/virtual-machine-manager"
 WORKER=""
-for candidate in target/release/virtual-machine-worker target/debug/virtual-machine-worker; do
-  if [ -x "$candidate" ]; then
-    WORKER="$candidate"
+STATICLIB=""
+if command -v cargo >/dev/null 2>&1; then
+  NEED_CARGO=0
+  if [ ! -x target/release/virtual-machine-worker ] || [ ! -f target/release/libvirtual_machine_worker.a ]; then
+    NEED_CARGO=1
+  else
+    for src in Cargo.toml Cargo.lock debian.cfg src/*.rs; do
+      if [ -f "$src" ] && [ "$src" -nt target/release/libvirtual_machine_worker.a ]; then
+        NEED_CARGO=1
+        break
+      fi
+    done
+  fi
+  if [ "$NEED_CARGO" -eq 1 ]; then
+    cargo build --release
+  fi
+fi
+for profile in release debug; do
+  if [ -f "target/$profile/libvirtual_machine_worker.a" ]; then
+    STATICLIB="target/$profile/libvirtual_machine_worker.a"
+    if [ -x "target/$profile/virtual-machine-worker" ]; then
+      WORKER="target/$profile/virtual-machine-worker"
+    fi
     break
   fi
 done
-if [ -z "$WORKER" ] && command -v cargo >/dev/null 2>&1; then
-  cargo build --release
-  WORKER="target/release/virtual-machine-worker"
+if [ -z "$STATICLIB" ]; then
+  echo "libvirtual_machine_worker.a not found. Install Rust and run: cargo build --release" >&2
+  exit 1
 fi
+mkdir -p target/swift-module-cache target/swift-pch
+swiftc -parse-as-library -O -warnings-as-errors -disable-sandbox \
+  -module-cache-path target/swift-module-cache \
+  -pch-output-dir target/swift-pch \
+  -target "$(uname -m)-apple-macosx14.0" \
+  -import-objc-header Sources/Bridge.h \
+  -framework SwiftUI \
+  -framework Combine \
+  -framework AppKit \
+  -framework Virtualization \
+  -o "$APP/Contents/MacOS/virtual-machine-manager" \
+  Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift Sources/Shell.swift Sources/SidePanel.swift \
+  "$STATICLIB"
+chmod +x "$APP/Contents/MacOS/virtual-machine-manager"
 if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then
   cp "$WORKER" "$APP/Contents/MacOS/virtual-machine-worker"
   chmod +x "$APP/Contents/MacOS/virtual-machine-worker"

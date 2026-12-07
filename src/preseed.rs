@@ -853,20 +853,17 @@ fn image(example: &str) -> Result<Vec<u8>> {
     Ok(disk)
 }
 
-/// Minimal FAT12 root image with 8.3 entries.
-fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<()> {
+fn init_fat12_header(disk: &mut [u8], label: &str, root_entries: u16) -> Result<[u8; 11]> {
     let bps = 512usize;
     let sectors =
-        u16::try_from(disk.len() / bps).map_err(|_| anyhow!("preseed image is too large"))?;
-    disk[0] = 0xeb;
-    disk[1] = 0x3c;
-    disk[2] = 0x90;
+        u16::try_from(disk.len() / bps).map_err(|_| anyhow!("FAT12 image is too large"))?;
+    disk[..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
     disk[3..11].copy_from_slice(b"MSWIN4.1");
     put_u16(&mut disk[11..], bps as u16);
     disk[13] = 1;
     put_u16(&mut disk[14..], 1);
     disk[16] = 1;
-    put_u16(&mut disk[17..], 16);
+    put_u16(&mut disk[17..], root_entries);
     put_u16(&mut disk[19..], sectors);
     disk[21] = 0xf8;
     put_u16(&mut disk[22..], 1);
@@ -881,16 +878,39 @@ fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<
     }
     disk[43..54].copy_from_slice(&vol);
     disk[54..62].copy_from_slice(b"FAT12   ");
-    disk[510] = 0x55;
-    disk[511] = 0xaa;
+    disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+    disk[bps..bps + 3].copy_from_slice(&[0xf8, 0xff, 0xff]);
+    Ok(vol)
+}
 
-    let fat = bps;
-    disk[fat] = 0xf8;
-    disk[fat + 1] = 0xff;
-    disk[fat + 2] = 0xff;
-    let root = fat + bps;
-    let data = root + 512;
+fn write_fat12_clusters(
+    disk: &mut [u8],
+    fat: usize,
+    data: usize,
+    cluster: &mut u16,
+    mut left: &[u8],
+) -> Result<()> {
+    let bps = 512usize;
+    while !left.is_empty() {
+        let file_at = data + (*cluster as usize - 2) * bps;
+        if file_at >= disk.len() {
+            bail!("FAT12 image does not fit");
+        }
+        let n = left.len().min(bps).min(disk.len() - file_at);
+        disk[file_at..file_at + n].copy_from_slice(&left[..n]);
+        left = &left[n..];
+        let current = *cluster;
+        *cluster += 1;
+        let next = if left.is_empty() { 0x0fff } else { *cluster };
+        chain(disk, fat, current, next)?;
+    }
+    Ok(())
+}
 
+/// Minimal FAT12 root image with 8.3 entries.
+fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<()> {
+    init_fat12_header(disk, label, 16)?;
+    let (fat, root, data) = (512, 1024, 1536);
     let mut cluster = 2u16;
     for (name, body) in files {
         let slot = free_slot(disk, root)?;
@@ -898,24 +918,11 @@ fn write_fat12(disk: &mut [u8], label: &str, files: &[(&str, &[u8])]) -> Result<
         disk[slot + 11] = 0x20;
         put_u16(&mut disk[slot + 26..], cluster);
         put_u32(&mut disk[slot + 28..], body.len() as u32);
-        let mut left = *body;
-        if left.is_empty() {
+        if body.is_empty() {
             chain(disk, fat, cluster, 0x0fff)?;
             cluster += 1;
-            continue;
-        }
-        while !left.is_empty() {
-            let file_at = data + (cluster as usize - 2) * bps;
-            if file_at >= disk.len() {
-                bail!("preseed does not fit");
-            }
-            let n = left.len().min(bps).min(disk.len() - file_at);
-            disk[file_at..file_at + n].copy_from_slice(&left[..n]);
-            left = &left[n..];
-            let current = cluster;
-            cluster += 1;
-            let next = if left.is_empty() { 0x0fff } else { cluster };
-            chain(disk, fat, current, next)?;
+        } else {
+            write_fat12_clusters(disk, fat, data, &mut cluster, body)?;
         }
     }
     Ok(())
@@ -968,41 +975,9 @@ fn put_u32(out: &mut [u8], n: u32) {
 
 /// Fixed-size FAT12 image with a volume label root entry and VFAT LFN slots.
 pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
-    let bps = 512usize;
     let mut disk = vec![0u8; size];
-    let sectors = u16::try_from(size / bps).map_err(|_| anyhow!("vfat image is too large"))?;
-    disk[0] = 0xeb;
-    disk[1] = 0x3c;
-    disk[2] = 0x90;
-    disk[3..11].copy_from_slice(b"MSWIN4.1");
-    put_u16(&mut disk[11..], bps as u16);
-    disk[13] = 1;
-    put_u16(&mut disk[14..], 1);
-    disk[16] = 1;
-    put_u16(&mut disk[17..], 32);
-    put_u16(&mut disk[19..], sectors);
-    disk[21] = 0xf8;
-    put_u16(&mut disk[22..], 1);
-    put_u16(&mut disk[24..], 32);
-    put_u16(&mut disk[26..], 2);
-    disk[36] = 0x80;
-    disk[38] = 0x29;
-    disk[39..43].copy_from_slice(&0x5630_4d4du32.to_le_bytes());
-    let mut vol = [b' '; 11];
-    for (i, b) in label.bytes().take(11).enumerate() {
-        vol[i] = b.to_ascii_uppercase();
-    }
-    disk[43..54].copy_from_slice(&vol);
-    disk[54..62].copy_from_slice(b"FAT12   ");
-    disk[510] = 0x55;
-    disk[511] = 0xaa;
-
-    let fat = bps;
-    disk[fat] = 0xf8;
-    disk[fat + 1] = 0xff;
-    disk[fat + 2] = 0xff;
-    let root = fat + bps;
-    let data = root + 1024;
+    let vol = init_fat12_header(&mut disk, label, 32)?;
+    let (fat, root, data) = (512, 1024, 2048);
     disk[root..root + 11].copy_from_slice(&vol);
     disk[root + 11] = 0x08;
     let mut slot_idx = 1usize;
@@ -1059,20 +1034,7 @@ pub(crate) fn vfat_image(size: usize, label: &str, files: &[(&str, &[u8])]) -> R
         put_u32(&mut disk[at + 28..], body.len() as u32);
         slot_idx += 1;
 
-        let mut left = *body;
-        while !left.is_empty() {
-            let file_at = data + (cluster as usize - 2) * bps;
-            if file_at + bps > disk.len() {
-                bail!("vfat image does not fit");
-            }
-            let n = left.len().min(bps);
-            disk[file_at..file_at + n].copy_from_slice(&left[..n]);
-            left = &left[n..];
-            let current = cluster;
-            cluster += 1;
-            let next = if left.is_empty() { 0x0fff } else { cluster };
-            chain(&mut disk, fat, current, next)?;
-        }
+        write_fat12_clusters(&mut disk, fat, data, &mut cluster, body)?;
     }
     Ok(disk)
 }

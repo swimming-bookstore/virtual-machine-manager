@@ -2,7 +2,7 @@
 //! The snapshot is the disk the installer wrote. Later machines clone it and skip the installer.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
@@ -20,10 +20,6 @@ const NVRAM: &str = "nvram.bin";
 const MACHINE_ID: &str = "machine-id";
 const MACHINE_KEY: &str = "id";
 const MAC_FILE: &str = "mac";
-const SEEK_HOLE: i32 = 3;
-const SEEK_DATA: i32 = 4;
-const ENXIO: i32 = 6;
-const EINVAL: i32 = 22;
 
 #[derive(Debug)]
 pub struct Saved {
@@ -494,100 +490,38 @@ fn next_name(machines: &Path) -> Result<String> {
 }
 
 fn copy_sparse(src: &Path, dest: &Path) -> Result<()> {
-    if clonefile_copy(src, dest).is_ok() {
+    let _ = fs::remove_file(dest);
+    if fs::copy(src, dest).is_ok() {
         return Ok(());
     }
     let _ = fs::remove_file(dest);
     copy_holes(src, dest)
 }
 
-fn clonefile_copy(src: &Path, dest: &Path) -> Result<()> {
-    use std::ffi::CString;
-    use std::os::raw::c_char;
-    use std::os::unix::ffi::OsStrExt;
-    extern "C" {
-        fn clonefile(src: *const c_char, dest: *const c_char, flags: u32) -> i32;
-    }
-    let src =
-        CString::new(src.as_os_str().as_bytes()).map_err(|_| anyhow!("source path has a null"))?;
-    let dest = CString::new(dest.as_os_str().as_bytes())
-        .map_err(|_| anyhow!("destination path has a null"))?;
-    let rc = unsafe { clonefile(src.as_ptr(), dest.as_ptr(), 0) };
-    if rc != 0 {
-        bail!("clonefile: {}", io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// Copy only non-zero blocks inside allocated extents. An 8 GiB guest disk is mostly holes.
+/// Copy only non-zero 4 KiB blocks so an 8 GiB guest disk stays sparse on any filesystem.
 fn copy_holes(src: &Path, dest: &Path) -> Result<()> {
     let mut input = File::open(src)?;
     let len = input.metadata()?.len();
-    let use_seek = holes_supported(&input)?;
     let mut output = File::create(dest)?;
     output.set_len(len)?;
-    let mut offset = 0u64;
+    let mut at = 0u64;
     let mut buf = vec![0u8; 1024 * 1024];
-    while offset < len {
-        let (data, hole) = if use_seek {
-            let data = match seek_kind(&input, offset, SEEK_DATA) {
-                Ok(at) if at < len => at,
-                Ok(_) => break,
-                Err(err) if err.raw_os_error() == Some(ENXIO) => break,
-                Err(err) => return Err(err.into()),
-            };
-            let hole = match seek_kind(&input, data, SEEK_HOLE) {
-                Ok(at) => at.min(len),
-                Err(err) if err.raw_os_error() == Some(ENXIO) => len,
-                Err(err) => return Err(err.into()),
-            };
-            (data, hole)
-        } else {
-            (0, len)
-        };
-        input.seek(SeekFrom::Start(data))?;
-        let mut at = data;
-        while at < hole {
-            let want = (hole - at).min(buf.len() as u64) as usize;
-            let n = input.read(&mut buf[..want])?;
-            if n == 0 {
-                bail!("short read copying {}", src.display());
-            }
-            for (idx, chunk) in buf[..n].chunks(4096).enumerate() {
-                if chunk.iter().any(|&b| b != 0) {
-                    output.seek(SeekFrom::Start(at + (idx * 4096) as u64))?;
-                    output.write_all(chunk)?;
-                }
-            }
-            at += n as u64;
+    while at < len {
+        let want = (len - at).min(buf.len() as u64) as usize;
+        let n = input.read(&mut buf[..want])?;
+        if n == 0 {
+            bail!("short read copying {}", src.display());
         }
-        offset = hole;
+        for (idx, chunk) in buf[..n].chunks(4096).enumerate() {
+            if chunk.iter().any(|&b| b != 0) {
+                output.seek(SeekFrom::Start(at + (idx * 4096) as u64))?;
+                output.write_all(chunk)?;
+            }
+        }
+        at += n as u64;
     }
     output.sync_all()?;
     Ok(())
-}
-
-fn holes_supported(file: &File) -> Result<bool> {
-    match seek_kind(file, 0, SEEK_DATA) {
-        Ok(_) => Ok(true),
-        Err(err) if err.raw_os_error() == Some(ENXIO) => Ok(true),
-        Err(err) if err.raw_os_error() == Some(EINVAL) => Ok(false),
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn seek_kind(file: &File, offset: u64, kind: i32) -> io::Result<u64> {
-    use std::os::unix::io::AsRawFd;
-    extern "C" {
-        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
-    }
-    let off = i64::try_from(offset).map_err(|_| io::Error::from_raw_os_error(EINVAL))?;
-    let rc = unsafe { lseek(file.as_raw_fd(), off, kind) };
-    if rc < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(rc as u64)
-    }
 }
 
 #[cfg(test)]

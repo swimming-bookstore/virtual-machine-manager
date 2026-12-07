@@ -19,16 +19,17 @@ final class LibraryModel: ObservableObject {
         didSet {
             if let disk = selected {
                 detailSlot.select(session(for: disk))
-                detailShellSlot.select(shellSession(for: disk))
+                detailSideTabsSlot.select(sideTabs(for: disk))
             } else {
                 detailSlot.select(GuestSession())
-                detailShellSlot.select(ShellSession())
+                detailSideTabsSlot.select(MachineSideTabs(openDefaultTab: false))
             }
         }
     }
     let detailSlot = GuestSlot()
-    let detailShellSlot = ShellSlot()
+    let detailSideTabsSlot = SideTabsSlot()
     private var windowSlots: [String: GuestSlot] = [:]
+    private var windowSideTabsSlots: [String: SideTabsSlot] = [:]
     @Published var error: String?
     @Published var cloning = false
     @Published var naming = false
@@ -44,7 +45,7 @@ final class LibraryModel: ObservableObject {
     static var hasPendingFirstName: Bool { pendingFirstName }
     /// Running clones. The detail view is one machine; this keeps the others alive.
     private var sessions: [String: GuestSession] = [:]
-    private var shellSessions: [String: ShellSession] = [:]
+    private var sideTabsByMachine: [String: MachineSideTabs] = [:]
     private var libraryObserver: NSObjectProtocol?
 
     init() {
@@ -102,15 +103,8 @@ final class LibraryModel: ObservableObject {
     func askName() {
         guard !cloning, !naming, !renaming, !deleting, snapshotReady else { return }
         naming = true
-        draftName = "My Debian"
+        draftName = Worker.suggestName()
         error = nil
-        DispatchQueue.global(qos: .userInitiated).async {
-            let suggested = Worker.suggestName()
-            DispatchQueue.main.async {
-                guard self.naming, !self.cloning, self.draftName == "My Debian" else { return }
-                self.draftName = suggested
-            }
-        }
     }
 
     /// The + button asks for a name, the same popup as the first machine.
@@ -224,7 +218,8 @@ final class LibraryModel: ObservableObject {
     private func release(_ disk: String) {
         let key = sessionKey(for: disk)
         windowSlots.removeValue(forKey: key)
-        shellSessions.removeValue(forKey: key)?.disconnect()
+        windowSideTabsSlots.removeValue(forKey: key)
+        sideTabsByMachine.removeValue(forKey: key)?.disconnectAll()
         guard let session = sessions.removeValue(forKey: key) else { return }
         session.releaseScreen()
         session.stop()
@@ -278,13 +273,14 @@ final class LibraryModel: ObservableObject {
             sessions.removeValue(forKey: key)
             windowSlots.removeValue(forKey: key)
         }
-        for key in shellSessions.keys.filter({ !liveKeys.contains($0) }) {
-            shellSessions[key]?.disconnect()
-            shellSessions.removeValue(forKey: key)
+        for key in sideTabsByMachine.keys.filter({ !liveKeys.contains($0) }) {
+            sideTabsByMachine[key]?.disconnectAll()
+            sideTabsByMachine.removeValue(forKey: key)
+            windowSideTabsSlots.removeValue(forKey: key)
         }
         for item in status.machines {
             let key = item.key ?? item.disk
-            shellSessions[key]?.retarget(item.disk)
+            sideTabsByMachine[key]?.retarget(item.disk)
             if let existing = sessions[key] {
                 existing.retarget(item.disk)
                 existing.syncIdleFromWorker(
@@ -306,7 +302,7 @@ final class LibraryModel: ObservableObject {
             selected = found.first?.disk
         } else if let disk = selected {
             detailSlot.select(session(for: disk))
-            detailShellSlot.select(shellSession(for: disk))
+            detailSideTabsSlot.select(sideTabs(for: disk))
         }
     }
 
@@ -321,9 +317,20 @@ final class LibraryModel: ObservableObject {
         return slot
     }
 
+    func windowSideTabsSlot(for machineKey: String, disk: String) -> SideTabsSlot {
+        let current = sideTabs(for: disk)
+        if let slot = windowSideTabsSlots[machineKey] {
+            slot.select(current)
+            return slot
+        }
+        let slot = SideTabsSlot(current)
+        windowSideTabsSlots[machineKey] = slot
+        return slot
+    }
+
     private func bindGuestCallbacks(_ guest: GuestSession, key: String) {
-        guest.onStopOrPause = { [weak self] in
-            self?.shellSessions[key]?.stopForGuestHalt()
+        guest.onStopOrPause = { [weak self] isPaused in
+            self?.sideTabsByMachine[key]?.stopAllForGuestHalt(paused: isPaused)
         }
     }
 
@@ -340,15 +347,26 @@ final class LibraryModel: ObservableObject {
         return created
     }
 
-    func shellSession(for disk: String) -> ShellSession {
+    func sideTabs(for disk: String) -> MachineSideTabs {
         let key = sessionKey(for: disk)
-        if let existing = shellSessions[key] {
+        if let existing = sideTabsByMachine[key] {
             existing.retarget(disk)
             return existing
         }
-        let created = ShellSession(disk: disk)
-        shellSessions[key] = created
+        let created = MachineSideTabs(disk: disk)
+        sideTabsByMachine[key] = created
         return created
+    }
+
+    func shellSession(for disk: String) -> ShellSession {
+        let tabs = sideTabs(for: disk)
+        if let existing = tabs.primaryShellSession {
+            return existing
+        }
+        if let newTab = tabs.activeTab, newTab.tool == .newTab {
+            return tabs.replaceTab(newTab.id, with: .shell).shellSlot!.session
+        }
+        return tabs.addTab(.shell).shellSlot!.session
     }
 
     var hasRunningMachinesToPause: Bool {
@@ -361,9 +379,6 @@ final class LibraryModel: ObservableObject {
     func pauseRunningMachines(completion: @escaping () -> Void) -> Bool {
         let targets = sessions.values.filter(\.needsPauseOnQuit)
         guard !targets.isEmpty else { return false }
-        for shell in shellSessions.values {
-            shell.stopForGuestHalt()
-        }
         var remaining = targets.count
         var done = false
         let oneFinished: () -> Void = {
@@ -452,6 +467,36 @@ enum AppWindow {
         return id == "quick-start"
             || id.hasPrefix("quick-start-")
             || window.title == "Quick start"
+    }
+
+    static func lockIconOnlyToolbar(_ window: NSWindow) {
+        if window.toolbarStyle != .unified {
+            window.toolbarStyle = .unified
+        }
+        guard let toolbar = window.toolbar else { return }
+        if toolbar.autosavesConfiguration {
+            toolbar.autosavesConfiguration = false
+        }
+        if toolbar.displayMode != .iconOnly {
+            toolbar.displayMode = .iconOnly
+        }
+        if toolbar.allowsUserCustomization {
+            toolbar.allowsUserCustomization = false
+        }
+        if #available(macOS 15.0, *), toolbar.allowsDisplayModeCustomization {
+            toolbar.allowsDisplayModeCustomization = false
+        }
+        prioritizePanelToggle(in: toolbar)
+    }
+
+    static func prioritizePanelToggle(in toolbar: NSToolbar) {
+        for item in toolbar.items {
+            if item.toolTip == "Hide Right Panel" || item.toolTip == "Show Right Panel" {
+                if item.visibilityPriority != .high {
+                    item.visibilityPriority = .high
+                }
+            }
+        }
     }
 
     static func prepareSplashFrame(_ window: NSWindow, recenter: Bool = true) {
@@ -543,6 +588,8 @@ struct Welcome: View {
     @ObservedObject var library: LibraryModel
     @ObservedObject var wizard: Wizard
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var panel = MachineSidePanelState()
+    @State private var windowWidth: CGFloat = WindowMetrics.library.width
 
     init(library: LibraryModel, wizard: Wizard = Wizard()) {
         self.library = library
@@ -662,8 +709,26 @@ struct Welcome: View {
         .frame(width: WindowMetrics.splashWidth)
     }
 
+    private var inspectorPresented: Binding<Bool> {
+        Binding(
+            get: { panel.isPresented && library.selected != nil },
+            set: {
+                guard !WindowWidthObserver.isSettlingInspector else { return }
+                panel.isPresented = $0
+            }
+        )
+    }
+
+    private var maxInspectorWidth: CGFloat {
+        guard windowWidth > 1 else { return MachineSidePanelState.maxWidth }
+        let sidebarReserve: CGFloat = columnVisibility == .detailOnly ? 0 : 240
+        let available = windowWidth - sidebarReserve - MachineSidePanelState.minMainWidth
+        return min(MachineSidePanelState.maxWidth, max(MachineSidePanelState.minWidth, available))
+    }
+
     private var librarySplit: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        let maxInspector = maxInspectorWidth
+        return NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: $library.selected) {
                 ForEach(library.machines) { machine in
                     SidebarMachineRow(name: machine.name, session: library.session(for: machine.disk))
@@ -693,9 +758,24 @@ struct Welcome: View {
                 }
             }
         } detail: {
-            LibraryDetail(library: library, openMachine: openMachine)
+            LibraryDetail(library: library, panel: $panel, openMachine: openMachine)
+                .frame(minWidth: MachineSidePanelState.minMainWidth)
                 .navigationTitle("Virtual Machine Manager")
         }
+        .inspector(isPresented: inspectorPresented) {
+            LibraryInspector(
+                library: library,
+                guestSlot: library.detailSlot,
+                tabsSlot: library.detailSideTabsSlot,
+                panel: $panel
+            )
+            .inspectorColumnWidth(
+                min: MachineSidePanelState.minWidth,
+                ideal: min(MachineSidePanelState.defaultWidth, maxInspector),
+                max: maxInspector
+            )
+        }
+        .background(WindowWidthObserver(inspectorPresented: inspectorPresented.wrappedValue) { windowWidth = $0 })
         .frame(minWidth: WindowMetrics.libraryMin.width, idealWidth: WindowMetrics.library.width, maxWidth: .infinity, minHeight: WindowMetrics.libraryMin.height, idealHeight: WindowMetrics.library.height, maxHeight: .infinity)
     }
 
@@ -721,10 +801,10 @@ private struct SidebarMachineRow: View {
     @ObservedObject var session: GuestSession
 
     private var indicatorColor: Color {
-        if !session.stopped && !session.paused && !session.pausing {
+        if !session.stopped && !session.paused && !session.pausing && !session.starting && !session.stopping {
             return .green
         }
-        if session.paused || session.pausing {
+        if session.paused || session.pausing || session.starting {
             return .orange
         }
         return .secondary.opacity(0.32)
@@ -743,6 +823,7 @@ private struct SidebarMachineRow: View {
 
 private struct LibraryDetail: View {
     @ObservedObject var library: LibraryModel
+    @Binding var panel: MachineSidePanelState
     let openMachine: (String) -> Void
 
     var body: some View {
@@ -750,8 +831,10 @@ private struct LibraryDetail: View {
             if let disk = library.selected {
                 Install(
                     disk: disk,
+                    machineName: library.machines.first(where: { $0.disk == disk })?.name,
                     slot: library.detailSlot,
-                    shellSlot: library.detailShellSlot,
+                    tabsSlot: library.detailSideTabsSlot,
+                    panel: $panel,
                     onDelete: { library.askDelete(disk) },
                     deleteDisabled: library.cloning || library.naming || library.renaming || library.deleting,
                     onOpen: {
@@ -766,6 +849,33 @@ private struct LibraryDetail: View {
             } else {
                 Color.clear
             }
+        }
+    }
+}
+
+private struct LibraryInspector: View {
+    @ObservedObject var library: LibraryModel
+    @ObservedObject var guestSlot: GuestSlot
+    @ObservedObject var tabsSlot: SideTabsSlot
+    @Binding var panel: MachineSidePanelState
+
+    private var guest: GuestSession { guestSlot.session }
+    private var isGuestRunning: Bool { !guest.stopped && !guest.paused && !guest.pausing && !guest.starting && !guest.stopping }
+
+    var body: some View {
+        if let disk = library.selected {
+            MachineSidePanel(
+                disk: disk,
+                running: isGuestRunning,
+                paused: guest.paused || guest.pausing,
+                transitioning: guest.starting || guest.stopping,
+                ip: guest.ip,
+                sshReady: guest.sshReady,
+                tabsSlot: tabsSlot,
+                panel: $panel
+            )
+        } else {
+            Color.clear
         }
     }
 }
@@ -865,8 +975,10 @@ struct MachineWindow: View {
             if let machine {
                 Install(
                     disk: machine.disk,
+                    machineName: machine.name,
                     windowed: true,
-                    slot: library.windowSlot(for: machine.key, disk: machine.disk)
+                    slot: library.windowSlot(for: machine.key, disk: machine.disk),
+                    tabsSlot: library.windowSideTabsSlot(for: machine.key, disk: machine.disk)
                 )
                 .navigationTitle(machine.name)
             } else if looked {
@@ -931,6 +1043,13 @@ private final class ChromeView: WindowLifecycleView {
     private var configuredSplash: Bool?
     private var initialShowPending = false
 
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        locksIconOnlyToolbar = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
     override func didAttachWindow() {
         apply()
     }
@@ -960,17 +1079,13 @@ private final class ChromeView: WindowLifecycleView {
 
     func apply() {
         guard let window else { return }
+        if splash {
+            window.styleMask.remove(.fullSizeContentView)
+        } else {
+            window.styleMask.insert(.fullSizeContentView)
+        }
         window.titlebarAppearsTransparent = false
-        if window.toolbarStyle != .unified {
-            window.toolbarStyle = .unified
-        }
-        if let toolbar = window.toolbar {
-            toolbar.displayMode = .iconOnly
-            toolbar.allowsUserCustomization = false
-            if #available(macOS 15.0, *) {
-                toolbar.allowsDisplayModeCustomization = false
-            }
-        }
+        enforceToolbar(window)
         let modeChanged = (configuredWindow !== window) || (configuredSplash != splash)
         configuredWindow = window
         configuredSplash = splash
@@ -982,6 +1097,7 @@ private final class ChromeView: WindowLifecycleView {
             let targetSplash = splash
             DispatchQueue.main.async { [weak self, weak window] in
                 guard let self, let window, self.window === window, self.splash == targetSplash else { return }
+                self.enforceToolbar(window)
                 self.applyModeFrame(window, force: true)
                 if window.isVisible {
                     self.initialShowPending = false
@@ -1011,44 +1127,26 @@ private struct GuestWindowChrome: NSViewRepresentable {
     }
 }
 
-private final class GuestChromeView: NSView {
+private final class GuestChromeView: WindowLifecycleView {
     var title = "Debian"
     var onShow: () -> Void = {}
-    private var keyObserver: NSObjectProtocol?
-    private var closeObserver: NSObjectProtocol?
     private var fullObserver: NSObjectProtocol?
     private var leaveObserver: NSObjectProtocol?
-    private var closed = false
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        locksIconOnlyToolbar = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func didAttachWindow() {
         apply()
-        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
         if let fullObserver { NotificationCenter.default.removeObserver(fullObserver) }
         if let leaveObserver { NotificationCenter.default.removeObserver(leaveObserver) }
-        keyObserver = nil
-        closeObserver = nil
         fullObserver = nil
         leaveObserver = nil
         guard let window else { return }
-        closeObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] _ in
-            self?.closed = true
-        }
-        keyObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didBecomeKeyNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] _ in
-            guard let self, self.closed else { return }
-            self.closed = false
-            self.onShow()
-        }
-        // Full screen keeps the toolbar unless the window itself hides it.
         fullObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.willEnterFullScreenNotification,
             object: window,
@@ -1068,9 +1166,11 @@ private final class GuestChromeView: NSView {
         window.makeKeyAndOrderFront(nil)
     }
 
+    override func windowDidBecomeKey(reopened: Bool) {
+        if reopened { onShow() }
+    }
+
     deinit {
-        if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
-        if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
         if let fullObserver { NotificationCenter.default.removeObserver(fullObserver) }
         if let leaveObserver { NotificationCenter.default.removeObserver(leaveObserver) }
     }
@@ -1078,8 +1178,7 @@ private final class GuestChromeView: NSView {
     func apply() {
         guard let window else { return }
         window.title = title
-        window.styleMask.insert(.resizable)
-        window.styleMask.insert(.fullSizeContentView)
+        window.styleMask.insert([.resizable, .fullSizeContentView])
         let min = NSSize(width: Guest.installerMin.width, height: Guest.installerMin.height)
         if window.contentMinSize != min {
             window.contentMinSize = min
@@ -1091,7 +1190,6 @@ private final class GuestChromeView: NSView {
         }
     }
 
-    /// The guest fills the screen. The title bar and the Open / Start / Pause / Stop / Delete bar go with it.
     private func hideBar(_ window: NSWindow) {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -1099,20 +1197,10 @@ private final class GuestChromeView: NSView {
         window.styleMask.insert(.fullSizeContentView)
     }
 
-    /// Back to the windowed bar. The title stays the machine name.
     private func showBar(_ window: NSWindow) {
         window.toolbar?.isVisible = true
         window.titleVisibility = .visible
         window.titlebarAppearsTransparent = false
-        if window.toolbarStyle != .unified {
-            window.toolbarStyle = .unified
-        }
-        if let toolbar = window.toolbar {
-            toolbar.displayMode = .iconOnly
-            toolbar.allowsUserCustomization = false
-            if #available(macOS 15.0, *) {
-                toolbar.allowsDisplayModeCustomization = false
-            }
-        }
+        enforceToolbar(window)
     }
 }
