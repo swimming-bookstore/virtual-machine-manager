@@ -62,7 +62,7 @@ pub fn resize(disk: &Path, gib: u64) -> Result<DiskSize> {
     if gib < MIN_GIB {
         bail!("disk size must be at least {MIN_GIB} GB");
     }
-    if !looks_installed(disk)? {
+    if !is_installed(disk) {
         bail!("the guest disk has no partition table");
     }
     if pause::is_paused(disk) {
@@ -109,7 +109,7 @@ fn set_len(disk: &Path, bytes: u64) -> Result<()> {
 }
 
 fn floor(disk: &Path, bytes: u64) -> Result<u64> {
-    let used = if looks_installed(disk)? {
+    let used = if is_installed(disk) {
         minimum_bytes(disk)?
     } else {
         GUEST
@@ -271,8 +271,13 @@ fn read_gpt_header(disk: &Path) -> Result<GptHeader> {
     if !(1..=128).contains(&count) || !(128..=4096).contains(&entry_size) {
         bail!("partition table is invalid");
     }
+    // The primary header was read from LBA 1; anything else would aim writes at a bogus offset.
+    let my_lba = crate::le_u64(&sector, 24).ok_or_else(invalid)?;
+    if my_lba != 1 {
+        bail!("partition table is invalid");
+    }
     Ok(GptHeader {
-        my_lba: crate::le_u64(&sector, 24).ok_or_else(invalid)?,
+        my_lba,
         first_usable: crate::le_u64(&sector, 40).ok_or_else(invalid)?,
         entry_lba: crate::le_u64(&sector, 72).ok_or_else(invalid)?,
         count,
@@ -379,10 +384,6 @@ fn read_table(disk: &Path) -> Result<Table> {
 
 pub fn is_installed(disk: &Path) -> bool {
     read_table(disk).is_ok()
-}
-
-fn looks_installed(disk: &Path) -> Result<bool> {
-    Ok(is_installed(disk))
 }
 
 fn put_u32(buf: &mut [u8], value: u32) {

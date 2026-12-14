@@ -1612,11 +1612,10 @@ fn snapshot_clone_rename_delete_pause_hardware_disk_and_status() -> Result<()> {
         seed_before, seed_after,
         "--prepare must refresh cidata.img for rotated SSH key"
     );
+    let shared_after = fs::read_to_string(prod_dir.join("ssh-keys/authorized_keys"))?;
     assert!(
-        seed_after
-            .windows(new_pub.trim().len())
-            .any(|w| w == new_pub.trim().as_bytes()),
-        "refreshed cidata.img must contain newly generated public key"
+        shared_after.contains(new_pub.trim()),
+        "refreshed ssh-keys/authorized_keys must contain newly generated public key"
     );
 
     // `ssh-command` repairs widened key permissions, honors VMM_SSH_PORT, rejects bad IPs, and writes 0700 launcher.
@@ -1659,6 +1658,444 @@ fn snapshot_clone_rename_delete_pause_hardware_disk_and_status() -> Result<()> {
         0o700
     );
 
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mcp_stdio_tools_create_fork_configure_shares_and_delete() -> Result<()> {
+    let dir = temp_dir()?;
+    let snap_disk = dir.join("snapshots/debian/disk.img");
+    fs::create_dir_all(snap_disk.parent().unwrap())?;
+    fs::File::create(&snap_disk)?.set_len(8 * 1024 * 1024 * 1024)?;
+    write_guest_mbr(&snap_disk, 8 * 1024 * 1024 * 1024)?;
+    fs::write(dir.join("snapshots/debian/nvram.bin"), b"nvram")?;
+    fs::create_dir_all(dir.join("ssh"))?;
+    fs::write(dir.join("ssh/ssh-ok"), b"debian ok\n")?;
+    let dir_str = dir.to_str().ok_or_else(|| anyhow!("non-utf8 path"))?;
+    assert!(cli(&["snapshot", "--dir", dir_str])?.status.success());
+
+    let shared_host = dir.join("host-project");
+    fs::create_dir_all(&shared_host)?;
+
+    let mut child = Command::new(worker_bin())
+        .args(["mcp", "--dir", dir_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no mcp stdin"))?;
+    let mut stdout = std::io::BufReader::new(
+        child.stdout.take().ok_or_else(|| anyhow!("no mcp stdout"))?,
+    );
+
+    fn rpc(
+        stdin: &mut std::process::ChildStdin,
+        stdout: &mut std::io::BufReader<std::process::ChildStdout>,
+        req: Value,
+    ) -> Result<Value> {
+        let mut line = serde_json::to_vec(&req)?;
+        line.push(b'\n');
+        stdin.write_all(&line)?;
+        stdin.flush()?;
+        let mut out = String::new();
+        stdout.read_line(&mut out)?;
+        Ok(serde_json::from_str(&out)?)
+    }
+
+    let init = rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+    )?;
+    assert_eq!(init["result"]["serverInfo"]["name"], "virtual-machine-manager");
+
+    // Notification expects no reply.
+    stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")?;
+    stdin.flush()?;
+
+    let listed = rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "virtual_machine_list", "arguments": {} }
+        }),
+    )?;
+    assert_eq!(listed["result"]["isError"], false);
+    let list_body: Value = serde_json::from_str(
+        listed["result"]["content"][0]["text"].as_str().unwrap(),
+    )?;
+    assert_eq!(list_body["snapshotReady"], true);
+    assert_eq!(list_body["machines"].as_array().unwrap().len(), 0);
+
+    // Create VM with VirtioFS shared folder (start: false).
+    let created = rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "virtual_machine_create",
+                "arguments": {
+                    "name": "Linux Build",
+                    "cpu": 4,
+                    "memoryGB": 4,
+                    "diskGB": 12,
+                    "start": false,
+                    "sharedFolders": [
+                        {
+                            "hostPath": shared_host.display().to_string(),
+                            "guestPath": "/mnt/project",
+                            "readOnly": true
+                        }
+                    ]
+                }
+            }
+        }),
+    )?;
+    assert_eq!(created["result"]["isError"], false, "create failed: {created}");
+    let vm1: Value = serde_json::from_str(
+        created["result"]["content"][0]["text"].as_str().unwrap(),
+    )?;
+    assert_eq!(vm1["name"], "Linux Build");
+    assert_eq!(vm1["cpu"], 4);
+    assert_eq!(vm1["memoryGB"], 4);
+    assert_eq!(vm1["diskGB"], 12);
+    assert_eq!(vm1["sharedFolders"][0]["guestPath"], "/mnt/project");
+
+    // Verify cidata.img includes the VirtioFS mount command.
+    let cidata = fs::read(dir.join("machines/Linux Build/cidata.img"))?;
+    assert!(
+        cidata.windows(b"vmmshare0 /mnt/project virtiofs ro,nofail".len()).any(|w| w == b"vmmshare0 /mnt/project virtiofs ro,nofail"),
+        "cidata.img must configure virtiofs mount for shared folder"
+    );
+
+    // Fork a second VM from "Linux Build" via `cloneFrom`.
+    let forked = rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "virtual_machine_create",
+                "arguments": {
+                    "name": "Linux Experiment",
+                    "cloneFrom": "Linux Build",
+                    "start": false
+                }
+            }
+        }),
+    )?;
+    assert_eq!(forked["result"]["isError"], false, "fork failed: {forked}");
+    let vm2: Value = serde_json::from_str(
+        forked["result"]["content"][0]["text"].as_str().unwrap(),
+    )?;
+    assert_eq!(vm2["name"], "Linux Experiment");
+    assert_ne!(vm1["key"], vm2["key"]);
+    assert_eq!(vm2["cpu"], 4, "fork preserves source VM hardware config");
+    assert_eq!(vm2["sharedFolders"][0]["guestPath"], "/mnt/project", "fork preserves shared folders");
+
+    // Delete forked VM via virtual_machine_control.
+    let deleted = rpc(
+        &mut stdin,
+        &mut stdout,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "virtual_machine_control",
+                "arguments": {
+                    "vm": "Linux Experiment",
+                    "action": "delete"
+                }
+            }
+        }),
+    )?;
+    assert_eq!(deleted["result"]["isError"], false);
+
+    drop(stdin);
+    let status = child.wait()?;
+    assert!(status.success());
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn mcp_anki_sqlite_wal_backup_survives_vm_delete_and_restores_into_new_vm() -> Result<()> {
+    let dir = temp_dir()?;
+    let snap_disk = dir.join("snapshots/debian/disk.img");
+    fs::create_dir_all(snap_disk.parent().unwrap())?;
+    fs::File::create(&snap_disk)?.set_len(8 * 1024 * 1024 * 1024)?;
+    write_guest_mbr(&snap_disk, 8 * 1024 * 1024 * 1024)?;
+    fs::write(dir.join("snapshots/debian/nvram.bin"), b"nvram")?;
+    fs::create_dir_all(dir.join("ssh"))?;
+    fs::write(dir.join("ssh/ssh-ok"), b"debian ok\n")?;
+    let dir_str = dir.to_str().ok_or_else(|| anyhow!("non-utf8 path"))?;
+    assert!(cli(&["snapshot", "--dir", dir_str])?.status.success());
+
+    // Simulated guest Anki data folder containing an active WAL-mode SQLite database (`collection.anki2`)
+    // and media files while a writer connection holds uncheckpointed WAL frames.
+    let anki_dir = dir.join("guest-fs/Anki2");
+    let profile_dir = anki_dir.join("User 1");
+    let media_dir = profile_dir.join("collection.media");
+    fs::create_dir_all(&media_dir)?;
+    fs::write(media_dir.join("card1.txt"), b"audio-placeholder")?;
+    let db_path = profile_dir.join("collection.anki2");
+
+    // Start a Python helper holding an open SQLite WAL transaction already committed to `-wal`
+    // without checkpointing into `collection.anki2` (`wal_autocheckpoint = 0`).
+    let mut wal_holder = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys\n\
+             conn = sqlite3.connect(sys.argv[1])\n\
+             conn.execute('PRAGMA journal_mode=WAL')\n\
+             conn.execute('PRAGMA wal_autocheckpoint=0')\n\
+             conn.execute('CREATE TABLE notes (id INTEGER PRIMARY KEY, front TEXT, back TEXT)')\n\
+             conn.execute(\"INSERT INTO notes (front, back) VALUES (' spaced ', ' repetition ')\")\n\
+             conn.commit()\n\
+             sys.stdout.write('READY\\n')\n\
+             sys.stdout.flush()\n\
+             sys.stdin.readline()\n",
+        ])
+        .arg(&db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut holder_out = std::io::BufReader::new(wal_holder.stdout.take().unwrap());
+    let mut ready_line = String::new();
+    holder_out.read_line(&mut ready_line)?;
+    assert_eq!(ready_line.trim(), "READY");
+
+    // Local TCP listener + mock `ssh` + mock guest `borg`/`borgmatic` shims executing locally so
+    // `GUEST_BORGMATIC_DRIVER`'s real SQLite WAL checkpoint and in-VM restore run end-to-end.
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let bin_dir = dir.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let write_bin = |name: &str, body: &str| -> Result<()> {
+        let p = bin_dir.join(name);
+        fs::write(&p, body)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    };
+    write_bin(
+        "ssh",
+        "#!/bin/sh\nfor last; do :; done\nexec sh -c \"$last\"\n",
+    )?;
+    write_bin(
+        "sudo",
+        "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -n|--preserve-env=*) shift ;;\n    *) break ;;\n  esac\ndone\nexec \"$@\"\n",
+    )?;
+    let guest_borg_repo = dir.join("guest-var-backups/vmm/borg");
+    write_bin(
+        "borgmatic",
+        r#"#!/usr/bin/env python3
+import json, os, sys, tarfile
+args = sys.argv[1:]
+yaml_path = args[args.index("-c") + 1]
+repo = os.environ["VMM_TEST_GUEST_BORG_REPO"]
+os.makedirs(repo, exist_ok=True)
+if "repo-create" in args or "init" in args:
+    open(os.path.join(repo, "config"), "w").write("[repository]\n")
+    sys.exit(0)
+if "prune" in args or "compact" in args:
+    sys.exit(0)
+if "create" in args:
+    srcs = []
+    in_src = False
+    for line in open(yaml_path, encoding="utf-8"):
+        s = line.strip()
+        if s == "source_directories:":
+            in_src = True
+            continue
+        if in_src:
+            if s.startswith("- "):
+                srcs.append(json.loads(s[2:]))
+            elif s and not s.startswith('#'):
+                in_src = False
+    tar_path = os.path.join(repo, "vmm-test.tar")
+    nfiles = orig = 0
+    with tarfile.open(tar_path, "w") as tf:
+        for src in srcs:
+            tf.add(src, arcname=src.lstrip("/"))
+            for dp, _, fns in os.walk(src):
+                for fn in fns:
+                    nfiles += 1
+                    orig += os.path.getsize(os.path.join(dp, fn))
+    open(os.path.join(repo, "config"), "w").write("[repository]\n")
+    print(json.dumps({
+        "archive": {
+            "name": "vmm-test",
+            "id": "a" * 64,
+            "duration": 0.05,
+            "stats": {"nfiles": nfiles, "original_size": orig, "deduplicated_size": orig}
+        }
+    }))
+    sys.exit(0)
+sys.exit(1)
+"#,
+    )?;
+    write_bin(
+        "borg",
+        r#"#!/usr/bin/env python3
+import json, os, sys, tarfile
+args = sys.argv[1:]
+if args and args[0] == "list":
+    print(json.dumps({"archives": [{"name": "vmm-test", "id": "a" * 64, "start": "2026-12-09T12:00:00+00:00"}]}))
+    sys.exit(0)
+if args and args[0] == "extract":
+    repo, _ = args[1].split("::", 1)
+    with tarfile.open(os.path.join(repo, "vmm-test.tar"), "r") as tf:
+        tf.extractall("/")
+    sys.exit(0)
+sys.exit(0)
+"#,
+    )?;
+    let leases = dir.join("dhcpd_leases");
+    fs::write(&leases, "")?;
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let mut child = Command::new(worker_bin())
+        .args(["mcp", "--dir", dir_str])
+        .env("VMM_DHCP_LEASES", &leases)
+        .env("VMM_SSH_PORT", port.to_string())
+        .env("VMM_TEST_GUEST_BORG_REPO", &guest_borg_repo)
+        .env("PATH", format!("{}:{old_path}", bin_dir.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+
+    fn rpc_call(
+        stdin: &mut std::process::ChildStdin,
+        stdout: &mut std::io::BufReader<std::process::ChildStdout>,
+        id: u64,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value> {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments }
+        });
+        let mut line = serde_json::to_vec(&req)?;
+        line.push(b'\n');
+        stdin.write_all(&line)?;
+        stdin.flush()?;
+        let mut out = String::new();
+        stdout.read_line(&mut out)?;
+        let env: Value = serde_json::from_str(&out)?;
+        assert_eq!(env["result"]["isError"], false, "tool {tool} failed: {env}");
+        Ok(serde_json::from_str(
+            env["result"]["content"][0]["text"].as_str().unwrap(),
+        )?)
+    }
+
+    // 1. Create "My Debian Anki" and map its MAC in dhcpd_leases to 127.0.0.1.
+    let anki_vm = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "virtual_machine_create",
+        serde_json::json!({ "name": "My Debian Anki", "start": false }),
+    )?;
+    let anki_disk = anki_vm["disk"].as_str().unwrap().to_string();
+    let mac1 = one_event(&cli(&["status", "--disk", &anki_disk])?.stdout)?["mac"]
+        .as_str()
+        .unwrap()
+        .replace(":0", ":");
+    fs::write(
+        &leases,
+        format!("{{\n\tname=anki\n\tip_address=127.0.0.1\n\thw_address=1,{mac1}\n}}\n"),
+    )?;
+
+    // 2. Back up Anki into the in-VM Borg repo while `wal_holder` still holds the open WAL connection.
+    let snap = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "virtual_machine_backup",
+        serde_json::json!({
+            "action": "create",
+            "vm": "My Debian Anki",
+            "app": "Anki",
+            "paths": [anki_dir.display().to_string()],
+            "destination": guest_borg_repo.display().to_string(),
+            "note": "after-study"
+        }),
+    )?;
+    assert_eq!(snap["app"], "Anki");
+    let repo_part = snap["archive"].as_str().unwrap().split("::").next().unwrap();
+    assert_eq!(repo_part, guest_borg_repo.display().to_string());
+    assert!(Path::new(repo_part).is_dir());
+    assert!(!dir.join("backups").exists(), "no host backups/ directory should be created");
+
+    // 3. Verify `list` reports the VM's in-guest backup.
+    let listed = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "virtual_machine_backup",
+        serde_json::json!({ "action": "list", "vm": "My Debian Anki" }),
+    )?;
+    assert_eq!(listed["repoPath"], guest_borg_repo.display().to_string());
+    assert_eq!(listed["backups"].as_array().unwrap().len(), 1);
+
+    // 4. Close WAL holder and delete the simulated guest Anki2 directory, then restore in-place!
+    drop(wal_holder.stdin.take());
+    let _ = wal_holder.wait();
+    fs::remove_dir_all(&anki_dir)?;
+
+    let restored = rpc_call(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "virtual_machine_backup",
+        serde_json::json!({
+            "action": "restore",
+            "vm": "My Debian Anki",
+            "preBackup": false
+        }),
+    )?;
+    assert_eq!(restored["restored"], true);
+    assert_eq!(fs::read(media_dir.join("card1.txt"))?, b"audio-placeholder");
+
+    // 5. Query the restored `collection.anki2` directly to prove WAL cards were checkpointed intact.
+    let verify_py = Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys\n\
+             conn = sqlite3.connect(sys.argv[1])\n\
+             rows = conn.execute('SELECT front, back FROM notes').fetchall()\n\
+             assert rows == [(' spaced ', ' repetition ')], f'unexpected rows: {rows}'\n",
+        ])
+        .arg(&db_path)
+        .output()?;
+    assert!(
+        verify_py.status.success(),
+        "restored SQLite verification failed: {}",
+        String::from_utf8_lossy(&verify_py.stderr)
+    );
+
+    drop(stdin);
+    assert!(child.wait()?.success());
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -1724,7 +2161,10 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "Sources/Guest.swift",
             "Sources/Install.swift",
             "Sources/Shell.swift",
+            "Sources/Backups.swift",
+            "Sources/Updates.swift",
             "Sources/SidePanel.swift",
+            "Sources/ControlServer.swift",
         ])
         .output()?;
     assert!(
@@ -1763,7 +2203,10 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "Sources/Guest.swift",
             "Sources/Install.swift",
             "Sources/Shell.swift",
+            "Sources/Backups.swift",
+            "Sources/Updates.swift",
             "Sources/SidePanel.swift",
+            "Sources/ControlServer.swift",
             "tests/app_test.swift",
         ])
         .arg(&staticlib)
@@ -1808,6 +2251,236 @@ fn swift_app_and_wizard_integration() -> Result<()> {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(String::from_utf8_lossy(&run.stdout).contains("SWIFT_APP_TESTS_OK"));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+extern "C" fn e2e_control_wake(ctx: u64) {
+    if ctx != 0 {
+        let tx = unsafe { &*(ctx as *const Sender<()>) };
+        let _ = tx.send(());
+    }
+}
+
+#[test]
+fn rust_ffi_control_server_and_mcp_live_bridge_round_trip() -> Result<()> {
+    use virtual_machine_worker::ffi::{
+        vmm_buf_free, vmm_control_free, vmm_control_next_request, vmm_control_reply,
+        vmm_control_start, VmmControl,
+    };
+    use virtual_machine_worker::mcp::McpServer;
+
+    let dir = temp_dir()?;
+    let snap = dir.join("snapshots/debian");
+    fs::create_dir_all(&snap)?;
+    let snap_disk = snap.join("disk.img");
+    {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&snap_disk)?;
+        f.set_len(8 * 1024 * 1024 * 1024)?;
+        f.seek(SeekFrom::Start(510))?;
+        f.write_all(&[0x55, 0xaa])?;
+        f.sync_all()?;
+    }
+    fs::write(snap.join("nvram.bin"), b"nvram")?;
+    fs::create_dir_all(dir.join("ssh"))?;
+    fs::write(dir.join("ssh/ssh-ok"), b"debian ok\n")?;
+    fs::write(dir.join("ssh/authorized_keys"), b"ssh-ed25519 AAAATEST\n")?;
+    virtual_machine_worker::snapshot::save(&dir)?;
+
+    let shared_dir = dir.join("host-share");
+    fs::create_dir_all(&shared_dir)?;
+
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let wake_ptr = Box::into_raw(Box::new(wake_tx));
+    let dir_str = dir.display().to_string();
+    let mut port = 0u16;
+    let server_ptr = unsafe {
+        vmm_control_start(
+            dir_str.as_ptr(),
+            dir_str.len(),
+            e2e_control_wake,
+            wake_ptr as u64,
+            &mut port,
+        )
+    };
+    assert!(!server_ptr.is_null() && port > 0);
+
+    let server_addr = server_ptr as usize;
+    let host_support = dir.clone();
+    let responder = thread::spawn(move || {
+        while wake_rx.recv().is_ok() {
+            let srv = server_addr as *const VmmControl;
+            loop {
+                let mut req_id = 0u64;
+                let raw = unsafe { vmm_control_next_request(srv, &mut req_id) };
+                if raw.present == 0 {
+                    unsafe { vmm_buf_free(raw) };
+                    break;
+                }
+                let text = if raw.ptr.is_null() || raw.len == 0 {
+                    String::new()
+                } else {
+                    let slice = unsafe { std::slice::from_raw_parts(raw.ptr, raw.len) };
+                    String::from_utf8_lossy(slice).into_owned()
+                };
+                unsafe { vmm_buf_free(raw) };
+
+                let req: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+                let reply = match op {
+                    "list" => serde_json::json!({
+                        "ok": true,
+                        "snapshotReady": true,
+                        "minCPU": 1,
+                        "maxCPU": 6,
+                        "minMemoryGB": 1,
+                        "maxMemoryGB": 16,
+                        "live": {}
+                    }),
+                    "pre-create" | "pre-configure" => serde_json::json!({
+                        "ok": true,
+                        "minCPU": 1,
+                        "maxCPU": 6,
+                        "minMemoryGB": 1,
+                        "maxMemoryGB": 16,
+                    }),
+                    "post-create" | "refresh" => serde_json::json!({
+                        "ok": true,
+                        "disk": req.get("disk").cloned().unwrap_or(Value::Null),
+                        "minCPU": 1,
+                        "maxCPU": 6,
+                        "minMemoryGB": 1,
+                        "maxMemoryGB": 16,
+                        "live": { "state": "stopped", "sshReady": false }
+                    }),
+                    "vm-action" => {
+                        let action = req.get("action").and_then(Value::as_str).unwrap_or("");
+                        let disk =
+                            PathBuf::from(req.get("disk").and_then(Value::as_str).unwrap_or(""));
+                        match action {
+                            "rename" => {
+                                let name = req.get("name").and_then(Value::as_str).unwrap_or("");
+                                match virtual_machine_worker::snapshot::rename_machine(
+                                    &host_support,
+                                    &disk,
+                                    name,
+                                ) {
+                                    Ok(saved) => serde_json::json!({
+                                        "ok": true,
+                                        "disk": saved.disk.display().to_string(),
+                                        "maxCPU": 6,
+                                        "maxMemoryGB": 16,
+                                        "live": { "state": "stopped", "sshReady": false }
+                                    }),
+                                    Err(e) => {
+                                        serde_json::json!({"ok": false, "error": e.to_string()})
+                                    }
+                                }
+                            }
+                            "delete" => {
+                                let key = req.get("key").and_then(Value::as_str).unwrap_or("");
+                                let name = req.get("name").and_then(Value::as_str).unwrap_or("");
+                                match virtual_machine_worker::snapshot::delete_machine(
+                                    &host_support,
+                                    &disk,
+                                ) {
+                                    Ok(_) => {
+                                        serde_json::json!({"ok": true, "deleted": name, "key": key})
+                                    }
+                                    Err(e) => {
+                                        serde_json::json!({"ok": false, "error": e.to_string()})
+                                    }
+                                }
+                            }
+                            _ => serde_json::json!({
+                                "ok": true,
+                                "disk": disk.display().to_string(),
+                                "maxCPU": 6,
+                                "maxMemoryGB": 16,
+                                "live": { "state": "stopped", "sshReady": false }
+                            }),
+                        }
+                    }
+                    _ => serde_json::json!({"ok": false, "error": "unknown op"}),
+                };
+                let reply_str = reply.to_string();
+                unsafe {
+                    vmm_control_reply(srv, req_id, reply_str.as_ptr(), reply_str.len());
+                }
+            }
+        }
+    });
+
+    let info_path = dir.join("control.json");
+    assert!(info_path.is_file());
+    assert_eq!(fs::metadata(&info_path)?.permissions().mode() & 0o777, 0o600);
+
+    let mut mcp = McpServer::new(dir.clone());
+    let listed = mcp.call_tool("virtual_machine_list", &serde_json::json!({}))?;
+    assert_eq!(listed["appRunning"], true);
+    assert_eq!(listed["snapshotReady"], true);
+
+    let created = mcp.call_tool(
+        "virtual_machine_create",
+        &serde_json::json!({
+            "name": "MCP Live Base",
+            "start": false,
+            "cpu": 32,
+            "memoryGB": 4,
+            "sharedFolders": [
+                {"hostPath": shared_dir.display().to_string(), "guestPath": "/mnt/share", "readOnly": false}
+            ]
+        }),
+    )?;
+    assert_eq!(created["name"], "MCP Live Base");
+    assert_eq!(created["cpu"], 6, "CPU clamped to host maxCPU=6");
+    assert_eq!(created["sharedFolders"].as_array().unwrap().len(), 1);
+
+    let configured = mcp.call_tool(
+        "virtual_machine_control",
+        &serde_json::json!({
+            "vm": "MCP Live Base",
+            "action": "configure",
+            "cpu": 2,
+            "diskGB": 12,
+        }),
+    )?;
+    assert_eq!(configured["cpu"], 2);
+    assert_eq!(configured["diskGB"], 12);
+
+    let renamed = mcp.call_tool(
+        "virtual_machine_control",
+        &serde_json::json!({
+            "vm": "MCP Live Base",
+            "action": "rename",
+            "name": "MCP Live Renamed",
+        }),
+    )?;
+    assert_eq!(renamed["name"], "MCP Live Renamed");
+
+    let deleted = mcp.call_tool(
+        "virtual_machine_control",
+        &serde_json::json!({
+            "vm": "MCP Live Renamed",
+            "action": "delete",
+        }),
+    )?;
+    assert_eq!(deleted["ok"], true);
+
+    unsafe {
+        vmm_control_free(server_ptr);
+        drop(Box::from_raw(wake_ptr));
+    }
+    let _ = responder.join();
+    assert!(!info_path.exists(), "control.json removed on vmm_control_free");
+
+    let offline_list = mcp.call_tool("virtual_machine_list", &serde_json::json!({}))?;
+    assert_eq!(offline_list["appRunning"], false);
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

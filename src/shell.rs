@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -153,15 +153,26 @@ pub enum InputOp {
     Close,
 }
 
-enum StdinMsg {
+pub enum StdinMsg {
     Op(InputOp),
     Eof,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellEvent {
+    Ip(String),
+    Ready(String),
+    Data(String),
+    Done(i32),
 }
 
 enum StreamEvent {
     Pty(Vec<u8>),
     PtyClosed,
     CallerClosed,
+    /// The writer thread resized the PTY; the session thread (which owns the unreaped child,
+    /// so its pid cannot be recycled) forwards `SIGWINCH` to `ssh`.
+    Resized,
     Stderr(String),
 }
 
@@ -311,12 +322,13 @@ fn resize_pty(master: BorrowedFd<'_>, ssh_pid: Option<u32>, cols: u16, rows: u16
     }
 }
 
-fn kill_ssh(ssh_pid: u32) {
-    pty_sys::signal(ssh_pid, pty_sys::SIGTERM);
+fn terminate_and_reap(child: &mut Child, grace: Duration) -> Option<i32> {
+    pty_sys::signal(child.id(), pty_sys::SIGTERM);
+    reap(child, grace)
 }
 
-fn terminate_and_reap(child: &mut Child, grace: Duration) -> Option<i32> {
-    kill_ssh(child.id());
+/// Wait up to `grace` for `child` to exit on its own, then `SIGKILL` it so it never leaks.
+fn reap(child: &mut Child, grace: Duration) -> Option<i32> {
     let deadline = Instant::now() + grace;
     loop {
         match child.try_wait() {
@@ -330,25 +342,32 @@ fn terminate_and_reap(child: &mut Child, grace: Duration) -> Option<i32> {
     }
 }
 
-fn drain_nonblocking(state: &mut SessionState) -> bool {
-    while let Ok(msg) = state.op_rx.try_recv() {
-        match msg {
-            StdinMsg::Op(InputOp::Input { data }) => {
-                state.pending_writes.push(data.into_bytes());
-            }
-            StdinMsg::Op(InputOp::Resize { cols, rows }) => {
-                state.cols = cols.max(10);
-                state.rows = rows.max(2);
-            }
-            StdinMsg::Op(InputOp::CtrlC) => {
-                state.pending_writes.push(vec![0x03]);
-            }
-            StdinMsg::Op(InputOp::Close) | StdinMsg::Eof => {
-                return true;
-            }
+/// Queue an op received before the session is ready. Returns `true` when the caller closed.
+fn queue_op(state: &mut SessionState, msg: StdinMsg) -> bool {
+    match msg {
+        StdinMsg::Op(InputOp::Input { data }) => state.pending_writes.push(data.into_bytes()),
+        StdinMsg::Op(InputOp::Resize { cols, rows }) => {
+            state.cols = cols.max(10);
+            state.rows = rows.max(2);
         }
+        StdinMsg::Op(InputOp::CtrlC) => state.pending_writes.push(vec![0x03]),
+        StdinMsg::Op(InputOp::Close) | StdinMsg::Eof => return true,
     }
     false
+}
+
+fn drain_nonblocking(state: &mut SessionState) -> bool {
+    loop {
+        match state.op_rx.try_recv() {
+            Ok(msg) => {
+                if queue_op(state, msg) {
+                    return true;
+                }
+            }
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => return true,
+        }
+    }
 }
 
 fn wait_before_retry(state: &mut SessionState, wait: Duration) -> bool {
@@ -359,20 +378,12 @@ fn wait_before_retry(state: &mut SessionState, wait: Duration) -> bool {
             return false;
         }
         match state.op_rx.recv_timeout(deadline - now) {
-            Ok(StdinMsg::Op(InputOp::Input { data })) => {
-                state.pending_writes.push(data.into_bytes());
+            Ok(msg) => {
+                if queue_op(state, msg) {
+                    return true;
+                }
             }
-            Ok(StdinMsg::Op(InputOp::Resize { cols, rows })) => {
-                state.cols = cols.max(10);
-                state.rows = rows.max(2);
-            }
-            Ok(StdinMsg::Op(InputOp::CtrlC)) => {
-                state.pending_writes.push(vec![0x03]);
-            }
-            Ok(StdinMsg::Op(InputOp::Close) | StdinMsg::Eof)
-            | Err(RecvTimeoutError::Disconnected) => {
-                return true;
-            }
+            Err(RecvTimeoutError::Disconnected) => return true,
             Err(RecvTimeoutError::Timeout) => return false,
         }
     }
@@ -397,6 +408,7 @@ fn attempt_ssh_session(
     host: &str,
     want_mac: &str,
     mut state: SessionState,
+    emit_fn: &mut dyn FnMut(ShellEvent),
 ) -> Result<AttemptOutcome> {
     let pty = open_raw_pty(state.cols, state.rows)?;
     let mut master_writer = pty
@@ -442,14 +454,16 @@ fn attempt_ssh_session(
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let _ = pty_tx.send(StreamEvent::PtyClosed);
-                    break;
-                }
-                Ok(n) => {
-                    if pty_tx.send(StreamEvent::Pty(buf[..n].to_vec())).is_err() {
+                Ok(n) if n > 0 => {
+                    let Some(chunk) = buf.get(..n) else { break };
+                    if pty_tx.send(StreamEvent::Pty(chunk.to_vec())).is_err() {
                         break;
                     }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                _ => {
+                    let _ = pty_tx.send(StreamEvent::PtyClosed);
+                    break;
                 }
             }
         }
@@ -497,9 +511,9 @@ fn attempt_ssh_session(
                 pre_ready_text.push_str(&text);
                 if saw_ready {
                     ready_emitted = true;
-                    crate::emit_shell("ready", Some(host.to_string()), None);
+                    emit_fn(ShellEvent::Ready(host.to_string()));
                     if !pre_ready_text.is_empty() {
-                        crate::emit_shell("data", None, Some(std::mem::take(&mut pre_ready_text)));
+                        emit_fn(ShellEvent::Data(std::mem::take(&mut pre_ready_text)));
                     }
                 }
             }
@@ -509,7 +523,7 @@ fn attempt_ssh_session(
             Ok(StreamEvent::Stderr(err)) => {
                 ssh_errors.push_str(&err);
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(StreamEvent::Resized) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 pty_closed = true;
             }
@@ -518,21 +532,19 @@ fn attempt_ssh_session(
 
     if !ready_emitted {
         pre_ready_text.push_str(&decoder.flush());
-        let status = child
-            .wait()
-            .map_err(|err| anyhow!("ssh wait failed: {err}"))?;
-        let code = status.code().unwrap_or(-1);
+        // Bounded: a PTY read error can end the loop while `ssh` is still running.
+        let code = reap(&mut child, Duration::from_secs(2)).unwrap_or(-1);
         while let Ok(ev) = rx.recv_timeout(Duration::from_millis(50)) {
             if let StreamEvent::Stderr(err) = ev {
                 ssh_errors.push_str(&err);
             }
         }
-        if status.success() {
+        if code == 0 {
             if !pre_ready_text.is_empty() {
-                crate::emit_shell("ready", Some(host.to_string()), None);
-                crate::emit_shell("data", None, Some(pre_ready_text));
+                emit_fn(ShellEvent::Ready(host.to_string()));
+                emit_fn(ShellEvent::Data(pre_ready_text));
             }
-            crate::emit_shell("done", None, Some(format!("exit {code}")));
+            emit_fn(ShellEvent::Done(code));
             return Ok(AttemptOutcome::Finished);
         }
         let cleaned = ssh_errors.trim();
@@ -551,33 +563,33 @@ fn attempt_ssh_session(
     for chunk in state.pending_writes.drain(..) {
         let _ = master_writer.write_all(&chunk);
     }
-    let _ = master_writer.flush();
 
+    // The writer never signals `ssh` itself: once this function reaps the child its pid may be
+    // recycled. It exits on Close/EOF, on a write error, or within 100 ms of `done_tx` dropping.
+    let (done_tx, done_rx) = mpsc::channel::<()>();
     let op_rx = state.op_rx;
-    let close_tx = tx;
+    let writer_tx = tx;
     thread::spawn(move || {
         let mut writer = master_writer;
-        while let Ok(msg) = op_rx.recv() {
-            match msg {
-                StdinMsg::Op(InputOp::Input { data }) => {
-                    if writer.write_all(data.as_bytes()).is_err() || writer.flush().is_err() {
-                        break;
-                    }
+        while matches!(done_rx.try_recv(), Err(TryRecvError::Empty)) {
+            let written = match op_rx.recv_timeout(Duration::from_millis(100)) {
+                Err(RecvTimeoutError::Timeout) => continue,
+                Ok(StdinMsg::Op(InputOp::Input { data })) => writer.write_all(data.as_bytes()),
+                Ok(StdinMsg::Op(InputOp::CtrlC)) => writer.write_all(b"\x03"),
+                Ok(StdinMsg::Op(InputOp::Resize { cols, rows })) => {
+                    pty_sys::set_size(writer.as_fd(), cols, rows);
+                    let _ = writer_tx.send(StreamEvent::Resized);
+                    continue;
                 }
-                StdinMsg::Op(InputOp::Resize { cols, rows }) => {
-                    resize_pty(writer.as_fd(), Some(ssh_pid), cols, rows);
-                }
-                StdinMsg::Op(InputOp::CtrlC) => {
-                    if writer.write_all(b"\x03").is_err() || writer.flush().is_err() {
-                        break;
-                    }
-                }
-                StdinMsg::Op(InputOp::Close) | StdinMsg::Eof => break,
+                Ok(StdinMsg::Op(InputOp::Close) | StdinMsg::Eof)
+                | Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if written.is_err() {
+                break;
             }
         }
         drop(writer);
-        kill_ssh(ssh_pid);
-        let _ = close_tx.send(StreamEvent::CallerClosed);
+        let _ = writer_tx.send(StreamEvent::CallerClosed);
     });
 
     let mut caller_closed = false;
@@ -587,7 +599,7 @@ fn attempt_ssh_session(
                 StreamEvent::Pty(buf) => {
                     let (_, text) = decoder.push(&buf);
                     if !text.is_empty() {
-                        crate::emit_shell("data", None, Some(text));
+                        emit_fn(ShellEvent::Data(text));
                     }
                 }
                 StreamEvent::PtyClosed => break,
@@ -595,62 +607,49 @@ fn attempt_ssh_session(
                     caller_closed = true;
                     break;
                 }
-                StreamEvent::Stderr(err) => {
-                    ssh_errors.push_str(&err);
-                }
+                StreamEvent::Resized => pty_sys::signal(ssh_pid, pty_sys::SIGWINCH),
+                StreamEvent::Stderr(_) => {}
             }
         }
     }
 
     let trailing = decoder.flush();
     if !trailing.is_empty() {
-        crate::emit_shell("data", None, Some(trailing));
+        emit_fn(ShellEvent::Data(trailing));
     }
 
     let code = if caller_closed {
-        terminate_and_reap(&mut child, Duration::from_millis(250)).unwrap_or(-1)
+        terminate_and_reap(&mut child, Duration::from_millis(250))
     } else {
-        child
-            .wait()
-            .map_err(|err| anyhow!("ssh wait failed: {err}"))?
-            .code()
-            .unwrap_or(-1)
+        reap(&mut child, Duration::from_secs(2))
     };
-    crate::emit_shell("done", None, Some(format!("exit {code}")));
+    drop(done_tx);
+    emit_fn(ShellEvent::Done(code.unwrap_or(-1)));
     Ok(AttemptOutcome::Finished)
 }
 
-pub fn run(
+pub fn run_session(
     disk: &Path,
     explicit_ip: Option<&str>,
     cols: Option<u16>,
     rows: Option<u16>,
+    op_rx: Receiver<StdinMsg>,
+    emit_fn: &mut dyn FnMut(ShellEvent),
 ) -> Result<()> {
-    own_group();
     if let Some(support) = ssh::support_dir_for_disk(disk) {
         let _ = ssh::ensure_for_support(&support);
     }
     let private = ssh::private_key(disk)
         .ok_or_else(|| anyhow!("Host SSH key is missing. Run Quick start first."))?;
     let want_mac = ssh::normalize_mac(&ssh::mac_string(disk));
+    // Interpolated into the remote shell command, so it must be strictly hex.
+    if !ssh::is_hex_mac(&want_mac) {
+        bail!("Invalid guest MAC address: {want_mac}");
+    }
     let mut initial_explicit = match explicit_ip.map(str::trim).filter(|ip| !ip.is_empty()) {
         Some(ip) => Some(validate_host(ip)?),
         None => None,
     };
-
-    let (op_tx, op_rx) = mpsc::channel::<StdinMsg>();
-    thread::spawn(move || {
-        let stdin = io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else {
-                break;
-            };
-            if op_tx.send(StdinMsg::Op(parse_input(&line))).is_err() {
-                return;
-            }
-        }
-        let _ = op_tx.send(StdinMsg::Eof);
-    });
 
     let mut state = SessionState {
         op_rx,
@@ -687,7 +686,7 @@ pub fn run(
                 Some(addr) => {
                     if last_emitted_ip.as_deref() != Some(addr.ip.as_str()) {
                         last_emitted_ip = Some(addr.ip.clone());
-                        crate::emit_shell("ip", Some(addr.ip.clone()), None);
+                        emit_fn(ShellEvent::Ip(addr.ip.clone()));
                     }
                     if addr.ready {
                         Some(addr.ip)
@@ -715,7 +714,7 @@ pub fn run(
         };
 
         if let Some(host) = candidate_host {
-            match attempt_ssh_session(&private, &host, &want_mac, state)? {
+            match attempt_ssh_session(&private, &host, &want_mac, state, emit_fn)? {
                 AttemptOutcome::Finished | AttemptOutcome::ClosedByCaller => return Ok(()),
                 AttemptOutcome::FailedBeforeReady(returned_state, err_detail) => {
                     ssh::clear_beside(disk);
@@ -739,6 +738,34 @@ pub fn run(
             return Ok(());
         }
     }
+}
+
+pub fn run(
+    disk: &Path,
+    explicit_ip: Option<&str>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<()> {
+    own_group();
+    let (op_tx, op_rx) = mpsc::channel::<StdinMsg>();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            if op_tx.send(StdinMsg::Op(parse_input(&line))).is_err() {
+                return;
+            }
+        }
+        let _ = op_tx.send(StdinMsg::Eof);
+    });
+    run_session(disk, explicit_ip, cols, rows, op_rx, &mut |ev| match ev {
+        ShellEvent::Ip(ip) => crate::emit_shell("ip", Some(ip), None),
+        ShellEvent::Ready(ip) => crate::emit_shell("ready", Some(ip), None),
+        ShellEvent::Data(text) => crate::emit_shell("data", None, Some(text)),
+        ShellEvent::Done(code) => crate::emit_shell("done", None, Some(format!("exit {code}"))),
+    })
 }
 
 #[cfg(test)]

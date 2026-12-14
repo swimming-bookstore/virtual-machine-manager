@@ -71,7 +71,7 @@ swiftc -parse-as-library -O -warnings-as-errors -disable-sandbox \
   -framework AppKit \
   -framework Virtualization \
   -o "$APP/Contents/MacOS/virtual-machine-manager" \
-  Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift Sources/Shell.swift Sources/SidePanel.swift \
+  Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/SidePanel.swift Sources/ControlServer.swift \
   "$STATICLIB"
 chmod +x "$APP/Contents/MacOS/virtual-machine-manager"
 if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then

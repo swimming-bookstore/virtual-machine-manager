@@ -226,12 +226,18 @@ fn write_boot(iso: &Path, dest: &Path, public_key: &str, example: &str) -> Resul
         return Ok(false);
     }
     let tmp = crate::partial_path(dest);
-    fs::copy(iso, &tmp).map_err(|err| anyhow!("cannot copy installer: {err}"))?;
-    if is_eltorito(&tmp)? {
-        patch_installer(&tmp, public_key, example)?;
+    let written = fs::copy(iso, &tmp)
+        .map_err(|err| anyhow!("cannot copy installer: {err}"))
+        .and_then(|_| {
+            if is_eltorito(&tmp)? {
+                patch_installer(&tmp, public_key, example)?;
+            }
+            Ok(fs::rename(&tmp, dest)?)
+        });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, dest)?;
-    Ok(true)
+    written.map(|()| true)
 }
 
 fn already_patched(dest: &Path, public_key: &str, example: &str) -> bool {
@@ -250,6 +256,9 @@ fn already_patched(dest: &Path, public_key: &str, example: &str) -> bool {
     let Some(hit) = hits.iter().max_by_key(|hit| hit.size) else {
         return false;
     };
+    if hit.size > 256 * 1024 {
+        return false;
+    }
     let mut body = vec![0u8; hit.size as usize];
     // A menu-only copy is stale once the answers or the SSH key change.
     read_at(&mut file, hit.extent as u64 * SECTOR, &mut body).is_ok()
@@ -1102,6 +1111,7 @@ mod tests {
         assert!(!answers.contains("debian-installer/locale"));
         assert!(answers
             .contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
+        assert!(answers.contains("systemd-timesyncd"));
         assert!(answers.contains("cloud-init cloud-init/datasources multiselect NoCloud, None"));
         assert!(!answers.contains("apt-install"));
         assert!(!answers.contains("systemctl enable ssh"));

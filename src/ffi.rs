@@ -1,25 +1,36 @@
-//! Safe, pointer-free C-ABI bridge exposing Rust VM management, VT100 terminal emulation,
-//! and UI math to Swift via integer handles and by-value `#[repr(C)]` chunks.
+//! C-ABI bridge exposing Rust VM management, VT100 terminal emulation, async downloads,
+//! interactive SSH PTY sessions, loopback ControlServer, and UI helpers to Swift via owned heap
+//! buffers (`VmmBuf`), opaque single-owner handles, and `mpsc` channels — zero mutexes.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
+use crate::backup;
+use crate::control::ControlServer;
+use crate::shell::{InputOp, ShellEvent, StdinMsg};
 use crate::ui;
 use crate::vt::{RawVtCell, Vt};
+use crate::webdav::GuestWebDavMount;
 use crate::{exec_action, Action};
 
-pub const CHUNK_CAP: usize = 4080;
-pub const LINE_CELL_CAP: usize = 64;
 pub const SHORT_STR_CAP: usize = 62;
 
 pub const VT_FLAG_CURSOR_VISIBLE: u32 = 1 << 0;
 pub const VT_FLAG_APP_CURSOR: u32 = 1 << 1;
 pub const VT_FLAG_BRACKETED_PASTE: u32 = 1 << 2;
 pub const VT_FLAG_ALT_SCREEN: u32 = 1 << 3;
+
+pub type VmmNotifyFn = extern "C" fn(u64);
+pub type VmmVt = Vt;
+pub type VmmControl = ControlServer;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -40,7 +51,7 @@ impl Default for VmmStr64 {
 }
 
 impl VmmStr64 {
-    fn from_str(s: &str) -> Self {
+    pub fn new(s: &str) -> Self {
         let bytes = s.as_bytes();
         let mut end = bytes.len().min(SHORT_STR_CAP);
         while end > 0 && !s.is_char_boundary(end) {
@@ -55,42 +66,47 @@ impl VmmStr64 {
         }
     }
 
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         let end = (self.len as usize).min(SHORT_STR_CAP);
         std::str::from_utf8(&self.data[..end]).unwrap_or("")
     }
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VmmInChunk {
-    pub stream_id: u64,
-    pub len: u16,
-    pub finish: u8,
-    pub _pad: [u8; 5],
-    pub data: [u8; CHUNK_CAP],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct VmmOutChunk {
-    pub stream_id: u64,
+pub struct VmmBuf {
+    pub ptr: *mut u8,
+    pub len: usize,
     pub code: i32,
-    pub len: u16,
     pub present: u8,
-    pub more: u8,
-    pub data: [u8; CHUNK_CAP],
 }
 
-impl VmmOutChunk {
-    fn none() -> Self {
+impl VmmBuf {
+    pub fn none() -> Self {
         Self {
-            stream_id: 0,
-            code: 0,
+            ptr: ptr::null_mut(),
             len: 0,
+            code: 0,
             present: 0,
-            more: 0,
-            data: [0; CHUNK_CAP],
+        }
+    }
+
+    pub fn from_string(code: i32, s: String) -> Self {
+        if s.is_empty() {
+            return Self {
+                ptr: ptr::null_mut(),
+                len: 0,
+                code,
+                present: 1,
+            };
+        }
+        let boxed = s.into_bytes().into_boxed_slice();
+        let len = boxed.len();
+        let raw = Box::into_raw(boxed) as *mut u8;
+        Self {
+            ptr: raw,
+            len,
+            code,
+            present: 1,
         }
     }
 }
@@ -107,116 +123,83 @@ pub struct RawVtState {
     pub revision: u64,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct RawVtLineChunk {
-    pub len: u16,
-    pub total_cols: u16,
-    pub _pad: u32,
-    pub cells: [RawVtCell; LINE_CELL_CAP],
+enum DownloadMsg {
+    Line(String),
+    Done(i32),
 }
 
-impl Default for RawVtLineChunk {
-    fn default() -> Self {
-        Self {
-            len: 0,
-            total_cols: 0,
-            _pad: 0,
-            cells: [RawVtCell::default(); LINE_CELL_CAP],
-        }
+pub struct VmmDownload {
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<DownloadMsg>,
+    join: Option<JoinHandle<()>>,
+    done: bool,
+    status: i32,
+}
+
+pub struct VmmShell {
+    in_tx: mpsc::Sender<StdinMsg>,
+    out_rx: mpsc::Receiver<Option<String>>,
+    done: bool,
+}
+
+enum BackupWorkerMsg {
+    Command(String),
+    Shutdown,
+}
+
+pub struct VmmBackup {
+    cmd_tx: mpsc::Sender<BackupWorkerMsg>,
+    ev_rx: mpsc::Receiver<String>,
+}
+
+pub struct VmmApt {
+    in_tx: mpsc::Sender<crate::apt::AptInput>,
+    ev_rx: mpsc::Receiver<String>,
+}
+
+fn drain_channel_lines(rx: &mpsc::Receiver<String>) -> VmmBuf {
+    let mut lines = String::new();
+    while let Ok(line) = rx.try_recv() {
+        lines.push_str(&line);
+        lines.push('\n');
     }
-}
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static IN_STREAMS: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
-static OUT_STREAMS: Mutex<BTreeMap<u64, (usize, Vec<u8>)>> = Mutex::new(BTreeMap::new());
-static VT_TABLE: Mutex<BTreeMap<u64, Vt>> = Mutex::new(BTreeMap::new());
-
-fn alloc_id() -> u64 {
-    NEXT_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-fn consume_input(chunk: &VmmInChunk) -> String {
-    let n = (chunk.len as usize).min(CHUNK_CAP);
-    let slice = &chunk.data[..n];
-    if chunk.stream_id == 0 {
-        return String::from_utf8_lossy(slice).into_owned();
-    }
-    let mut map = IN_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut buf = map.remove(&chunk.stream_id).unwrap_or_default();
-    buf.extend_from_slice(slice);
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
-fn emit_output(code: i32, s: String) -> VmmOutChunk {
-    let bytes = s.into_bytes();
-    let mut data = [0u8; CHUNK_CAP];
-    if bytes.len() <= CHUNK_CAP {
-        data[..bytes.len()].copy_from_slice(&bytes);
-        return VmmOutChunk {
-            stream_id: 0,
-            code,
-            len: bytes.len() as u16,
-            present: 1,
-            more: 0,
-            data,
-        };
-    }
-    data.copy_from_slice(&bytes[..CHUNK_CAP]);
-    let id = alloc_id();
-    let mut map = OUT_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-    map.insert(id, (CHUNK_CAP, bytes));
-    VmmOutChunk {
-        stream_id: id,
-        code,
-        len: CHUNK_CAP as u16,
-        present: 1,
-        more: 1,
-        data,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn vmm_in_push(chunk: VmmInChunk) -> u64 {
-    let n = (chunk.len as usize).min(CHUNK_CAP);
-    let id = if chunk.stream_id == 0 {
-        alloc_id()
+    if lines.is_empty() {
+        VmmBuf::none()
     } else {
-        chunk.stream_id
-    };
-    let mut map = IN_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(id).or_default().extend_from_slice(&chunk.data[..n]);
-    id
-}
-
-#[no_mangle]
-pub extern "C" fn vmm_out_pull(stream_id: u64) -> VmmOutChunk {
-    let mut map = OUT_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((mut offset, bytes)) = map.remove(&stream_id) else {
-        return VmmOutChunk::none();
-    };
-    let remaining = bytes.len().saturating_sub(offset);
-    let n = remaining.min(CHUNK_CAP);
-    let mut data = [0u8; CHUNK_CAP];
-    data[..n].copy_from_slice(&bytes[offset..offset + n]);
-    offset += n;
-    let more = u8::from(offset < bytes.len());
-    if more != 0 {
-        map.insert(stream_id, (offset, bytes));
-    }
-    VmmOutChunk {
-        stream_id: if more != 0 { stream_id } else { 0 },
-        code: 0,
-        len: n as u16,
-        present: 1,
-        more,
-        data,
+        VmmBuf::from_string(0, lines)
     }
 }
 
+/// Decode a borrowed UTF-8 byte slice across the C boundary (`null` with `len == 0` -> `""`).
+///
+/// # Safety
+/// When `len > 0` and `!ptr.is_null()`, `ptr` must reference `len` readable bytes for this call.
+pub(crate) unsafe fn borrow_str<'a>(ptr: *const u8, len: usize) -> std::borrow::Cow<'a, str> {
+    if ptr.is_null() || len == 0 {
+        return std::borrow::Cow::Borrowed("");
+    }
+    String::from_utf8_lossy(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Free a heap buffer previously returned by a `vmm_*` FFI call.
+///
+/// # Safety
+/// `buf` must have been returned by this library and must not be freed more than once.
 #[no_mangle]
-pub extern "C" fn vmm_call(req_chunk: VmmInChunk) -> VmmOutChunk {
-    let raw = consume_input(&req_chunk);
+pub unsafe extern "C" fn vmm_buf_free(buf: VmmBuf) {
+    if !buf.ptr.is_null() && buf.len > 0 {
+        let raw_slice = ptr::slice_from_raw_parts_mut(buf.ptr, buf.len);
+        drop(unsafe { Box::from_raw(raw_slice) });
+    }
+}
+
+/// Execute a JSON-encoded `FfiRequest` synchronously and return a JSON `VmmBuf`.
+///
+/// # Safety
+/// `req_ptr` must be valid for reads of `req_len` bytes when `req_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf {
+    let raw = unsafe { borrow_str(req_ptr, req_len) };
     let parsed: Result<FfiRequest, _> = serde_json::from_str(&raw);
     let (code, json) = match parsed {
         Ok(req) => {
@@ -234,6 +217,9 @@ pub extern "C" fn vmm_call(req_chunk: VmmInChunk) -> VmmOutChunk {
                 FfiRequest::Ip { disk } => Action::Ip {
                     disk: PathBuf::from(disk),
                 },
+                FfiRequest::ProbeSsh { disk } => Action::ProbeSsh {
+                    disk: PathBuf::from(disk),
+                },
                 FfiRequest::SshCommand { disk, ip, launcher } => Action::SshClient {
                     disk: PathBuf::from(disk),
                     ip,
@@ -242,9 +228,10 @@ pub extern "C" fn vmm_call(req_chunk: VmmInChunk) -> VmmOutChunk {
                 FfiRequest::Snapshot { dir } => Action::Snapshot {
                     dir: dir.map(PathBuf::from),
                 },
-                FfiRequest::Clone { dir, name } => Action::Clone {
+                FfiRequest::Clone { dir, name, from } => Action::Clone {
                     dir: dir.map(PathBuf::from),
                     name,
+                    from,
                 },
                 FfiRequest::Name => Action::Name,
                 FfiRequest::Rename { dir, disk, name } => Action::Rename {
@@ -275,6 +262,21 @@ pub extern "C" fn vmm_call(req_chunk: VmmInChunk) -> VmmOutChunk {
                     disk: PathBuf::from(disk),
                     gb,
                 },
+                FfiRequest::Shares { disk, shares } => Action::Shares {
+                    disk: PathBuf::from(disk),
+                    shares,
+                },
+                FfiRequest::AuthorizedKeys {
+                    disk,
+                    keys,
+                    apply_live,
+                    ip,
+                } => Action::AuthorizedKeys {
+                    disk: PathBuf::from(disk),
+                    keys,
+                    apply_live,
+                    ip,
+                },
             };
             exec_action(action)
         }
@@ -283,75 +285,101 @@ pub extern "C" fn vmm_call(req_chunk: VmmInChunk) -> VmmOutChunk {
             serde_json::json!({"event": "error", "detail": err.to_string()}).to_string(),
         ),
     };
-    emit_output(code, json)
+    VmmBuf::from_string(code, json)
 }
 
-#[no_mangle]
-pub extern "C" fn vmm_vt_new(cols: u32, rows: u32) -> u64 {
-    let id = alloc_id();
-    let mut table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    table.insert(id, Vt::new(cols as usize, rows as usize));
-    id
-}
+// MARK: - Single-Owner Opaque VT100 Handle (Zero Global Table / Zero Mutex)
 
 #[no_mangle]
-pub extern "C" fn vmm_vt_free(vt_id: u64) {
-    let mut table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    table.remove(&vt_id);
+pub extern "C" fn vmm_vt_new(cols: u32, rows: u32) -> *mut VmmVt {
+    Box::into_raw(Box::new(Vt::new(cols as usize, rows as usize)))
 }
 
+/// Destroy an opaque `VmmVt` allocated by `vmm_vt_new`.
+///
+/// # Safety
+/// `vt` must be either null or a live pointer returned by `vmm_vt_new`, freed at most once.
 #[no_mangle]
-pub extern "C" fn vmm_vt_feed(vt_id: u64, text_chunk: VmmInChunk) -> VmmOutChunk {
-    let text = consume_input(&text_chunk);
-    let mut table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(vt) = table.get_mut(&vt_id) else {
-        return VmmOutChunk::none();
-    };
-    vt.feed(&text);
-    let replies = vt.take_replies();
-    if replies.is_empty() {
-        VmmOutChunk::none()
-    } else {
-        emit_output(0, replies.join("\x1f"))
+pub unsafe extern "C" fn vmm_vt_free(vt: *mut VmmVt) {
+    if !vt.is_null() {
+        drop(unsafe { Box::from_raw(vt) });
     }
 }
 
+/// Feed UTF-8 / ANSI terminal output into `vt`, returning any terminal reply bytes (`\x1f`-joined).
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer; `text_ptr` must reference `text_len` readable bytes.
 #[no_mangle]
-pub extern "C" fn vmm_vt_resize(vt_id: u64, cols: u32, rows: u32) {
-    let mut table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(vt) = table.get_mut(&vt_id) {
+pub unsafe extern "C" fn vmm_vt_feed(
+    vt: *mut VmmVt,
+    text_ptr: *const u8,
+    text_len: usize,
+) -> VmmBuf {
+    let Some(vt) = (unsafe { vt.as_mut() }) else {
+        return VmmBuf::none();
+    };
+    let text = unsafe { borrow_str(text_ptr, text_len) };
+    vt.feed(&text);
+    let replies = vt.take_replies();
+    if replies.is_empty() {
+        VmmBuf::none()
+    } else {
+        VmmBuf::from_string(0, replies.join("\x1f"))
+    }
+}
+
+/// Resize the terminal grid of `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_vt_resize(vt: *mut VmmVt, cols: u32, rows: u32) {
+    if let Some(vt) = unsafe { vt.as_mut() } {
         vt.resize(cols as usize, rows as usize);
     }
 }
 
+/// Reset terminal parser modes and screen contents on `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_reset(vt_id: u64) {
-    let mut table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(vt) = table.get_mut(&vt_id) {
+pub unsafe extern "C" fn vmm_vt_reset(vt: *mut VmmVt) {
+    if let Some(vt) = unsafe { vt.as_mut() } {
         vt.reset();
     }
 }
 
+/// Prepare `vt` for a fresh session boundary while keeping scrollback intact.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_prepare_new_session(vt_id: u64) {
-    let mut table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(vt) = table.get_mut(&vt_id) {
+pub unsafe extern "C" fn vmm_vt_prepare_new_session(vt: *mut VmmVt) {
+    if let Some(vt) = unsafe { vt.as_mut() } {
         vt.prepare_for_new_session();
     }
 }
 
+/// Clear both scrollback and visible screen on `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_clear(vt_id: u64) {
-    let mut table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(vt) = table.get_mut(&vt_id) {
+pub unsafe extern "C" fn vmm_vt_clear(vt: *mut VmmVt) {
+    if let Some(vt) = unsafe { vt.as_mut() } {
         vt.clear_scrollback_and_screen();
     }
 }
 
+/// Snapshot scalar dimensions, cursor coordinates, mode flags, and render revision of `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_state(vt_id: u64) -> RawVtState {
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(vt) = table.get(&vt_id) else {
+pub unsafe extern "C" fn vmm_vt_state(vt: *const VmmVt) -> RawVtState {
+    let Some(vt) = (unsafe { vt.as_ref() }) else {
         return RawVtState::default();
     };
     let mut flags = 0u32;
@@ -378,137 +406,152 @@ pub extern "C" fn vmm_vt_state(vt_id: u64) -> RawVtState {
     }
 }
 
+/// Read the current OSC window title of `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_window_title(vt_id: u64) -> VmmOutChunk {
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let title = table
-        .get(&vt_id)
-        .map(|vt| vt.window_title().to_string())
+pub unsafe extern "C" fn vmm_vt_window_title(vt: *const VmmVt) -> VmmBuf {
+    let title = unsafe { vt.as_ref() }
+        .map(|v| v.window_title().to_string())
         .unwrap_or_default();
-    emit_output(0, title)
+    VmmBuf::from_string(0, title)
 }
 
+/// Read the current shell name reported via OSC 777 on `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_shell_name(vt_id: u64) -> VmmOutChunk {
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let name = table
-        .get(&vt_id)
-        .map(|vt| vt.shell_name().to_string())
+pub unsafe extern "C" fn vmm_vt_shell_name(vt: *const VmmVt) -> VmmBuf {
+    let name = unsafe { vt.as_ref() }
+        .map(|v| v.shell_name().to_string())
         .unwrap_or_default();
-    emit_output(0, name)
+    VmmBuf::from_string(0, name)
 }
 
+/// Export all scrollback + screen lines of `vt` as plain text.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_plain_text(vt_id: u64) -> VmmOutChunk {
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let text = table
-        .get(&vt_id)
+pub unsafe extern "C" fn vmm_vt_plain_text(vt: *const VmmVt) -> VmmBuf {
+    let text = unsafe { vt.as_ref() }
         .map(Vt::plain_text)
         .unwrap_or_default();
-    emit_output(0, text)
+    VmmBuf::from_string(0, text)
 }
 
+/// Export a selected grid range of `vt` as plain text.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_text_range(
-    vt_id: u64,
+pub unsafe extern "C" fn vmm_vt_text_range(
+    vt: *const VmmVt,
     l0: isize,
     c0: isize,
     l1: isize,
     c1: isize,
-) -> VmmOutChunk {
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let text = table
-        .get(&vt_id)
-        .map(|vt| vt.text_range(l0, c0, l1, c1))
+) -> VmmBuf {
+    let text = unsafe { vt.as_ref() }
+        .map(|v| v.text_range(l0, c0, l1, c1))
         .unwrap_or_default();
-    emit_output(0, text)
+    VmmBuf::from_string(0, text)
 }
 
+/// Copy up to `cap` cells of `abs_line` directly into `dst` and return the row's total column count.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer; when `!dst.is_null()` and `cap > 0`, `dst` must
+/// be valid for writes of `cap` `RawVtCell` elements.
 #[no_mangle]
-pub extern "C" fn vmm_vt_line_chunk(
-    vt_id: u64,
+pub unsafe extern "C" fn vmm_vt_copy_line(
+    vt: *const VmmVt,
     abs_line: isize,
-    start_col: usize,
-) -> RawVtLineChunk {
+    dst: *mut RawVtCell,
+    cap: usize,
+) -> usize {
     if abs_line < 0 {
-        return RawVtLineChunk::default();
+        return 0;
     }
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(cells) = table.get(&vt_id).and_then(|vt| vt.line(abs_line as usize)) else {
-        return RawVtLineChunk::default();
+    let Some(cells) = (unsafe { vt.as_ref() }).and_then(|v| v.line(abs_line as usize)) else {
+        return 0;
     };
-    let total_cols = cells.len();
-    if start_col >= total_cols {
-        return RawVtLineChunk {
-            len: 0,
-            total_cols: total_cols as u16,
-            _pad: 0,
-            cells: [RawVtCell::default(); LINE_CELL_CAP],
-        };
+    let total = cells.len();
+    if !dst.is_null() {
+        // `write` avoids forming a `&mut [RawVtCell]` over possibly uninitialized caller memory.
+        for (i, cell) in cells.iter().take(cap).enumerate() {
+            unsafe { dst.add(i).write(cell.to_raw()) };
+        }
     }
-    let slice = &cells[start_col..total_cols.min(start_col + LINE_CELL_CAP)];
-    let mut out = [RawVtCell::default(); LINE_CELL_CAP];
-    for (dst, src) in out.iter_mut().zip(slice.iter()) {
-        *dst = src.to_raw();
-    }
-    RawVtLineChunk {
-        len: slice.len() as u16,
-        total_cols: total_cols as u16,
-        _pad: 0,
-        cells: out,
-    }
+    total
 }
 
+/// Fetch a multi-scalar grapheme cluster for `(abs_line, col)` on `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_cell_grapheme(vt_id: u64, abs_line: isize, col: usize) -> VmmStr64 {
+pub unsafe extern "C" fn vmm_vt_cell_grapheme(
+    vt: *const VmmVt,
+    abs_line: isize,
+    col: usize,
+) -> VmmStr64 {
     if abs_line < 0 {
         return VmmStr64::default();
     }
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(cell) = table
-        .get(&vt_id)
-        .and_then(|vt| vt.line(abs_line as usize))
+    let Some(cell) = (unsafe { vt.as_ref() })
+        .and_then(|v| v.line(abs_line as usize))
         .and_then(|row| row.get(col))
     else {
         return VmmStr64::default();
     };
     let mut s = String::with_capacity(8);
-    s.push(cell.ch);
-    if let Some(extra) = &cell.extra {
-        s.push_str(extra);
-    }
-    VmmStr64::from_str(&s)
+    cell.push_grapheme(&mut s);
+    VmmStr64::new(&s)
 }
 
+/// Encode a macOS `NSEvent` key press into the ANSI / xterm byte sequence expected by `vt`.
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer.
 #[no_mangle]
-pub extern "C" fn vmm_vt_encode_key(
-    vt_id: u64,
+pub unsafe extern "C" fn vmm_vt_encode_key(
+    vt: *const VmmVt,
     key_code: u16,
     mods: u32,
     chars: VmmStr64,
     bare_chars: VmmStr64,
 ) -> VmmStr64 {
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(vt) = table.get(&vt_id) else {
+    let Some(vt) = (unsafe { vt.as_ref() }) else {
         return VmmStr64::default();
     };
     let encoded = vt.encode_key(key_code, mods, chars.as_str(), bare_chars.as_str());
-    VmmStr64::from_str(&encoded)
+    VmmStr64::new(&encoded)
 }
 
+/// Format clipboard text for paste into `vt` (applying bracketed paste when active).
+///
+/// # Safety
+/// `vt` must be null or a valid `VmmVt` pointer; `text_ptr` must be valid for `text_len` bytes.
 #[no_mangle]
-pub extern "C" fn vmm_vt_format_paste(vt_id: u64, text_chunk: VmmInChunk) -> VmmOutChunk {
-    let text = consume_input(&text_chunk);
-    let table = VT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
-    let formatted = table
-        .get(&vt_id)
-        .map(|vt| vt.format_paste(&text))
-        .unwrap_or(text);
-    emit_output(0, formatted)
+pub unsafe extern "C" fn vmm_vt_format_paste(
+    vt: *const VmmVt,
+    text_ptr: *const u8,
+    text_len: usize,
+) -> VmmBuf {
+    let text = unsafe { borrow_str(text_ptr, text_len) };
+    let formatted = unsafe { vt.as_ref() }
+        .map(|v| v.format_paste(&text))
+        .unwrap_or_else(|| text.into_owned());
+    VmmBuf::from_string(0, formatted)
 }
 
+// MARK: - Wizard & Layout UI Helpers
+
 #[no_mangle]
-pub extern "C" fn vmm_initial_steps_json() -> VmmOutChunk {
+pub extern "C" fn vmm_initial_steps_json() -> VmmBuf {
     let steps: Vec<StepDto> = ui::INITIAL_STEPS
         .iter()
         .map(|&(id, title)| StepDto {
@@ -517,15 +560,23 @@ pub extern "C" fn vmm_initial_steps_json() -> VmmOutChunk {
             state: "wait".to_string(),
         })
         .collect();
-    emit_output(
+    VmmBuf::from_string(
         0,
         serde_json::to_string(&steps).unwrap_or_else(|_| "[]".to_string()),
     )
 }
 
+/// Project full wizard step state JSON into the 3 visible wizard rows.
+///
+/// # Safety
+/// `steps_ptr` must be valid for reads of `steps_len` bytes when `steps_len > 0`.
 #[no_mangle]
-pub extern "C" fn vmm_visible_steps_json(steps_chunk: VmmInChunk, cancelled: bool) -> VmmOutChunk {
-    let raw = consume_input(&steps_chunk);
+pub unsafe extern "C" fn vmm_visible_steps_json(
+    steps_ptr: *const u8,
+    steps_len: usize,
+    cancelled: bool,
+) -> VmmBuf {
+    let raw = unsafe { borrow_str(steps_ptr, steps_len) };
     let parsed: Vec<StepDto> = serde_json::from_str(&raw).unwrap_or_default();
     let pairs: Vec<(&str, &str)> = parsed
         .iter()
@@ -543,7 +594,7 @@ pub extern "C" fn vmm_visible_steps_json(steps_chunk: VmmInChunk, cancelled: boo
             })
         })
         .collect();
-    emit_output(
+    VmmBuf::from_string(
         0,
         serde_json::to_string(&shown).unwrap_or_else(|_| "[]".to_string()),
     )
@@ -551,17 +602,17 @@ pub extern "C" fn vmm_visible_steps_json(steps_chunk: VmmInChunk, cancelled: boo
 
 #[no_mangle]
 pub extern "C" fn vmm_step_face(id: VmmStr64) -> VmmStr64 {
-    VmmStr64::from_str(ui::step_face(id.as_str()))
+    VmmStr64::new(ui::step_face(id.as_str()))
 }
 
 #[no_mangle]
 pub extern "C" fn vmm_step_status(id: VmmStr64, state: VmmStr64) -> VmmStr64 {
-    VmmStr64::from_str(ui::step_status(id.as_str(), state.as_str()))
+    VmmStr64::new(ui::step_status(id.as_str(), state.as_str()))
 }
 
 #[no_mangle]
 pub extern "C" fn vmm_format_bytes(bytes: f64) -> VmmStr64 {
-    VmmStr64::from_str(&ui::format_byte_count(bytes))
+    VmmStr64::new(&ui::format_byte_count(bytes))
 }
 
 #[no_mangle]
@@ -590,6 +641,758 @@ pub extern "C" fn vmm_clamped_panel_width(
     ui::clamped_side_panel_width(width, container_width, min_width, max_width, min_main_width)
 }
 
+// MARK: - Channel-Driven Async Download, Interactive Shell PTY, and ControlServer Handles
+
+/// Start `run_download_with` on a background Rust thread, streaming JSON events over an `mpsc` channel.
+///
+/// # Safety
+/// `dir_ptr` must be valid for reads of `dir_len` bytes when `dir_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_download_start(
+    dir_ptr: *const u8,
+    dir_len: usize,
+    rebuild: bool,
+    notify: VmmNotifyFn,
+    ctx: u64,
+) -> *mut VmmDownload {
+    let raw_dir = unsafe { borrow_str(dir_ptr, dir_len) };
+    let dir = if raw_dir.trim().is_empty() {
+        crate::support_dir()
+    } else {
+        PathBuf::from(raw_dir.as_ref())
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    let (tx, rx) = mpsc::channel::<DownloadMsg>();
+
+    let join = thread::spawn(move || {
+        let mut order = crate::Order::new();
+        let res = crate::run_download_with(
+            &dir,
+            &mut order,
+            rebuild,
+            Some(cancel_bg.as_ref()),
+            &mut |ev| {
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    let _ = tx.send(DownloadMsg::Line(line));
+                    notify(ctx);
+                }
+            },
+        );
+        let status = match res {
+            Ok(()) => 0,
+            Err(err) => {
+                if !cancel_bg.load(Ordering::Relaxed) {
+                    let current = order.current();
+                    let err_ev = serde_json::json!({
+                        "event": "error",
+                        "step": current,
+                        "state": current.map(|_| "fail"),
+                        "detail": err.to_string(),
+                    });
+                    let _ = tx.send(DownloadMsg::Line(err_ev.to_string()));
+                }
+                1
+            }
+        };
+        let _ = tx.send(DownloadMsg::Done(status));
+        notify(ctx);
+    });
+
+    Box::into_raw(Box::new(VmmDownload {
+        cancel,
+        rx,
+        join: Some(join),
+        done: false,
+        status: 0,
+    }))
+}
+
+/// Drain all queued JSON-line events from `dl`'s `mpsc` channel without blocking.
+///
+/// # Safety
+/// `dl` must be null or a valid `VmmDownload` pointer; `out_done` and `out_status` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_download_poll(
+    dl: *mut VmmDownload,
+    out_done: *mut bool,
+    out_status: *mut i32,
+) -> VmmBuf {
+    let Some(dl) = (unsafe { dl.as_mut() }) else {
+        if !out_done.is_null() {
+            unsafe { *out_done = true };
+        }
+        if !out_status.is_null() {
+            unsafe { *out_status = 0 };
+        }
+        return VmmBuf::none();
+    };
+
+    let mut lines = String::new();
+    loop {
+        match dl.rx.try_recv() {
+            Ok(DownloadMsg::Line(line)) => {
+                lines.push_str(&line);
+                lines.push('\n');
+            }
+            Ok(DownloadMsg::Done(code)) => {
+                dl.done = true;
+                dl.status = code;
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                // A worker that vanished without `Done` panicked: report failure, not success.
+                if !dl.done {
+                    dl.done = true;
+                    dl.status = 1;
+                }
+                break;
+            }
+        }
+    }
+
+    if !out_done.is_null() {
+        unsafe { *out_done = dl.done };
+    }
+    if !out_status.is_null() {
+        unsafe { *out_status = dl.status };
+    }
+    if lines.is_empty() {
+        VmmBuf::none()
+    } else {
+        VmmBuf::from_string(dl.status, lines)
+    }
+}
+
+/// Cancel and free `dl` (optionally joining the worker thread so `download.lock` is released first).
+///
+/// # Safety
+/// `dl` must be null or a live pointer returned by `vmm_download_start`, freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_download_free(dl: *mut VmmDownload, wait: bool) {
+    if dl.is_null() {
+        return;
+    }
+    let mut owned = unsafe { Box::from_raw(dl) };
+    owned.cancel.store(true, Ordering::Relaxed);
+    if wait {
+        if let Some(handle) = owned.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Connect an interactive SSH PTY session to `disk` over bidirectional `mpsc` channels.
+///
+/// # Safety
+/// `disk_ptr`/`ip_ptr` must be valid for reads of `disk_len`/`ip_len` bytes when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_shell_connect(
+    disk_ptr: *const u8,
+    disk_len: usize,
+    ip_ptr: *const u8,
+    ip_len: usize,
+    cols: u16,
+    rows: u16,
+    notify: VmmNotifyFn,
+    ctx: u64,
+) -> *mut VmmShell {
+    let disk = PathBuf::from(unsafe { borrow_str(disk_ptr, disk_len) }.as_ref());
+    let raw_ip = unsafe { borrow_str(ip_ptr, ip_len) };
+    let explicit_ip = if raw_ip.trim().is_empty() {
+        None
+    } else {
+        Some(raw_ip.into_owned())
+    };
+
+    let (in_tx, in_rx) = mpsc::channel::<StdinMsg>();
+    let (out_tx, out_rx) = mpsc::channel::<Option<String>>();
+
+    thread::spawn(move || {
+        let res = crate::shell::run_session(
+            &disk,
+            explicit_ip.as_deref(),
+            Some(cols),
+            Some(rows),
+            in_rx,
+            &mut |ev| {
+                let payload = match ev {
+                    ShellEvent::Ip(ip) => serde_json::json!({
+                        "event": "shell",
+                        "state": "ip",
+                        "ip": ip,
+                    }),
+                    ShellEvent::Ready(ip) => serde_json::json!({
+                        "event": "shell",
+                        "state": "ready",
+                        "ip": ip,
+                    }),
+                    ShellEvent::Data(text) => serde_json::json!({
+                        "event": "shell",
+                        "state": "data",
+                        "detail": text,
+                    }),
+                    ShellEvent::Done(code) => serde_json::json!({
+                        "event": "shell",
+                        "state": "done",
+                        "detail": format!("exit {code}"),
+                    }),
+                };
+                if out_tx.send(Some(payload.to_string())).is_ok() {
+                    notify(ctx);
+                }
+            },
+        );
+        if let Err(err) = res {
+            let err_ev = serde_json::json!({
+                "event": "error",
+                "detail": err.to_string(),
+            });
+            let _ = out_tx.send(Some(err_ev.to_string()));
+        }
+        let _ = out_tx.send(None);
+        notify(ctx);
+    });
+
+    Box::into_raw(Box::new(VmmShell {
+        in_tx,
+        out_rx,
+        done: false,
+    }))
+}
+
+/// Drain buffered newline-delimited JSON shell events from `sh`'s `mpsc` channel in FIFO order.
+///
+/// # Safety
+/// `sh` must be null or a valid `VmmShell` pointer; `out_done` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_shell_poll(sh: *mut VmmShell, out_done: *mut bool) -> VmmBuf {
+    let Some(sh) = (unsafe { sh.as_mut() }) else {
+        if !out_done.is_null() {
+            unsafe { *out_done = true };
+        }
+        return VmmBuf::none();
+    };
+
+    let mut lines = String::new();
+    loop {
+        match sh.out_rx.try_recv() {
+            Ok(Some(line)) => {
+                lines.push_str(&line);
+                lines.push('\n');
+            }
+            Ok(None) => {
+                sh.done = true;
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                sh.done = true;
+                break;
+            }
+        }
+    }
+
+    if !out_done.is_null() {
+        unsafe { *out_done = sh.done };
+    }
+    if lines.is_empty() {
+        VmmBuf::none()
+    } else {
+        VmmBuf::from_string(0, lines)
+    }
+}
+
+/// Write UTF-8 input bytes to a live shell session's PTY over its `mpsc` channel.
+///
+/// # Safety
+/// `sh` must be null or a valid `VmmShell` pointer; `data_ptr` must reference `data_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_shell_input(
+    sh: *const VmmShell,
+    data_ptr: *const u8,
+    data_len: usize,
+) {
+    let Some(sh) = (unsafe { sh.as_ref() }) else {
+        return;
+    };
+    let data = unsafe { borrow_str(data_ptr, data_len) }.into_owned();
+    if !data.is_empty() {
+        let _ = sh.in_tx.send(StdinMsg::Op(InputOp::Input { data }));
+    }
+}
+
+/// Resize a live shell session's PTY over its `mpsc` channel.
+///
+/// # Safety
+/// `sh` must be null or a valid `VmmShell` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_shell_resize(sh: *const VmmShell, cols: u16, rows: u16) {
+    if let Some(sh) = unsafe { sh.as_ref() } {
+        let _ = sh.in_tx.send(StdinMsg::Op(InputOp::Resize { cols, rows }));
+    }
+}
+
+/// Send Ctrl-C (`0x03`) to a live shell session's PTY over its `mpsc` channel.
+///
+/// # Safety
+/// `sh` must be null or a valid `VmmShell` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_shell_ctrl_c(sh: *const VmmShell) {
+    if let Some(sh) = unsafe { sh.as_ref() } {
+        let _ = sh.in_tx.send(StdinMsg::Op(InputOp::CtrlC));
+    }
+}
+
+/// Close and free an opaque `VmmShell` handle.
+///
+/// # Safety
+/// `sh` must be null or a live pointer returned by `vmm_shell_connect`, freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_shell_free(sh: *mut VmmShell) {
+    if !sh.is_null() {
+        let owned = unsafe { Box::from_raw(sh) };
+        let _ = owned.in_tx.send(StdinMsg::Op(InputOp::Close));
+    }
+}
+
+/// Bind and start a Rust loopback `ControlServer` writing `<dir>/control.json` (`0600`).
+/// Returns null on bind/write failure.
+///
+/// # Safety
+/// `dir_ptr` must be valid for reads of `dir_len` bytes when `dir_len > 0`; `out_port` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_control_start(
+    dir_ptr: *const u8,
+    dir_len: usize,
+    notify: VmmNotifyFn,
+    ctx: u64,
+    out_port: *mut u16,
+) -> *mut VmmControl {
+    let raw_dir = unsafe { borrow_str(dir_ptr, dir_len) };
+    let support = if raw_dir.trim().is_empty() {
+        crate::support_dir()
+    } else {
+        PathBuf::from(raw_dir.as_ref())
+    };
+    let Ok(server) = ControlServer::start(support, notify, ctx) else {
+        if !out_port.is_null() {
+            unsafe { *out_port = 0 };
+        }
+        return ptr::null_mut();
+    };
+    if !out_port.is_null() {
+        unsafe { *out_port = server.port() };
+    }
+    Box::into_raw(Box::new(server))
+}
+
+/// Pop the next main-thread bridge request from `server`'s `mpsc` channel, if any.
+///
+/// # Safety
+/// `server` must be null or a valid `VmmControl` pointer; `out_req_id` may be null.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_control_next_request(
+    server: *const VmmControl,
+    out_req_id: *mut u64,
+) -> VmmBuf {
+    let Some(server) = (unsafe { server.as_ref() }) else {
+        return VmmBuf::none();
+    };
+    let Some((req_id, json)) = server.next_request() else {
+        return VmmBuf::none();
+    };
+    if !out_req_id.is_null() {
+        unsafe { *out_req_id = req_id };
+    }
+    VmmBuf::from_string(0, json)
+}
+
+/// Deliver a JSON reply from Swift's `@MainActor` back to `server`'s `mpsc` router channel.
+///
+/// # Safety
+/// `server` must be null or a valid `VmmControl` pointer; `json_ptr` must reference `json_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_control_reply(
+    server: *const VmmControl,
+    req_id: u64,
+    json_ptr: *const u8,
+    json_len: usize,
+) {
+    if let Some(server) = unsafe { server.as_ref() } {
+        let reply = unsafe { borrow_str(json_ptr, json_len) };
+        server.reply(req_id, &reply);
+    }
+}
+
+/// Stop and free a `VmmControl` handle created by `vmm_control_start`.
+///
+/// # Safety
+/// `server` must be null or a live pointer returned by `vmm_control_start`, freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_control_free(server: *mut VmmControl) {
+    if !server.is_null() {
+        drop(unsafe { Box::from_raw(server) });
+    }
+}
+
+// MARK: - Channel-Driven Async Backup Worker Handle (Zero Mutex)
+
+#[derive(Deserialize)]
+struct BackupWorkerRequest {
+    #[serde(default, rename = "reqId")]
+    req_id: u64,
+    op: String,
+    #[serde(default)]
+    paths: Option<Vec<String>>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default, rename = "backupId")]
+    backup_id: Option<String>,
+    #[serde(default = "default_true", rename = "preBackup")]
+    pre_backup: bool,
+    #[serde(default)]
+    patterns: Option<Vec<String>>,
+    #[serde(default, rename = "exclude_patterns", alias = "excludePatterns")]
+    exclude_patterns: Option<Vec<String>>,
+    #[serde(default, rename = "exclude_caches", alias = "excludeCaches")]
+    exclude_caches: Option<bool>,
+    #[serde(default, rename = "exclude_if_present", alias = "excludeIfPresent")]
+    exclude_if_present: Option<Vec<String>>,
+    #[serde(default, rename = "keep_exclude_tags", alias = "keepExcludeTags")]
+    keep_exclude_tags: Option<bool>,
+    #[serde(default, rename = "sqlite_databases", alias = "sqliteDatabases")]
+    sqlite_databases: Option<Vec<crate::backup::SqliteDatabaseConfig>>,
+    #[serde(default)]
+    yaml: Option<String>,
+    #[serde(default)]
+    overwrite: Option<bool>,
+    #[serde(default)]
+    tool: Option<String>,
+}
+
+fn handle_backup_worker_request(
+    disk: &Path,
+    req: BackupWorkerRequest,
+    active_mount: &mut Option<GuestWebDavMount>,
+) -> Value {
+    let req_id = req.req_id;
+    let op = req.op.clone();
+    let (ok, fields) = match backup_worker_op(disk, req, active_mount) {
+        Ok(fields) => (true, fields),
+        Err(err) => (false, json!({ "error": err.to_string() })),
+    };
+    let mut reply = json!({ "reqId": req_id, "op": op, "ok": ok });
+    if let (Some(reply), Value::Object(fields)) = (reply.as_object_mut(), fields) {
+        reply.extend(fields);
+    }
+    reply
+}
+
+/// Run one backup worker op, returning the op-specific reply fields.
+fn backup_worker_op(
+    disk: &Path,
+    req: BackupWorkerRequest,
+    active_mount: &mut Option<GuestWebDavMount>,
+) -> anyhow::Result<Value> {
+    let vm = || crate::disk_support_and_vm(disk).map(|(_, name)| name);
+    let state = || crate::backup_state_value(disk);
+    let backup_id = || {
+        req.backup_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("backupId is required"))
+    };
+    Ok(match req.op.as_str() {
+        "load" => json!({ "state": state()? }),
+        "add-paths" => {
+            backup::add_paths_in_vm(&vm()?, disk, &req.paths.unwrap_or_default())?;
+            json!({ "state": state()? })
+        }
+        "remove-path" => {
+            backup::remove_path_in_vm(&vm()?, disk, &req.path.unwrap_or_default())?;
+            json!({ "state": state()? })
+        }
+        "save-rules" | "save-config" => {
+            let rules = backup::BackupRuleUpdates {
+                patterns: req.patterns,
+                exclude_patterns: req.exclude_patterns,
+                exclude_caches: req.exclude_caches,
+                exclude_if_present: req.exclude_if_present,
+                keep_exclude_tags: req.keep_exclude_tags,
+                sqlite_databases: req.sqlite_databases,
+                extra_config: None,
+            };
+            backup::update_guest_borgmatic_config(
+                &vm()?,
+                disk,
+                req.paths.as_deref(),
+                None,
+                None,
+                rules,
+            )?;
+            json!({ "state": state()? })
+        }
+        "read-yaml" => {
+            let (exists, yaml, source) = backup::read_guest_borgmatic_yaml(disk)?;
+            json!({ "exists": exists, "yaml": yaml, "source": source })
+        }
+        "generate-yaml" => {
+            let (yaml, _) = backup::generate_guest_borgmatic_config(
+                &vm()?,
+                disk,
+                req.overwrite.unwrap_or(false),
+            )?;
+            json!({ "yaml": yaml, "state": state()? })
+        }
+        "validate-yaml" => {
+            let yaml = req.yaml.unwrap_or_default();
+            let (valid, output) = backup::validate_guest_borgmatic_yaml(&vm()?, disk, &yaml)?;
+            json!({ "valid": valid, "output": output })
+        }
+        "save-yaml" => {
+            let yaml = req.yaml.unwrap_or_default();
+            let (saved_yaml, _) = backup::save_guest_borgmatic_yaml(&vm()?, disk, &yaml)?;
+            json!({ "yaml": saved_yaml, "state": state()? })
+        }
+        "update-tool" => {
+            let vm_name = vm()?;
+            let tool = req
+                .tool
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all");
+            let versions = backup::update_tool(&vm_name, disk, tool)?;
+            json!({ "tool": tool, "toolVersions": versions, "state": state()? })
+        }
+        "backup" => {
+            let manifest = backup::create_snapshot(&vm()?, disk, None)?;
+            json!({ "manifest": manifest, "state": state()? })
+        }
+        "restore" => {
+            let vm_name = vm()?;
+            let id = backup_id()?;
+            let restored = backup::restore_snapshot(&vm_name, disk, Some(id), req.pre_backup)?;
+            json!({ "restored": restored, "state": state()? })
+        }
+        "delete" => {
+            let vm_name = vm()?;
+            let id = backup_id()?;
+            backup::delete_snapshot(&vm_name, disk, id)?;
+            json!({ "backupId": id, "state": state()? })
+        }
+        "mount-browse" => {
+            if let Some(mut old) = active_mount.take() {
+                old.unmount();
+            }
+            let vm_name = disk
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .unwrap_or("Debian VM");
+            let mount = GuestWebDavMount::mount(disk, vm_name)?;
+            let reply = json!({
+                "mount": {
+                    "mountPath": mount.mount_path.display().to_string(),
+                    "initialPath": mount.initial_path.display().to_string(),
+                    "online": mount.online,
+                },
+            });
+            *active_mount = Some(mount);
+            reply
+        }
+        "unmount-browse" => {
+            if let Some(mut old) = active_mount.take() {
+                old.unmount();
+            }
+            json!({})
+        }
+        other => anyhow::bail!("unsupported backup worker op '{other}'"),
+    })
+}
+
+/// Spawn a dedicated channel-driven Rust backup worker thread for `disk` (zero mutexes).
+///
+/// # Safety
+/// `disk_ptr` must be valid for reads of `disk_len` bytes when `disk_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_backup_new(
+    disk_ptr: *const u8,
+    disk_len: usize,
+    notify: VmmNotifyFn,
+    ctx: u64,
+) -> *mut VmmBackup {
+    let disk = PathBuf::from(unsafe { borrow_str(disk_ptr, disk_len) }.as_ref());
+    let (cmd_tx, cmd_rx) = mpsc::channel::<BackupWorkerMsg>();
+    let (ev_tx, ev_rx) = mpsc::channel::<String>();
+
+    thread::spawn(move || {
+        let mut active_mount: Option<GuestWebDavMount> = None;
+        while let Ok(msg) = cmd_rx.recv() {
+            match msg {
+                BackupWorkerMsg::Shutdown => break,
+                BackupWorkerMsg::Command(raw) => {
+                    let payload = match serde_json::from_str::<BackupWorkerRequest>(&raw) {
+                        Ok(req) => handle_backup_worker_request(&disk, req, &mut active_mount),
+                        Err(err) => serde_json::json!({
+                            "reqId": 0,
+                            "op": "invalid",
+                            "ok": false,
+                            "error": err.to_string(),
+                        }),
+                    };
+                    if ev_tx.send(payload.to_string()).is_ok() {
+                        notify(ctx);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(mut m) = active_mount.take() {
+            m.unmount();
+        }
+    });
+
+    Box::into_raw(Box::new(VmmBackup { cmd_tx, ev_rx }))
+}
+
+/// Enqueue a JSON command onto `bk`'s `mpsc` channel without blocking.
+///
+/// # Safety
+/// `bk` must be null or a valid `VmmBackup` pointer; `req_ptr` must reference `req_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_backup_send(bk: *const VmmBackup, req_ptr: *const u8, req_len: usize) {
+    let Some(bk) = (unsafe { bk.as_ref() }) else {
+        return;
+    };
+    let raw = unsafe { borrow_str(req_ptr, req_len) }.into_owned();
+    if !raw.is_empty() {
+        let _ = bk.cmd_tx.send(BackupWorkerMsg::Command(raw));
+    }
+}
+
+/// Drain all queued newline-delimited JSON event responses from `bk`'s `mpsc` channel without blocking.
+///
+/// # Safety
+/// `bk` must be null or a valid `VmmBackup` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_backup_poll(bk: *mut VmmBackup) -> VmmBuf {
+    let Some(bk) = (unsafe { bk.as_mut() }) else {
+        return VmmBuf::none();
+    };
+    drain_channel_lines(&bk.ev_rx)
+}
+
+/// Signal shutdown and free an opaque `VmmBackup` handle.
+///
+/// # Safety
+/// `bk` must be null or a live pointer returned by `vmm_backup_new`, freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_backup_free(bk: *mut VmmBackup) {
+    if !bk.is_null() {
+        let owned = unsafe { Box::from_raw(bk) };
+        let _ = owned.cmd_tx.send(BackupWorkerMsg::Shutdown);
+    }
+}
+
+/// Start a streaming `apt update` + `apt upgrade` run against the Debian guest identified by `disk`.
+/// Events arrive as newline-delimited JSON via `vmm_apt_poll`, with `notify(ctx)` invoked whenever
+/// new events are queued; cancellation is delivered instantly over an `mpsc` channel.
+///
+/// # Safety
+/// Pointer/length pairs must reference valid UTF-8 byte slices when lengths are non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_apt_start(
+    disk_ptr: *const u8,
+    disk_len: usize,
+    ip_ptr: *const u8,
+    ip_len: usize,
+    notify: VmmNotifyFn,
+    ctx: u64,
+) -> *mut VmmApt {
+    let disk = PathBuf::from(unsafe { borrow_str(disk_ptr, disk_len) }.as_ref());
+    let ip_raw = unsafe { borrow_str(ip_ptr, ip_len) }.into_owned();
+    let ip_opt = (!ip_raw.trim().is_empty()).then_some(ip_raw);
+
+    let (in_tx, in_rx) = mpsc::channel::<crate::apt::AptInput>();
+    let worker_in_tx = in_tx.clone();
+    let (ev_tx, ev_rx) = mpsc::channel::<String>();
+
+    thread::spawn(move || {
+        crate::apt::run_apt_stream(&disk, ip_opt.as_deref(), worker_in_tx, in_rx, |event| {
+            if ev_tx.send(event.to_string()).is_ok() {
+                notify(ctx);
+            }
+        });
+    });
+
+    Box::into_raw(Box::new(VmmApt { in_tx, ev_rx }))
+}
+
+/// Drain all queued newline-delimited JSON events from `apt`'s `mpsc` channel without blocking.
+///
+/// # Safety
+/// `apt` must be null or a valid `VmmApt` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_apt_poll(apt: *mut VmmApt) -> VmmBuf {
+    let Some(apt) = (unsafe { apt.as_mut() }) else {
+        return VmmBuf::none();
+    };
+    drain_channel_lines(&apt.ev_rx)
+}
+
+/// Send instant channel cancellation to a running `VmmApt` operation.
+///
+/// # Safety
+/// `apt` must be null or a valid `VmmApt` pointer.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_apt_cancel(apt: *const VmmApt) {
+    if let Some(apt) = unsafe { apt.as_ref() } {
+        let _ = apt.in_tx.send(crate::apt::AptInput::Cancel);
+    }
+}
+
+/// Cancel and free an opaque `VmmApt` handle.
+///
+/// # Safety
+/// `apt` must be null or a live pointer returned by `vmm_apt_start`, freed at most once.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_apt_free(apt: *mut VmmApt) {
+    if !apt.is_null() {
+        let owned = unsafe { Box::from_raw(apt) };
+        let _ = owned.in_tx.send(crate::apt::AptInput::Cancel);
+    }
+}
+
+/// Open `(in_fd, out_fd)` for `VZFileHandleSerialPortAttachment` when `<vm_dir>/serial` is present.
+/// Ownership of both file descriptors transfers to the caller (`closeOnDealloc: true`).
+///
+/// # Safety
+/// `disk_ptr` must reference `disk_len` readable bytes; `out_in_fd` and `out_out_fd` must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_console_open(
+    disk_ptr: *const u8,
+    disk_len: usize,
+    out_in_fd: *mut i32,
+    out_out_fd: *mut i32,
+) -> bool {
+    if out_in_fd.is_null() || out_out_fd.is_null() {
+        return false;
+    }
+    let disk = PathBuf::from(unsafe { borrow_str(disk_ptr, disk_len) }.as_ref());
+    match crate::console::open_attachment_fds(&disk) {
+        Some((in_fd, out_fd)) => {
+            unsafe {
+                *out_in_fd = in_fd;
+                *out_out_fd = out_fd;
+            }
+            true
+        }
+        None => false,
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 enum FfiRequest {
@@ -604,6 +1407,9 @@ enum FfiRequest {
     Ip {
         disk: String,
     },
+    ProbeSsh {
+        disk: String,
+    },
     SshCommand {
         disk: String,
         ip: Option<String>,
@@ -616,6 +1422,7 @@ enum FfiRequest {
     Clone {
         dir: Option<String>,
         name: Option<String>,
+        from: Option<String>,
     },
     Name,
     Rename {
@@ -643,6 +1450,21 @@ enum FfiRequest {
         disk: String,
         gb: Option<u64>,
     },
+    Shares {
+        disk: String,
+        shares: Option<Vec<crate::share::SharedFolder>>,
+    },
+    AuthorizedKeys {
+        disk: String,
+        keys: Option<Vec<String>>,
+        #[serde(default, rename = "applyLive")]
+        apply_live: bool,
+        ip: Option<String>,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize, Serialize)]
@@ -657,48 +1479,165 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multi_chunk_streams_and_safe_vt_handles_round_trip() {
-        let vt = vmm_vt_new(80, 24);
-        let big = "line-0123456789abcdef\r\n".repeat(450); // > 10 KB (3 chunks)
-        let bytes = big.as_bytes();
-        let mut sid = 0u64;
-        let mut off = 0usize;
-        while bytes.len() - off > CHUNK_CAP {
-            let mut data = [0u8; CHUNK_CAP];
-            data.copy_from_slice(&bytes[off..off + CHUNK_CAP]);
-            sid = vmm_in_push(VmmInChunk {
-                stream_id: sid,
-                len: CHUNK_CAP as u16,
-                finish: 0,
-                _pad: [0; 5],
-                data,
-            });
-            off += CHUNK_CAP;
+    fn owned_buffers_and_direct_vt_line_copy_round_trip() {
+        let vt = vmm_vt_new(120, 24);
+        let big = "line-0123456789abcdef\r\n".repeat(450); // > 10 KB
+        unsafe {
+            let reply = vmm_vt_feed(vt, big.as_ptr(), big.len());
+            assert_eq!(reply.present, 0);
+            vmm_buf_free(reply);
+
+            let out = vmm_vt_plain_text(vt);
+            assert_eq!(out.present, 1);
+            let slice = slice::from_raw_parts(out.ptr, out.len);
+            let plain = std::str::from_utf8(slice).unwrap().to_string();
+            vmm_buf_free(out);
+            assert_eq!(plain.lines().count(), 450);
+
+            let mut row = vec![RawVtCell::default(); 120];
+            let cols = vmm_vt_copy_line(vt, 0, row.as_mut_ptr(), row.len());
+            assert_eq!(cols, 120);
+            assert_eq!(row[0].codepoint, u32::from('l'));
+
+            vmm_vt_free(vt);
+            assert_eq!(vmm_vt_state(ptr::null()).cols, 0);
         }
-        let rem = bytes.len() - off;
-        let mut tail = [0u8; CHUNK_CAP];
-        tail[..rem].copy_from_slice(&bytes[off..]);
-        let _ = vmm_vt_feed(
-            vt,
-            VmmInChunk {
-                stream_id: sid,
-                len: rem as u16,
-                finish: 1,
-                _pad: [0; 5],
-                data: tail,
-            },
-        );
-        let mut out = vmm_vt_plain_text(vt);
-        assert_eq!(out.present, 1);
-        assert_eq!(out.more, 1);
-        let mut acc = Vec::from(&out.data[..out.len as usize]);
-        while out.more != 0 {
-            out = vmm_out_pull(out.stream_id);
-            acc.extend_from_slice(&out.data[..out.len as usize]);
+    }
+
+    extern "C" fn noop_notify(_ctx: u64) {}
+
+    unsafe fn unpack_buf(buf: VmmBuf) -> (i32, Option<String>) {
+        let code = buf.code;
+        if buf.present == 0 {
+            unsafe { vmm_buf_free(buf) };
+            return (code, None);
         }
-        let plain = String::from_utf8(acc).unwrap();
-        assert_eq!(plain.lines().count(), 450);
-        vmm_vt_free(vt);
-        assert_eq!(vmm_vt_state(vt).cols, 0);
+        let s = if buf.ptr.is_null() || buf.len == 0 {
+            String::new()
+        } else {
+            let bytes = unsafe { slice::from_raw_parts(buf.ptr, buf.len) };
+            String::from_utf8_lossy(bytes).into_owned()
+        };
+        unsafe { vmm_buf_free(buf) };
+        (code, Some(s))
+    }
+
+    #[test]
+    fn ffi_sync_calls_ui_helpers_and_channel_shell_error_round_trip() {
+        unsafe {
+            let name_req = r#"{"cmd":"name"}"#;
+            let (code, body) = unpack_buf(vmm_call(name_req.as_ptr(), name_req.len()));
+            assert_eq!(code, 0);
+            let parsed: serde_json::Value = serde_json::from_str(&body.unwrap()).unwrap();
+            assert_eq!(parsed["event"], "name");
+            assert!(parsed["detail"].as_str().unwrap().starts_with("My Debian "));
+
+            let bad_req = "{not-json";
+            let (bad_code, bad_body) = unpack_buf(vmm_call(bad_req.as_ptr(), bad_req.len()));
+            assert_eq!(bad_code, 1);
+            assert!(bad_body.unwrap().contains("\"event\":\"error\""));
+
+            let (_, steps_json) = unpack_buf(vmm_initial_steps_json());
+            let steps_str = steps_json.unwrap();
+            let (_, vis_json) = unpack_buf(vmm_visible_steps_json(
+                steps_str.as_ptr(),
+                steps_str.len(),
+                false,
+            ));
+            assert!(vis_json.unwrap().contains("download"));
+            assert_eq!(vmm_format_bytes(1024.0 * 1024.0).as_str(), "1 MB");
+
+            let missing_disk = "/tmp/vmm-nonexistent-ffi-shell/disk.img";
+            let bad_ip = "not-an-ip";
+            let sh = vmm_shell_connect(
+                missing_disk.as_ptr(),
+                missing_disk.len(),
+                bad_ip.as_ptr(),
+                bad_ip.len(),
+                100,
+                28,
+                noop_notify,
+                0,
+            );
+            let mut collected = String::new();
+            let mut done = false;
+            for _ in 0..100 {
+                let (_, chunk) = unpack_buf(vmm_shell_poll(sh, &mut done));
+                if let Some(c) = chunk {
+                    collected.push_str(&c);
+                }
+                if done {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            vmm_shell_free(sh);
+            assert!(
+                done,
+                "shell session should terminate on missing key / invalid ip"
+            );
+            assert!(collected.contains("\"event\":\"error\""));
+        }
+    }
+
+    #[test]
+    fn channel_backup_worker_load_add_and_remove_paths_round_trip() {
+        let base = std::env::temp_dir().join(format!(
+            "vmm-ffi-backup-worker-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let vm_dir = base.join("machines").join("ChannelVM");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let disk = vm_dir.join("disk.img");
+        std::fs::write(&disk, b"placeholder").unwrap();
+        let disk_str = disk.display().to_string();
+
+        unsafe {
+            let bk = vmm_backup_new(disk_str.as_ptr(), disk_str.len(), noop_notify, 0);
+            assert!(!bk.is_null());
+
+            let send_and_wait = |cmd: &str| -> serde_json::Value {
+                vmm_backup_send(bk, cmd.as_ptr(), cmd.len());
+                for _ in 0..600 {
+                    let (_, chunk) = unpack_buf(vmm_backup_poll(bk));
+                    if let Some(lines) = chunk {
+                        if let Some(first) = lines.lines().find(|l| !l.trim().is_empty()) {
+                            return serde_json::from_str(first).unwrap();
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                panic!("timed out waiting for backup worker reply to {cmd}");
+            };
+
+            let loaded = send_and_wait(r#"{"reqId":1,"op":"load"}"#);
+            assert_eq!(loaded["ok"], true);
+            assert_eq!(
+                loaded["state"]["configPath"],
+                serde_json::json!(crate::backup::GUEST_BORGMATIC_CONFIG)
+            );
+            assert_eq!(loaded["state"]["config"]["paths"], serde_json::json!([]));
+            assert_eq!(loaded["state"]["config"]["configExists"], false);
+
+            let read_yaml = send_and_wait(r#"{"reqId":2,"op":"read-yaml"}"#);
+            assert_eq!(read_yaml["ok"], true);
+            assert_eq!(read_yaml["exists"], false);
+
+            // Editing borgmatic config requires the VM to be running (generated in-VM, never on macOS).
+            let added_offline =
+                send_and_wait(r#"{"reqId":3,"op":"add-paths","paths":["~/.local/share/Anki2"]}"#);
+            assert_eq!(added_offline["ok"], false);
+            assert!(added_offline["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Start the VM first"));
+
+            vmm_backup_free(bk);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

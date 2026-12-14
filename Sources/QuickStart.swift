@@ -21,13 +21,37 @@ struct WizardStep: Codable, Identifiable, Equatable {
     static func visible(_ steps: [WizardStep], cancelled: Bool = false) -> [WizardStep] {
         guard let data = try? JSONEncoder().encode(steps),
               let json = String(data: data, encoding: .utf8) else { return [] }
-        let out = RustBridge.unpackOutput(vmm_visible_steps_json(RustBridge.packInput(json), cancelled))
+        let raw = RustBridge.withBytes(json) { ptr, len in vmm_visible_steps_json(ptr, len, cancelled) }
+        let out = RustBridge.unpack(raw)
         return (try? JSONDecoder().decode([WizardStep].self, from: Data(out.utf8))) ?? []
     }
 
     static func allSteps() -> [WizardStep] {
-        let out = RustBridge.unpackOutput(vmm_initial_steps_json())
+        let out = RustBridge.unpack(vmm_initial_steps_json())
         return (try? JSONDecoder().decode([WizardStep].self, from: Data(out.utf8))) ?? []
+    }
+}
+
+struct SharedFolderItem: Codable, Equatable {
+    var tag: String
+    var hostPath: String
+    var guestPath: String
+    var readOnly: Bool
+
+    init(tag: String = "", hostPath: String, guestPath: String, readOnly: Bool = true) {
+        self.tag = tag
+        self.hostPath = hostPath
+        self.guestPath = guestPath
+        self.readOnly = readOnly
+    }
+
+    func toPayload() -> [String: Any] {
+        [
+            "tag": tag,
+            "hostPath": hostPath,
+            "guestPath": guestPath,
+            "readOnly": readOnly,
+        ]
     }
 }
 
@@ -66,6 +90,10 @@ struct WorkerEvent: Decodable {
     var snapshotReady: Bool?
     var goldenReady: Bool?
     var machines: [WorkerMachine]?
+    var shares: [SharedFolderItem]?
+    var backupCount: Int?
+    var backupConfigured: Bool?
+    var backupApp: String?
 }
 
 enum WizardPhase: Equatable {
@@ -210,8 +238,8 @@ final class Wizard: ObservableObject {
     private var rebuild = false
     private var rebuildingThisRun = false
     private(set) var passedRebuild = false
-    private var process: Process?
-    private var output: FileHandle?
+    private var downloadHandle: OpaquePointer?
+    private var downloadCallbackID: UInt64 = 0
     private var buffer = Data()
     private let vmDelegate = WizardVMDelegate()
     private var vmGeneration = 0
@@ -230,7 +258,12 @@ final class Wizard: ObservableObject {
     }
 
     deinit {
-        output?.readabilityHandler = nil
+        let cb = downloadCallbackID
+        let dl = downloadHandle
+        RustBridge.unregisterCallback(cb)
+        if let dl {
+            vmm_download_free(dl, false)
+        }
         sshTimer?.invalidate()
         verifyWatchdogTimer?.invalidate()
     }
@@ -270,46 +303,31 @@ final class Wizard: ObservableObject {
         passedRebuild = rebuild
         rebuild = false
 
-        guard let worker = WorkerPath.url() else {
-            error = "The worker is not built. Run cargo build --release, then try again."
-            headline = "Could not start"
-            phase = .failed
-            failCurrent()
-            return
+        let cb = RustBridge.registerCallback { [weak self] in
+            self?.drainDownload()
         }
-        let proc = Process()
-        proc.executableURL = worker
-        var args = ["download", "--dir", SupportDir.url.path]
-        if rebuildingThisRun {
-            args.append("--rebuild")
+        downloadCallbackID = cb
+        downloadHandle = RustBridge.withBytes(SupportDir.url.path) { ptr, len in
+            vmm_download_start(ptr, len, rebuildingThisRun, RustBridge.cNotifyThunk, cb)
         }
-        proc.arguments = args
-        let pipe = Pipe()
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        output = pipe.fileHandleForReading
-        output?.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            DispatchQueue.main.async { self?.consume(data) }
+        drainDownload()
+    }
+
+    private func drainDownload() {
+        guard let activeHandle = downloadHandle else { return }
+        var done = false
+        var status: Int32 = 0
+        let (_, text) = RustBridge.unpackOptional(vmm_download_poll(activeHandle, &done, &status))
+        if let text, !text.isEmpty {
+            consume(Data(text.utf8))
         }
-        proc.terminationHandler = { [weak self] done in
-            DispatchQueue.main.async {
-                self?.workerExited(done)
-            }
-        }
-        do {
-            try proc.run()
-            process = proc
-        } catch {
-            self.error = "Could not start the worker. \(error.localizedDescription)"
-            headline = "Could not start"
-            phase = .failed
-            failCurrent()
+        if done, downloadHandle == activeHandle {
+            let cb = downloadCallbackID
+            downloadCallbackID = 0
+            downloadHandle = nil
+            RustBridge.unregisterCallback(cb)
+            vmm_download_free(activeHandle, false)
+            handleWorkerExitCode(status)
         }
     }
 
@@ -329,7 +347,7 @@ final class Wizard: ObservableObject {
     }
 
     private func restartWizard(rebuild: Bool) {
-        let oldProcess = process
+        let oldDownload = detachDownload()
         let oldMachine = stopAll(stopVMAsync: false)
         resetState()
         self.rebuild = rebuild
@@ -340,23 +358,23 @@ final class Wizard: ObservableObject {
             self.start()
         }
 
-        let waitForProcessAndStart = {
-            guard let oldProcess, oldProcess.isRunning else {
+        let waitForDownloadAndStart = {
+            guard let oldDownload else {
                 finishRestart()
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
-                oldProcess.waitUntilExit()
+                vmm_download_free(oldDownload, true)
                 DispatchQueue.main.async(execute: finishRestart)
             }
         }
 
         if let oldMachine {
             oldMachine.stop { _ in
-                DispatchQueue.main.async(execute: waitForProcessAndStart)
+                DispatchQueue.main.async(execute: waitForDownloadAndStart)
             }
         } else {
-            waitForProcessAndStart()
+            waitForDownloadAndStart()
         }
     }
 
@@ -376,11 +394,21 @@ final class Wizard: ObservableObject {
         _ = stopAll(stopVMAsync: true)
     }
 
+    private func detachDownload() -> OpaquePointer? {
+        let cb = downloadCallbackID
+        let handle = downloadHandle
+        downloadCallbackID = 0
+        downloadHandle = nil
+        RustBridge.unregisterCallback(cb)
+        return handle
+    }
+
     private func stopAll(stopVMAsync: Bool) -> VZVirtualMachine? {
         stopSSHPolling()
         cancelVerifyWatchdog()
-        process?.terminate()
-        reap(process)
+        if let activeDownload = detachDownload() {
+            vmm_download_free(activeDownload, false)
+        }
         showInstallerWindow = false
         let running = machine
         dropMachine()
@@ -445,13 +473,6 @@ final class Wizard: ObservableObject {
         headline = "Download failed"
         phase = .failed
         failCurrent()
-    }
-
-    private func workerExited(_ done: Process) {
-        let current = process === done
-        reap(done)
-        guard current else { return }
-        handleWorkerExitCode(done.terminationStatus)
     }
 
     private func beginInstall(iso: String, disk: String) {
@@ -834,14 +855,6 @@ final class Wizard: ObservableObject {
         sshBoots = 0
     }
 
-    private func reap(_ done: Process?) {
-        guard done == nil || process === done else { return }
-        output?.readabilityHandler = nil
-        _ = try? output?.close()
-        output = nil
-        process = nil
-    }
-
     private func applyState(_ id: String, state: String) {
         guard let index = steps.firstIndex(where: { $0.id == id }) else { return }
         steps[index].state = state
@@ -920,6 +933,10 @@ struct DiskStatus {
     var paused = false
     var preview: String?
     var machineID = false
+    var shares: [SharedFolderItem] = []
+    var backupCount = 0
+    var backupConfigured = false
+    var backupApp: String?
 
     var diskBounds: (current: Int, min: Int, max: Int)? {
         guard let gb = diskGB else { return nil }
@@ -960,7 +977,11 @@ enum Worker {
             installed: event.installed ?? false,
             paused: event.paused ?? false,
             preview: event.preview,
-            machineID: event.machineID ?? false
+            machineID: event.machineID ?? false,
+            shares: event.shares ?? [],
+            backupCount: event.backupCount ?? 0,
+            backupConfigured: event.backupConfigured ?? false,
+            backupApp: event.backupApp
         )
     }
 
@@ -1030,15 +1051,39 @@ enum Worker {
         return ((size, event.minDiskGB ?? size, event.maxDiskGB ?? size), nil)
     }
 
+    static func shares(disk: URL, items: [SharedFolderItem]? = nil) -> [SharedFolderItem] {
+        var req: [String: Any] = ["cmd": "shares", "disk": disk.path]
+        if let items {
+            req["shares"] = items.map { $0.toPayload() }
+        }
+        let (code, text) = RustBridge.call(req)
+        guard code == 0, let event = firstEvent(text) else { return [] }
+        return event.shares ?? []
+    }
+
+    static func saveShares(disk: URL, items: [SharedFolderItem]) -> ([SharedFolderItem], String?) {
+        let req: [String: Any] = [
+            "cmd": "shares",
+            "disk": disk.path,
+            "shares": items.map { $0.toPayload() },
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0, let event = firstEvent(text) else {
+            return ([], message(text) ?? "Could not update shared folders.")
+        }
+        return (event.shares ?? [], nil)
+    }
+
     static func suggestName() -> String {
         let (code, text) = RustBridge.call(["cmd": "name"])
         guard code == 0, let name = message(text), !name.isEmpty else { return "My Debian" }
         return name
     }
 
-    static func cloneMachine(dir: URL, name: String? = nil) -> ClonedDisk {
+    static func cloneMachine(dir: URL, name: String? = nil, from: String? = nil) -> ClonedDisk {
         var req: [String: Any] = ["cmd": "clone", "dir": dir.path]
         if let name, !name.isEmpty { req["name"] = name }
+        if let from, !from.isEmpty { req["from"] = from }
         let (code, text) = RustBridge.call(req)
         if code != 0 {
             return .failure(message(text) ?? "Could not create a virtual machine.")
@@ -1071,12 +1116,32 @@ enum Worker {
         return .success(disk)
     }
 
+    private static var probeEpoch = 0
+
     static func probe(disk: URL, done: @escaping (SSHProbeStatus) -> Void) {
-        ProbeScan.shared.run(disk: disk, done: done)
+        let path = disk.path
+        let runForEpoch: (Int) -> Void = { token in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let (code, text) = RustBridge.call(["cmd": "probe-ssh", "disk": path])
+                let status = parseProbeEvent(Data(text.utf8), exitStatus: code)
+                DispatchQueue.main.async {
+                    done(token == probeEpoch ? status : SSHProbeStatus())
+                }
+            }
+        }
+        if Thread.isMainThread {
+            runForEpoch(probeEpoch)
+        } else {
+            DispatchQueue.main.async { runForEpoch(probeEpoch) }
+        }
     }
 
     static func stopProbe() {
-        ProbeScan.shared.stop()
+        if Thread.isMainThread {
+            probeEpoch &+= 1
+        } else {
+            DispatchQueue.main.async { probeEpoch &+= 1 }
+        }
     }
 
     static func parseProbeEvent(_ data: Data, exitStatus: Int32) -> SSHProbeStatus {
@@ -1097,7 +1162,7 @@ enum Worker {
         return nil
     }
 
-    private static func message(_ text: String) -> String? {
+    static func message(_ text: String) -> String? {
         for line in text.split(separator: "\n") {
             if let data = line.data(using: .utf8),
                let event = try? JSONDecoder().decode(WorkerEvent.self, from: data),
@@ -1111,106 +1176,6 @@ enum Worker {
 
     private static func diskPath(_ text: String) -> String? {
         firstEvent(text)?.disk.flatMap { $0.isEmpty ? nil : $0 }
-    }
-}
-
-/// Manages SSH probe child processes on the main queue with zero locks or semaphores.
-final class ProbeScan {
-    static let shared = ProbeScan()
-    private static let hardTimeoutSeconds: TimeInterval = 35.0
-    private var running: [Process] = []
-    private var epoch = 0
-
-    func run(disk: URL, done: @escaping (SSHProbeStatus) -> Void) {
-        onMain { [weak self] in
-            guard let self, let url = WorkerPath.url() else {
-                done(SSHProbeStatus())
-                return
-            }
-            let token = self.epoch
-            let process = Process()
-            let outPipe = Pipe()
-            process.executableURL = url
-            process.arguments = ["ssh", "--disk", disk.path]
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = outPipe
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { [weak self] proc in
-                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                self?.onMain {
-                    guard let self else { return }
-                    self.running.removeAll { $0 === proc }
-                    guard token == self.epoch else {
-                        done(SSHProbeStatus())
-                        return
-                    }
-                    done(Worker.parseProbeEvent(data, exitStatus: proc.terminationStatus))
-                }
-            }
-            do {
-                try process.run()
-                self.running.append(process)
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.hardTimeoutSeconds) { [weak process] in
-                    guard let process, process.isRunning else { return }
-                    Self.terminateProcessTree(process)
-                }
-            } catch {
-                process.terminationHandler = nil
-                done(SSHProbeStatus())
-            }
-        }
-    }
-
-    func stop() {
-        onMain {
-            self.epoch += 1
-            let pending = self.running
-            self.running.removeAll()
-            for process in pending {
-                Self.terminateProcessTree(process)
-            }
-        }
-    }
-
-    private static func terminateProcessTree(_ process: Process) {
-        guard process.isRunning else { return }
-        let pid = process.processIdentifier
-        if pid > 0 { _ = Darwin.kill(-pid, SIGTERM) }
-        if process.isRunning { process.terminate() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak process] in
-            guard let process, process.isRunning else { return }
-            let livePID = process.processIdentifier
-            if livePID > 0 {
-                _ = Darwin.kill(-livePID, SIGKILL)
-                _ = Darwin.kill(livePID, SIGKILL)
-            }
-        }
-    }
-
-    private func onMain(_ work: @escaping () -> Void) {
-        if Thread.isMainThread {
-            work()
-        } else {
-            DispatchQueue.main.async(execute: work)
-        }
-    }
-}
-
-enum WorkerPath {
-    static func url() -> URL? {
-        if let env = ProcessInfo.processInfo.environment["VMM_WORKER"], !env.isEmpty {
-            let url = URL(fileURLWithPath: env)
-            if FileManager.default.isExecutableFile(atPath: url.path) { return url }
-        }
-        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-        let beside = exe.deletingLastPathComponent()
-        let repo = beside.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let candidates = [
-            beside.appendingPathComponent("virtual-machine-worker"),
-            repo.appendingPathComponent("target/release/virtual-machine-worker"),
-            repo.appendingPathComponent("target/debug/virtual-machine-worker"),
-        ]
-        return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 }
 
@@ -1747,15 +1712,11 @@ struct QuickStart: View {
     }
 
     private var page: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Debian 13").font(.title2.weight(.semibold))
-                if let headline = wizard.headline {
-                    Text(headline)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Set Up Debian 13").font(.title2.weight(.semibold))
+                Text("About 10 minutes")
+                    .foregroundStyle(.secondary)
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -1767,22 +1728,21 @@ struct QuickStart: View {
                 .onAppear { scrollToCurrent(proxy, currentStepID) }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            if let error = wizard.error {
-                Text(error)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack {
+            HStack(spacing: 8) {
                 Spacer(minLength: 12)
                 Button("Reset", action: wizard.resetWizard)
-                    .buttonStyle(.bordered)
+                    .vmmGlassButtonStyle()
+                    .controlSize(.large)
                 if wizard.error != nil || wizard.cancelled {
-                    Button("Try again", action: wizard.retry)
-                        .buttonStyle(.borderedProminent)
+                    Button("Try Again", action: wizard.retry)
+                        .vmmGlassProminentButtonStyle()
+                        .controlSize(.large)
+                        .keyboardShortcut(.defaultAction)
                 } else if wizard.phase == .downloading && wizard.readyPath == nil {
                     Button("Cancel", role: .cancel, action: wizard.cancel)
-                        .buttonStyle(.bordered)
+                        .vmmGlassButtonStyle()
+                        .controlSize(.large)
+                        .keyboardShortcut(.cancelAction)
                 }
             }
         }
@@ -1812,72 +1772,80 @@ struct QuickStart: View {
     }
 
     private var stepList: some View {
-        VStack(spacing: 0) {
+        VMMGroup {
             let shown = wizard.visibleSteps
             ForEach(shown) { step in
                 row(step).id(step.id)
-                if step.id != shown.last?.id { Divider().padding(.leading, 42) }
+                if step.id != shown.last?.id { VMMRowDivider(leadingInset: 40) }
             }
         }
-        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     @ViewBuilder private var progress: some View {
         if wizard.downloading {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
                 byteBar
                 HStack {
                     Text(wizard.bytesLabel)
                     Spacer()
                     if wizard.total > 0 {
-                        Text("\(wizard.percent)%").monospacedDigit()
+                        Text("\(wizard.percent)%")
                     }
                 }
                 .font(.caption)
+                .monospacedDigit()
                 .foregroundStyle(.secondary)
             }
         }
     }
 
     private var byteBar: some View {
-        Capsule()
-            .fill(Color.primary.opacity(0.12))
-            .overlay(alignment: .leading) {
-                Capsule()
-                    .fill(Color.accentColor)
-                    .scaleEffect(x: wizard.fraction, y: 1, anchor: .leading)
-            }
-            .frame(height: 6)
+        VMMGlassProgressBar(value: wizard.total > 0 ? min(max(wizard.fraction, 0), 1) : 0)
             .animation(nil, value: wizard.fraction)
             .accessibilityLabel("Download progress")
             .accessibilityValue(wizard.total > 0 ? "\(wizard.percent) percent" : "Connecting")
     }
 
+    /// Step row: status icon pinned to the centre of the title's first line; only the active step shows detail.
     private func row(_ step: WizardStep) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: icon(step.state))
-                    .foregroundStyle(color(step.state))
-                    .frame(width: 18)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(step.title)
-                        .font(.body.weight(step.state == "now" ? .semibold : .regular))
-                    Text(WizardStep.status(step.id, state: step.state))
+        let isActive = step.state == "now" || step.state == "fail"
+        let cancelledHere = wizard.cancelled && isActive
+        return HStack(alignment: .top, spacing: 10) {
+            statusIcon(step.state, cancelled: cancelledHere)
+                .frame(width: 18, height: 17)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(step.title)
+                    .font(.body.weight(isActive ? .semibold : .regular))
+                    .foregroundStyle(step.state == "done" || isActive ? .primary : .secondary)
+                    .frame(minHeight: 17, alignment: .leading)
+                if cancelledHere {
+                    Text("Cancelled")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                } else if step.state == "fail" {
+                    Text(failCaption)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .help(wizard.error ?? failCaption)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Spacer(minLength: 8)
+                if step.id == "download", step.state == "now", !wizard.cancelled {
+                    progress
+                }
+                if step.id == "partition", showsInstaller, let vm = wizard.machine {
+                    installerThumbnail(vm)
+                }
             }
-            if step.id == "download", step.state == "now" {
-                progress
-            }
-            if step.id == "partition", showsInstaller, let vm = wizard.machine {
-                installerThumbnail(vm)
-            }
+            Spacer(minLength: 8)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(step.state == "now" ? Color.accentColor.opacity(0.08) : Color.clear)
+    }
+
+    private var failCaption: String {
+        let headline = wizard.headline?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !headline.isEmpty else { return "Failed." }
+        return headline.hasSuffix(".") ? headline : headline + "."
     }
 
     private var showsInstaller: Bool {
@@ -1893,8 +1861,8 @@ struct QuickStart: View {
             mirror: wizard.thumbnailMirror
         )
         .frame(width: Guest.thumbnail.width, height: Guest.thumbnail.height)
-        .background(.black, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(.black, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay {
             Button(action: wizard.openInstallerWindow) {
                 Rectangle().fill(Color.white.opacity(0.001)).contentShape(Rectangle())
@@ -1904,23 +1872,35 @@ struct QuickStart: View {
             .accessibilityLabel("Installer")
             .accessibilityHint("Opens a resizable preview at the original size")
         }
-    }
-
-    private func icon(_ state: String) -> String {
-        switch state {
-        case "done": return "checkmark.circle.fill"
-        case "now": return "circle.inset.filled"
-        case "fail": return "xmark.circle.fill"
-        default: return "circle"
+        .overlay(alignment: .bottomTrailing) {
+            Button("Open Preview", action: wizard.openInstallerWindow)
+                .vmmGlassButtonStyle()
+                .environment(\.colorScheme, .dark)
+                .padding(8)
         }
     }
 
-    private func color(_ state: String) -> Color {
-        switch state {
-        case "done": return .green
-        case "now": return .accentColor
-        case "fail": return .red
-        default: return Color.secondary.opacity(0.45)
+    @ViewBuilder
+    private func statusIcon(_ state: String, cancelled: Bool) -> some View {
+        if cancelled {
+            Image(systemName: "minus.circle")
+                .foregroundStyle(.secondary)
+        } else {
+            switch state {
+            case "done":
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            case "now":
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.8)
+            case "fail":
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.red)
+            default:
+                Image(systemName: "circle")
+                    .foregroundStyle(.tertiary)
+            }
         }
     }
 }

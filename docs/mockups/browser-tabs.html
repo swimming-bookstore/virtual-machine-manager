@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+<style>
+  .mac {
+    --win: #f4f4f6; --win-2: #ffffff;
+    --label: rgba(0,0,0,.86); --label-2: rgba(0,0,0,.52); --label-3: rgba(0,0,0,.28);
+    --sep: rgba(0,0,0,.08); --fill: rgba(0,0,0,.04); --fill-hover: rgba(0,0,0,.075);
+    --accent: #0a7aff; --red: #ff3b30; --green: #28c840; --orange: #ff9f0a;
+    --glass-bg: rgba(255,255,255,.58); --glass-hi: rgba(255,255,255,.94);
+    --glass-edge: rgba(0,0,0,.08); --glass-shadow: rgba(0,0,0,.14);
+    --glass-hover: rgba(255,255,255,.80);
+    --tab-active: rgba(255,255,255,.88);
+    --menu-bg: rgba(246,246,248,.82);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    font-size: 13px; color: var(--label); -webkit-font-smoothing: antialiased;
+  }
+  .mac.dark {
+    --win: #1d1d1f; --win-2: #262628;
+    --label: rgba(255,255,255,.92); --label-2: rgba(255,255,255,.56); --label-3: rgba(255,255,255,.28);
+    --sep: rgba(255,255,255,.08); --fill: rgba(255,255,255,.055); --fill-hover: rgba(255,255,255,.10);
+    --accent: #0a84ff; --red: #ff453a; --green: #32d74b; --orange: #ff9f0a;
+    --glass-bg: rgba(52,52,58,.54); --glass-hi: rgba(255,255,255,.22);
+    --glass-edge: rgba(255,255,255,.10); --glass-shadow: rgba(0,0,0,.46);
+    --glass-hover: rgba(78,78,86,.68);
+    --tab-active: rgba(96,96,106,.72);
+    --menu-bg: rgba(44,44,48,.84);
+  }
+  .mac svg.i { width: 15px; height: 15px; flex: none; }
+  .mac svg.i.sm { width: 12px; height: 12px; }
+  .mac svg.i.xs { width: 10px; height: 10px; }
+  .mac .num { font-variant-numeric: tabular-nums; }
+
+  .wall {
+    background:
+      radial-gradient(1000px 520px at 10% 0%, #8ec5ff 0%, transparent 60%),
+      radial-gradient(800px 600px at 100% 30%, #f7a8c8 0%, transparent 55%),
+      linear-gradient(135deg, #6aa8ff, #c18cff);
+  }
+  .mac.dark .wall {
+    background:
+      radial-gradient(1000px 520px at 10% 0%, #1f3d7a 0%, transparent 60%),
+      radial-gradient(800px 600px at 100% 30%, #5b2448 0%, transparent 55%),
+      linear-gradient(135deg, #0f1b33, #2a1840);
+  }
+  .win {
+    position: relative; background: var(--win); border-radius: 22px; overflow: hidden;
+    box-shadow: 0 0 0 .5px rgba(0,0,0,.28), 0 28px 70px rgba(0,0,0,.35);
+  }
+  .lights { position: absolute; top: 19px; left: 18px; display: flex; gap: 8px; z-index: 30; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+  .lights i:nth-child(1){background:#ff5f57}.lights i:nth-child(2){background:#febc2e}.lights i:nth-child(3){background:#28c840}
+
+  /* Liquid Glass controls */
+  .glass {
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(20px) saturate(185%);
+    backdrop-filter: blur(20px) saturate(185%);
+    box-shadow: inset 0 .5px 0 var(--glass-hi), inset 0 0 0 .5px var(--glass-edge), 0 3px 12px var(--glass-shadow);
+  }
+  .gbtn {
+    height: 32px; min-width: 32px; padding: 0 11px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    color: var(--label); cursor: pointer; user-select: none; transition: background .15s, transform .1s;
+    font-size: 13px;
+  }
+  .gbtn.circle { width: 32px; padding: 0; }
+  .gbtn.small { height: 26px; min-width: 26px; padding: 0 11px; font-size: 12px; }
+  .gbtn:hover { background: var(--glass-hover); }
+  .gbtn:active { transform: scale(.96); }
+  .gbtn.disabled { color: var(--label-3); pointer-events: none; }
+  .gbtn.prominent {
+    background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent));
+    color: #fff; font-weight: 500;
+    box-shadow: inset 0 .5px 0 rgba(255,255,255,.55), 0 3px 12px color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  .ggroup { display: inline-flex; align-items: center; border-radius: 999px; height: 32px; padding: 0 2px; }
+  .ggroup .gbtn { background: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .ggroup .gbtn:hover { background: var(--fill-hover); }
+
+  /* Upper-left Liquid Glass Tab Strip */
+  .tabbar {
+    display: inline-flex; align-items: center; gap: 3px; height: 32px; border-radius: 999px; padding: 3px;
+    max-width: 560px; overflow: hidden;
+  }
+  .vmtab {
+    height: 26px; max-width: 168px; border-radius: 999px; display: inline-flex; align-items: center; gap: 7px;
+    padding: 0 8px 0 10px; color: var(--label-2); cursor: pointer; user-select: none;
+    transition: background .14s, color .14s; white-space: nowrap; flex-shrink: 1; min-width: 72px;
+  }
+  .vmtab .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .vmtab:hover { background: var(--fill-hover); color: var(--label); }
+  .vmtab.on {
+    background: var(--tab-active); color: var(--label); font-weight: 500;
+    box-shadow: 0 1px 4px rgba(0,0,0,.10), inset 0 .5px 0 var(--glass-hi);
+  }
+  .vmtab .x {
+    width: 16px; height: 16px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+    color: var(--label-2); opacity: 0; transition: opacity .12s, background .12s;
+  }
+  .vmtab.on .x, .vmtab:hover .x { opacity: 1; }
+  .vmtab .x:hover { background: var(--fill-hover); color: var(--label); }
+
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+
+  /* Liquid Glass New Tab search bar + list surface */
+  .glass-search {
+    height: 44px; border-radius: 999px; display: flex; align-items: center; gap: 10px; padding: 0 16px;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(24px) saturate(190%);
+    backdrop-filter: blur(24px) saturate(190%);
+    box-shadow: inset 0 .5px 0 var(--glass-hi), inset 0 0 0 .5px var(--glass-edge), 0 8px 28px var(--glass-shadow);
+    transition: box-shadow .15s;
+  }
+  .glass-search:focus-within {
+    box-shadow: inset 0 .5px 0 var(--glass-hi), 0 0 0 2.5px color-mix(in srgb, var(--accent) 42%, transparent), 0 10px 30px var(--glass-shadow);
+  }
+  .glass-search input {
+    flex: 1; background: transparent; border: none; outline: none; font-size: 14px; color: var(--label);
+    font-family: inherit;
+  }
+  .glass-search input::placeholder { color: var(--label-2); }
+  .glass-list {
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(22px) saturate(185%);
+    backdrop-filter: blur(22px) saturate(185%);
+    box-shadow: inset 0 .5px 0 var(--glass-hi), inset 0 0 0 .5px var(--glass-edge), 0 8px 28px var(--glass-shadow);
+    border-radius: 16px; overflow: hidden;
+  }
+  .row { display: flex; align-items: center; gap: 12px; padding: 0 16px; min-height: 46px; position: relative; cursor: pointer; }
+  .row + .row::before { content: ""; position: absolute; top: 0; left: 34px; right: 16px; border-top: .5px solid var(--sep); }
+  .row:hover, .row.hi { background: var(--fill-hover); }
+  .row mark { background: transparent; color: var(--accent); font-weight: 600; }
+  .ibtn { width: 24px; height: 24px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--label-2); }
+  .ibtn:hover { background: var(--fill-hover); color: var(--label); }
+
+  /* Context menu */
+  .menu {
+    background: var(--menu-bg); -webkit-backdrop-filter: blur(28px) saturate(180%); backdrop-filter: blur(28px) saturate(180%);
+    border-radius: 12px; padding: 5px; box-shadow: inset 0 0 0 .5px var(--glass-edge), 0 12px 32px rgba(0,0,0,.28);
+    min-width: 210px; position: absolute; z-index: 40;
+  }
+  .mi { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 0 10px; border-radius: 7px; gap: 18px; }
+  .mi:hover { background: var(--accent); color: #fff; }
+  .mi.red { color: var(--red); }
+  .mi.red:hover { background: var(--red); color: #fff; }
+  .msep { height: .5px; background: var(--sep); margin: 5px 10px; }
+
+  /* Debian desktop */
+  .guest {
+    position: absolute; inset: 0;
+    background: radial-gradient(640px 440px at 24% 48%, #23659d 0%, transparent 65%),
+                linear-gradient(155deg, #0b2440, #1a4770 55%, #372557);
+  }
+  .guest-bar {
+    height: 24px; background: rgba(12,14,18,.72); color: rgba(255,255,255,.88);
+    font-size: 11px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px;
+  }
+  .guest-dock {
+    position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+    width: 36px; padding: 6px 0; border-radius: 12px;
+    background: rgba(15,18,24,.62); display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+  .guest-dock span { width: 22px; height: 22px; border-radius: 6px; display: block; }
+  .guest-term {
+    position: absolute; left: 66px; top: 54px; width: 380px; height: 220px;
+    border-radius: 10px; overflow: hidden; background: rgba(20,22,28,.92);
+    box-shadow: 0 12px 32px rgba(0,0,0,.45), inset 0 0 0 .5px rgba(255,255,255,.12);
+    font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 11px; color: #e2e8f0;
+  }
+  .guest-term .tb { height: 24px; background: rgba(255,255,255,.06); display: flex; align-items: center; padding: 0 10px; font-family: -apple-system, sans-serif; font-size: 11px; color: rgba(255,255,255,.7); }
+  .guest-swirl {
+    position: absolute; right: 90px; bottom: 70px; width: 140px; height: 140px;
+    border-radius: 50%; border: 12px solid rgba(215,7,81,.72); border-right-color: transparent;
+    transform: rotate(28deg); opacity: .75;
+  }
+
+  /* Inspector seg */
+  .tabs { display: inline-flex; align-items: center; gap: 2px; height: 32px; border-radius: 999px; padding: 0 3px; }
+  .tab { height: 26px; width: 38px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; color: var(--label-2); }
+  .tab.on { background: var(--fill-hover); color: var(--label); }
+
+  .pin {
+    position: absolute; width: 18px; height: 18px; border-radius: 50%; background: #ff2d55; color: #fff;
+    font: 600 10px -apple-system, sans-serif; display: flex; align-items: center; justify-content: center;
+    box-shadow: 0 0 0 2px #fff, 0 2px 6px rgba(0,0,0,.3); z-index: 50; pointer-events: none;
+  }
+  /* Standalone fallbacks outside Antigravity */
+  body { --background:#fafafa; --foreground:#1d1d1f; --muted-foreground:#6e6e73; --border:#e5e5ea; --card:#ffffff; --accent:#e8e8ed; --primary:#1d1d1f; --primary-foreground:#fff; --link:#0a7aff; --success:#248a3d; --warning:#b25000; background:var(--background); color:var(--foreground); font-family:-apple-system,BlinkMacSystemFont,sans-serif; }
+</style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-4 md:p-6">
+<div class="max-w-6xl mx-auto space-y-4">
+  <div class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-base font-semibold">Browser-Style Liquid Glass VM Tabs (No Left Sidebar)</h1>
+      <p class="text-xs text-[var(--muted-foreground)]">Interactive mockup: click tabs, click <b>+</b> to see all VMs, click any VM to open it in a tab, close tabs with <b>×</b>, or switch preset views below.</p>
+    </div>
+    <div class="flex items-center gap-2 text-xs">
+      <button id="inspBtn" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] hover:bg-[var(--accent)]">Toggle Inspector (⌥⌘I)</button>
+      <button id="themeBtn" class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] hover:bg-[var(--accent)]">◐ Dark</button>
+    </div>
+  </div>
+
+  <!-- Preset scenario buttons -->
+  <div id="presets" class="flex flex-wrap gap-2 text-xs"></div>
+
+  <!-- Interactive macOS window stage -->
+  <div id="stageWrap" class="rounded-xl overflow-hidden border border-[var(--border)]">
+    <div id="stage" class="mac wall relative" style="padding: 24px;"></div>
+  </div>
+
+  <!-- Design notes -->
+  <div class="grid gap-3 md:grid-cols-3 text-xs">
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1.5">
+      <div class="font-semibold" style="color:var(--link)">Upper-Left Liquid Glass Tabs</div>
+      <ul class="list-disc pl-4 space-y-1 text-[var(--muted-foreground)]">
+        <li><b>No left sidebar:</b> VM canvas runs 100% edge-to-edge (leftmost <code>x = 0</code>).</li>
+        <li><b>Tab max width (168pt):</b> long VM names truncate cleanly with <code>…</code> and show the full name in a tooltip; the strip scrolls horizontally if many tabs are open so <code>+</code> and right-side controls never clip.</li>
+        <li><b><code>+</code> glass circle</b> right beside the tabs opens a <b>New Tab</b> showing your VMs.</li>
+        <li><b>Closing a VM tab pauses the VM</b> (if running) so it saves state cleanly instead of running hidden in the background.</li>
+      </ul>
+    </div>
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1.5">
+      <div class="font-semibold" style="color:var(--success)">New Tab (Search Engine + Liquid Glass)</div>
+      <ul class="list-disc pl-4 space-y-1 text-[var(--muted-foreground)]">
+        <li><b>Search-engine layout:</b> centered Liquid Glass pill search bar with live <b>fuzzy search</b> (try typing <code>db</code>, <code>ak</code>, <code>vw</code>, or <code>obs</code>), highlighted matches, and <code>↑</code>/<code>↓</code> + <code>↩</code> keyboard launch.</li>
+        <li><b>No redundant title or extra + button:</b> pure centered Liquid Glass search bar, with the <b>New Virtual Machine</b> / <b>Create “…”</b> row always available directly underneath inside the results card.</li>
+        <li><b>Multiple windows:</b> <code>File ▸ New Window (⌘N)</code>, <code>File ▸ New Tab (⌘T)</code>, or right-click a tab → <b>Move Tab to New Window</b>.</li>
+      </ul>
+    </div>
+    <div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3 space-y-1.5">
+      <div class="font-semibold" style="color:var(--warning)">Right Toolbar &amp; Inspector</div>
+      <ul class="list-disc pl-4 space-y-1 text-[var(--muted-foreground)]">
+        <li>Right side of toolbar has only <b>Play/Pause · Stop…</b> (one glass group) and <b>Show Inspector (⌥⌘I)</b>.</li>
+        <li>On <b>New Tab</b>, Play/Pause/Stop and Inspector hide automatically—zero clutter.</li>
+        <li>All 4 inspector tools (Terminal, Backups, Updates, Settings) stay unchanged.</li>
+        <li>No glass-on-glass: inside the Liquid Glass VM list, badges and <code>⋯</code> actions stay plain/borderless.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<script>
+const P = {
+  play:'<path d="M8 5.5v13l11-6.5z" fill="currentColor" stroke="none"/>',
+  pause:'<rect x="6.5" y="5" width="3.6" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.9" y="5" width="3.6" height="14" rx="1" fill="currentColor" stroke="none"/>',
+  stop:'<rect x="6" y="6" width="12" height="12" rx="2.2" fill="currentColor" stroke="none"/>',
+  sideR:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M15 5v14"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  x:'<path d="M7 7l10 10M17 7L7 17"/>',
+  terminal:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 10l3 2-3 2M12.5 15h4.5"/>',
+  archive:'<rect x="3" y="5" width="18" height="4" rx="1.2"/><path d="M5 9v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>',
+  updates:'<path d="M19.5 12a7.5 7.5 0 0 1-13.3 4.8M4.5 12a7.5 7.5 0 0 1 13.3-4.8"/><path d="M18 3.5V7.5h-4M6 20.5v-4h4"/>',
+  gear:'<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  ellipsis:'<circle cx="6" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="18" cy="12" r="1.4" fill="currentColor"/>',
+  search:'<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/>',
+};
+const I = (n, c='') => `<svg class="i ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
+const gb = (inner, cls='', title='', attrs='') => `<span ${attrs} class="glass gbtn ${cls}" title="${title}">${inner}</span>`;
+const gbp = (label, cls='', attrs='') => `<span ${attrs} class="gbtn prominent ${cls}">${label}</span>`;
+const group = (items) => `<span class="glass ggroup">${items.map(([ic,t,dis]) => `<span class="gbtn circle ${dis?'disabled':''}" title="${t}">${I(ic)}</span>`).join('')}</span>`;
+
+const VMS = [
+  { id:'debian', name:'Debian Dev', state:'running', sub:'Running, 192.168.64.3', color:'var(--green)' },
+  { id:'k8s', name:'Production Kubernetes Cluster Arm64', state:'running', sub:'Running, 192.168.64.9', color:'var(--green)' },
+  { id:'anki', name:'Anki', state:'paused', sub:'Paused', color:'var(--orange)' },
+  { id:'obsidian', name:'Obsidian', state:'stopped', sub:'Stopped', color:'var(--label-3)' },
+  { id:'vault', name:'Vaultwarden', state:'stopped', sub:'Stopped', color:'var(--label-3)' },
+];
+
+let tabs = ['debian', 'k8s', '__new__'];
+let active = '__new__';
+let showInsp = false;
+let dark = false;
+let preset = 'picker'; // start on New Tab so user sees the search engine immediately
+let query = '';
+let hiIdx = 0;
+
+function fuzzyMatch(text, q) {
+  if (!q) return { ok: true, score: 0, html: text };
+  const t = text.toLowerCase(), ql = q.toLowerCase();
+  let ti = 0, qi = 0, score = 0, prev = -2, out = '';
+  for (; ti < text.length; ti++) {
+    if (qi < ql.length && t[ti] === ql[qi]) {
+      score += (ti === prev + 1 ? 10 : 1) + (ti === 0 || text[ti-1] === ' ' ? 5 : 0);
+      prev = ti;
+      out += `<mark>${text[ti]}</mark>`;
+      qi++;
+    } else {
+      out += text[ti];
+    }
+  }
+  return qi === ql.length ? { ok: true, score, html: out } : { ok: false, score: -1, html: text };
+}
+
+const PRESETS = [
+  { id:'vm', label:'1 · VM Tab (Full-Width)' },
+  { id:'picker', label:'2 · New Tab (Liquid Glass)' },
+  { id:'tabmenu', label:'3 · Right-Click Tab (Move to New Window)' },
+  { id:'multiwin', label:'4 · Multiple Windows (Chrome-Style)' },
+];
+
+function vmDesktop(vm) {
+  if (vm.state === 'stopped') {
+    return `<div style="position:absolute;inset:0;background:#000;display:flex;align-items:center;justify-content:center">
+      <span class="glass gbtn circle" style="width:56px;height:56px;color:#fff;background:rgba(255,255,255,.16);box-shadow:inset 0 .5px 0 rgba(255,255,255,.35),0 6px 20px rgba(0,0,0,.45)">${I('play')}</span>
+    </div>`;
+  }
+  const dim = vm.state === 'paused';
+  return `<div class="guest" style="${dim?'filter:saturate(.4) brightness(.55)':''}">
+    <div class="guest-bar"><span style="font-weight:600">Activities</span><span>Sat 19:52</span><span>⏻</span></div>
+    <div class="guest-dock"><span style="background:#3584e4"></span><span style="background:#e01b24"></span><span style="background:#33d17a"></span><span style="background:#f6d32d"></span></div>
+    <div class="guest-term">
+      <div class="tb"><span>debian@${vm.id}: ~</span></div>
+      <div style="padding:10px 12px;line-height:1.55">
+        <span style="color:#4ade80">debian@${vm.id}</span>:<span style="color:#60a5fa">~</span>$ uname -a<br>
+        Linux ${vm.id} 6.12.0-arm64 #1 SMP Debian<br>
+        <span style="color:#4ade80">debian@${vm.id}</span>:<span style="color:#60a5fa">~</span>$ ▍
+      </div>
+    </div>
+    <div class="guest-swirl"></div>
+  </div>${dim ? `<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center"><span class="glass gbtn circle" style="width:56px;height:56px;color:#fff;background:rgba(255,255,255,.16);box-shadow:inset 0 .5px 0 rgba(255,255,255,.35),0 6px 20px rgba(0,0,0,.45)">${I('play')}</span></div>` : ''}`;
+}
+
+function allVMsBody(openTabs, otherWinIds=[], interactive=true) {
+  const q = interactive ? query.trim() : '';
+  const matched = VMS
+    .map(v => ({ v, m: fuzzyMatch(v.name, q) }))
+    .filter(x => x.m.ok)
+    .sort((a, b) => b.m.score - a.m.score);
+  if (hiIdx >= matched.length) hiIdx = 0;
+
+  return `<div style="position:absolute;inset:0;display:flex;justify-content:center;align-items:flex-start;padding:74px 28px 32px;overflow:auto;
+    background:radial-gradient(640px 360px at 50% 0%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 72%)">
+    <div style="width:100%;max-width:480px;display:flex;flex-direction:column;gap:14px">
+      <!-- Pure Centered Liquid Glass Search Engine Bar -->
+      <div class="glass-search">
+        <span style="color:var(--label-2);display:flex">${I('search')}</span>
+        <input ${interactive?'id="vmSearch"':''} type="text" value="${q.replace(/"/g,'&quot;')}" placeholder="Search" autocomplete="off" />
+        ${q ? `<span ${interactive?'id="clearSearch"':''} class="ibtn" title="Clear">${I('x','xs')}</span>` : ''}
+      </div>
+
+      <!-- Fuzzy Results + Always-Present Create Action in Liquid Glass Card -->
+      <div class="glass-list">
+        ${matched.map(({v, m}, idx) => {
+          const isOpen = openTabs.includes(v.id);
+          const inOther = otherWinIds.includes(v.id);
+          const badge = isOpen ? `<span style="font-size:11.5px;color:var(--label-2)">Open</span>`
+            : inOther ? `<span style="font-size:11.5px;color:var(--label-2)">Other Window</span>` : '';
+          const isHi = interactive && q && idx === hiIdx;
+          return `<div class="row ${isHi?'hi':''}" data-openvm="${v.id}">
+            <span class="dot" style="background:${v.color}"></span>
+            <div style="flex:1;min-width:0">
+              <div style="font-weight:500">${m.html}</div>
+              <div class="num" style="font-size:11.5px;color:var(--label-2)">${v.sub}</div>
+            </div>
+            ${badge}
+            <span class="ibtn" title="Rename / Delete / Open in New Window">${I('ellipsis','sm')}</span>
+          </div>`;
+        }).join('')}
+        <div class="row ${interactive && q && !matched.length ? 'hi' : ''}" data-createvm="1">
+          <span style="color:var(--accent);display:flex;width:14px;justify-content:center">${I('plus','sm')}</span>
+          <div style="flex:1;font-weight:500;color:var(--accent)">${q ? `Create “${q}”` : 'New Virtual Machine'}</div>
+          ${q && !matched.length ? `<span style="font-size:11.5px;color:var(--label-2)">↩</span>` : ''}
+        </div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function inspectorPane(iw, H) {
+  return `<div style="position:absolute;right:0;top:0;bottom:0;width:${iw}px;border-left:.5px solid var(--sep);background:var(--win)">
+    <div style="height:52px;display:flex;align-items:center;gap:6px;padding:0 10px">
+      <span class="glass tabs">
+        <span class="tab">${I('terminal')}</span>
+        <span class="tab">${I('archive')}</span>
+        <span class="tab">${I('updates')}</span>
+        <span class="tab on">${I('gear')}</span>
+      </span>
+      <span style="flex:1"></span>
+      ${gb(I('sideR'),'circle','Hide Inspector  ⌥⌘I','id="hideInspBtn"')}
+    </div>
+    <div style="padding:12px 16px;color:var(--label-2);font-size:12px">
+      <div class="sec" style="padding:12px">Settings / Backups / Updates / Terminal — same 4-icon inspector as approved.</div>
+    </div>
+  </div>`;
+}
+
+function renderWindow({W, H, winTabs, activeTab, insp, tabMenu=false, otherWinIds=[], interactive=true, offsetStyle=''}) {
+  const iw = (insp && activeTab !== '__new__') ? 320 : 0;
+  const activeVM = VMS.find(v => v.id === activeTab);
+  const tabHtml = winTabs.map(id => {
+    const isNew = id === '__new__';
+    const vm = VMS.find(v => v.id === id);
+    const on = id === activeTab;
+    return `<span class="vmtab ${on?'on':''}" title="${isNew ? 'New Tab' : vm.name}" ${interactive?`data-tab="${id}"`:''}>
+      ${isNew ? I('plus','sm') : `<span class="dot" style="background:${vm.color}"></span>`}
+      <span class="lbl">${isNew ? 'New Tab' : vm.name}</span>
+      <span class="x" ${interactive?`data-close="${id}"`:''} title="Close Tab  ⌘W">${I('x','xs')}</span>
+    </span>`;
+  }).join('');
+
+  return `<div class="win" style="width:${W}px;height:${H}px;${offsetStyle}">
+    <div class="lights"><i></i><i></i><i></i></div>
+    <!-- Top bar: traffic lights -> Liquid Glass tabs + (+) ... right: Play/Pause, Stop, Inspector -->
+    <div style="position:absolute;left:78px;right:${iw}px;top:0;height:52px;display:flex;align-items:center;gap:8px;padding:0 12px 0 4px;z-index:20">
+      <span class="glass tabbar">${tabHtml}</span>
+      ${gb(I('plus','sm'),'circle','New Tab  ⌘T', interactive?'id="addTabBtn"':'')}
+      <span style="flex:1"></span>
+      ${activeVM ? `
+        ${group([[activeVM.state==='running'?'pause':'play', activeVM.state==='running'?'Pause':'Start'],['stop','Stop…', activeVM.state==='stopped']])}
+        ${!insp ? gb(I('sideR'),'circle','Show Inspector  ⌥⌘I', interactive?'id="showInspBtn"':'') : ''}
+      ` : ''}
+    </div>
+    <!-- Main body: 100% full width from x=0 to inspector -->
+    <div style="position:absolute;left:0;right:${iw}px;top:52px;bottom:0;overflow:hidden">
+      ${activeVM ? vmDesktop(activeVM) : allVMsBody(winTabs, otherWinIds, interactive)}
+    </div>
+    ${iw ? inspectorPane(iw, H) : ''}
+    ${tabMenu ? `<div class="menu" style="left:160px;top:46px">
+      <div class="mi"><span>Move Tab to New Window</span></div>
+      <div class="msep"></div>
+      <div class="mi"><span>Close Tab</span><span style="color:var(--label-2);font-size:12px">⌘W</span></div>
+      <div class="mi"><span>Close Other Tabs</span></div>
+    </div>` : ''}
+  </div>`;
+}
+
+function render() {
+  document.getElementById('presets').innerHTML = PRESETS.map(p =>
+    `<button data-p="${p.id}" class="px-3 py-1.5 rounded-full border border-[var(--border)] ${p.id===preset ? 'bg-[var(--primary)] text-[var(--primary-foreground)] font-medium' : 'hover:bg-[var(--accent)]'}">${p.label}</button>`
+  ).join('');
+  document.querySelectorAll('#presets button').forEach(b => b.onclick = () => {
+    preset = b.dataset.p;
+    if (preset === 'vm') { tabs = ['debian','anki']; active = 'debian'; }
+    if (preset === 'picker') { tabs = ['debian','anki','__new__']; active = '__new__'; }
+    if (preset === 'tabmenu') { tabs = ['debian','anki']; active = 'anki'; }
+    render();
+  });
+
+  const stage = document.getElementById('stage');
+  let W = 1040, H = 600;
+  if (preset === 'multiwin') {
+    W = 1080; H = 600;
+    stage.innerHTML = `<div style="position:relative;width:${W}px;height:${H}px">
+      ${renderWindow({W:640, H:440, winTabs:['obsidian','__new__'], activeTab:'__new__', insp:false, otherWinIds:['debian','anki'], interactive:false, offsetStyle:'position:absolute;right:0;top:14px;opacity:.96'})}
+      ${renderWindow({W:680, H:470, winTabs:['debian','anki'], activeTab:'debian', insp:false, interactive:false, offsetStyle:'position:absolute;left:0;bottom:0;z-index:5'})}
+    </div>`;
+  } else {
+    stage.innerHTML = `<div style="position:relative;width:${W}px;height:${H}px">
+      ${renderWindow({W, H, winTabs:tabs, activeTab:active, insp:showInsp, tabMenu:preset==='tabmenu'})}
+      <div class="pin" style="left:82px;top:6px">1</div>
+      <div class="pin" style="left:${active==='__new__' ? 350 : 280}px;top:6px">2</div>
+    </div>`;
+  }
+  stage.classList.toggle('dark', dark);
+
+  // Wire live interactions
+  stage.querySelectorAll('[data-tab]').forEach(el => el.onclick = (e) => {
+    if (e.target.closest('[data-close]')) return;
+    active = el.dataset.tab;
+    preset = active === '__new__' ? 'picker' : 'vm';
+    render();
+  });
+  stage.querySelectorAll('[data-close]').forEach(el => el.onclick = (e) => {
+    e.stopPropagation();
+    const id = el.dataset.close;
+    const vm = VMS.find(v => v.id === id);
+    if (vm && vm.state === 'running') { vm.state = 'paused'; vm.sub = 'Paused'; vm.color = 'var(--orange)'; }
+    const idx = tabs.indexOf(id);
+    tabs = tabs.filter(t => t !== id);
+    if (tabs.length === 0) { tabs = ['__new__']; active = '__new__'; }
+    else if (active === id) { active = tabs[Math.min(idx, tabs.length - 1)]; }
+    preset = active === '__new__' ? 'picker' : 'vm';
+    render();
+  });
+  const addBtn = stage.querySelector('#addTabBtn');
+  if (addBtn) addBtn.onclick = () => {
+    if (!tabs.includes('__new__')) tabs.push('__new__');
+    active = '__new__';
+    preset = 'picker';
+    render();
+  };
+  stage.querySelectorAll('[data-openvm]').forEach(el => el.onclick = () => {
+    const id = el.dataset.openvm;
+    if (tabs.includes(id)) {
+      tabs = tabs.filter(t => t !== '__new__');
+      active = id;
+    } else {
+      const i = tabs.indexOf('__new__');
+      if (i >= 0) tabs[i] = id; else tabs.push(id);
+      active = id;
+    }
+    preset = 'vm';
+    render();
+  });
+  const showBtn = stage.querySelector('#showInspBtn');
+  if (showBtn) showBtn.onclick = () => { showInsp = true; render(); };
+  const hideBtn = stage.querySelector('#hideInspBtn');
+  if (hideBtn) hideBtn.onclick = () => { showInsp = false; render(); };
+
+  const searchEl = stage.querySelector('#vmSearch');
+  if (searchEl) {
+    searchEl.oninput = (e) => {
+      query = e.target.value; hiIdx = 0;
+      const pos = e.target.selectionStart;
+      render();
+      const next = document.getElementById('vmSearch');
+      if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+    };
+    searchEl.onkeydown = (e) => {
+      const matched = VMS.map(v => ({ v, m: fuzzyMatch(v.name, query.trim()) })).filter(x => x.m.ok).sort((a,b) => b.m.score - a.m.score);
+      if (e.key === 'ArrowDown' && matched.length) { e.preventDefault(); hiIdx = (hiIdx + 1) % matched.length; render(); document.getElementById('vmSearch')?.focus(); }
+      else if (e.key === 'ArrowUp' && matched.length) { e.preventDefault(); hiIdx = (hiIdx - 1 + matched.length) % matched.length; render(); document.getElementById('vmSearch')?.focus(); }
+      else if (e.key === 'Enter' && matched.length) {
+        e.preventDefault();
+        const id = matched[hiIdx].v.id;
+        query = '';
+        if (tabs.includes(id)) { tabs = tabs.filter(t => t !== '__new__'); active = id; }
+        else { const i = tabs.indexOf('__new__'); if (i >= 0) tabs[i] = id; else tabs.push(id); active = id; }
+        preset = 'vm'; render();
+      } else if (e.key === 'Escape' && query) { query = ''; hiIdx = 0; render(); document.getElementById('vmSearch')?.focus(); }
+    };
+  }
+  const clearEl = stage.querySelector('#clearSearch');
+  if (clearEl) clearEl.onclick = () => { query = ''; hiIdx = 0; render(); document.getElementById('vmSearch')?.focus(); };
+
+  fit(W, H);
+}
+
+function fit(W, H) {
+  const wrap = document.getElementById('stageWrap');
+  const stage = document.getElementById('stage');
+  const inner = stage.firstElementChild;
+  if (!inner) return;
+  const scale = Math.min(1, (wrap.clientWidth - 48) / W);
+  inner.style.transform = `scale(${scale})`;
+  inner.style.transformOrigin = 'top left';
+  stage.style.height = (H * scale + 48) + 'px';
+}
+
+document.getElementById('inspBtn').onclick = () => { showInsp = !showInsp; render(); };
+document.getElementById('themeBtn').onclick = () => { dark = !dark; document.getElementById('themeBtn').textContent = dark ? '◑ Light' : '◐ Dark'; render(); };
+new ResizeObserver(() => render()).observe(document.getElementById('stageWrap'));
+render();
+</script>
+</body>
+</html>

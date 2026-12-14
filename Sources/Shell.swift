@@ -2,6 +2,7 @@ import SwiftUI
 import Combine
 import AppKit
 import Darwin
+import Virtualization
 
 // MARK: - Rust-Backed VT100 / ANSI Terminal Screen Buffer
 
@@ -43,7 +44,7 @@ struct GridPos: Equatable, Comparable {
 
 /// Thin Swift wrapper over the Rust VT100 / xterm-256color / TrueColor engine (`src/vt.rs`).
 final class TerminalBuffer {
-    private let handle: UInt64
+    private let handle: OpaquePointer?
     var onReply: ((String) -> Void)?
 
     init(cols: Int = 100, rows: Int = 28) {
@@ -66,8 +67,8 @@ final class TerminalBuffer {
     var applicationCursorKeys: Bool { rawState.flags & 2 != 0 }
     var bracketedPaste: Bool { rawState.flags & 4 != 0 }
     var inAltScreen: Bool { rawState.flags & 8 != 0 }
-    var windowTitle: String { RustBridge.unpackOutput(vmm_vt_window_title(handle)) }
-    var shellName: String { RustBridge.unpackOutput(vmm_vt_shell_name(handle)) }
+    var windowTitle: String { RustBridge.unpack(vmm_vt_window_title(handle)) }
+    var shellName: String { RustBridge.unpack(vmm_vt_shell_name(handle)) }
     var renderRevision: UInt64 { rawState.revision }
 
     var grid: [[TermCell]] {
@@ -82,31 +83,21 @@ final class TerminalBuffer {
 
     func copyRawLine(at absoluteIndex: Int, into buffer: inout [vmm_vt_cell_t]) -> Int {
         guard absoluteIndex >= 0 else { return 0 }
-        var startCol = 0
-        var written = 0
-        while true {
-            var chunk = vmm_vt_line_chunk(handle, absoluteIndex, startCol)
-            let total = Int(chunk.total_cols)
-            if startCol == 0 {
-                guard total > 0 else { return 0 }
-                if buffer.count < total {
-                    buffer = Array(repeating: vmm_vt_cell_t(), count: total)
-                }
-            }
-            let count = min(Int(chunk.len), 64, max(0, buffer.count - written))
-            guard count > 0 else { break }
-            withUnsafeBytes(of: &chunk.cells) { src in
-                buffer.withUnsafeMutableBufferPointer { dst in
-                    guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
-                    UnsafeMutableRawPointer(dstBase.advanced(by: written))
-                        .copyMemory(from: srcBase, byteCount: count * MemoryLayout<vmm_vt_cell_t>.stride)
-                }
-            }
-            written += count
-            startCol += count
-            if startCol >= total { break }
+        if buffer.isEmpty {
+            let needed = vmm_vt_copy_line(handle, absoluteIndex, nil, 0)
+            guard needed > 0 else { return 0 }
+            buffer = Array(repeating: vmm_vt_cell_t(), count: needed)
         }
-        return written
+        var total = buffer.withUnsafeMutableBufferPointer { dst in
+            vmm_vt_copy_line(handle, absoluteIndex, dst.baseAddress, dst.count)
+        }
+        if total > buffer.count {
+            buffer = Array(repeating: vmm_vt_cell_t(), count: total)
+            total = buffer.withUnsafeMutableBufferPointer { dst in
+                vmm_vt_copy_line(handle, absoluteIndex, dst.baseAddress, dst.count)
+            }
+        }
+        return min(total, buffer.count)
     }
 
     func grapheme(at absoluteIndex: Int, col: Int, raw: vmm_vt_cell_t) -> Character {
@@ -149,11 +140,11 @@ final class TerminalBuffer {
     }
 
     func plainText() -> String {
-        RustBridge.unpackOutput(vmm_vt_plain_text(handle))
+        RustBridge.unpack(vmm_vt_plain_text(handle))
     }
 
     func text(from start: GridPos, to end: GridPos) -> String {
-        RustBridge.unpackOutput(vmm_vt_text_range(handle, start.line, start.col, end.line, end.col))
+        RustBridge.unpack(vmm_vt_text_range(handle, start.line, start.col, end.line, end.col))
     }
 
     func clearScrollbackAndScreen() { vmm_vt_clear(handle) }
@@ -166,7 +157,8 @@ final class TerminalBuffer {
 
     func feed(_ text: String) {
         guard !text.isEmpty else { return }
-        let (_, replies) = RustBridge.unpackOptionalOutput(vmm_vt_feed(handle, RustBridge.packInput(text)))
+        let raw = RustBridge.withBytes(text) { ptr, len in vmm_vt_feed(handle, ptr, len) }
+        let (_, replies) = RustBridge.unpackOptional(raw)
         if let replies, let onReply {
             for reply in replies.split(separator: "\u{1f}", omittingEmptySubsequences: false) {
                 onReply(String(reply))
@@ -175,7 +167,8 @@ final class TerminalBuffer {
     }
 
     func formatPaste(_ text: String) -> String {
-        RustBridge.unpackOutput(vmm_vt_format_paste(handle, RustBridge.packInput(text)))
+        let raw = RustBridge.withBytes(text) { ptr, len in vmm_vt_format_paste(handle, ptr, len) }
+        return RustBridge.unpack(raw)
     }
 
     func encodeKey(event: NSEvent) -> String {
@@ -190,12 +183,127 @@ final class TerminalBuffer {
     }
 }
 
-// MARK: - Persistent Per-Machine SSH Shell Session
+// MARK: - Direct VirtIO Vsock Shell Channel (AsyncStream-Driven, Zero Locks)
+
+private final class VsockShellChannel {
+    private let fd: Int32
+    private let outbox: AsyncStream<Data>.Continuation
+
+    init(connection: VZVirtioSocketConnection) {
+        let fd = connection.fileDescriptor
+        self.fd = fd
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+        self.outbox = continuation
+
+        Task.detached(priority: .userInitiated) {
+            for await frame in stream {
+                if !Self.writeAll(fd: fd, frame) { break }
+            }
+            var bye: UInt8 = 0x02
+            _ = Darwin.write(fd, &bye, 1)
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            await MainActor.run {
+                connection.close()
+            }
+        }
+    }
+
+    func startReading(onData: @escaping (String) -> Void, onEOF: @escaping () -> Void) {
+        let fd = self.fd
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buf = [UInt8](repeating: 0, count: 8192)
+            var pending = Data()
+            while true {
+                let n = Darwin.read(fd, &buf, buf.count)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    break
+                }
+                pending.append(contentsOf: buf[0..<n])
+                let (decoded, remainder) = Self.decodeUTF8Prefix(pending)
+                pending = remainder
+                if !decoded.isEmpty {
+                    DispatchQueue.main.async { onData(decoded) }
+                }
+            }
+            if !pending.isEmpty {
+                let tail = String(decoding: pending, as: UTF8.self)
+                DispatchQueue.main.async { onData(tail) }
+            }
+            DispatchQueue.main.async { onEOF() }
+        }
+    }
+
+    func sendInput(_ data: Data) {
+        guard !data.isEmpty else { return }
+        var frame = Data(capacity: 5 + data.count)
+        frame.append(0x00)
+        var lenBE = UInt32(data.count).bigEndian
+        withUnsafeBytes(of: &lenBE) { frame.append(contentsOf: $0) }
+        frame.append(data)
+        outbox.yield(frame)
+    }
+
+    func sendResize(cols: Int, rows: Int) {
+        var frame = Data(capacity: 5)
+        frame.append(0x01)
+        var colsBE = UInt16(clamping: max(10, cols)).bigEndian
+        var rowsBE = UInt16(clamping: max(2, rows)).bigEndian
+        withUnsafeBytes(of: &colsBE) { frame.append(contentsOf: $0) }
+        withUnsafeBytes(of: &rowsBE) { frame.append(contentsOf: $0) }
+        outbox.yield(frame)
+    }
+
+    func close() {
+        outbox.finish()
+    }
+
+    private static func writeAll(fd: Int32, _ frame: Data) -> Bool {
+        frame.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            var offset = 0
+            while offset < frame.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), frame.count - offset)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                offset += n
+            }
+            return true
+        }
+    }
+
+    private static func decodeUTF8Prefix(_ data: Data) -> (String, Data) {
+        if let str = String(data: data, encoding: .utf8) {
+            return (str, Data())
+        }
+        let maxTrim = min(3, data.count)
+        for trim in 1...maxTrim {
+            let prefix = data.prefix(data.count - trim)
+            if let str = String(data: prefix, encoding: .utf8) {
+                return (str, Data(data.suffix(trim)))
+            }
+        }
+        return (String(decoding: data, as: UTF8.self), Data())
+    }
+}
+
+// MARK: - Persistent Per-Machine Shell Session (VirtIO Vsock Direct + SSH Fallback)
 
 final class ShellSession: ObservableObject {
+    enum Transport: Equatable {
+        case ssh
+        case vsock
+    }
+
     @Published private(set) var connected = false
     @Published private(set) var connecting = false
     @Published private(set) var exitedRemotely = false
+    @Published private(set) var transport: Transport = .ssh
     @Published private(set) var ip: String?
     @Published private(set) var sshReady = false
     @Published private(set) var remoteTitle = ""
@@ -206,12 +314,9 @@ final class ShellSession: ObservableObject {
     let terminal = TerminalBuffer(cols: 100, rows: 28)
 
     private var diskPath: String
-    private var process: Process?
-    private var stdinHandle: FileHandle?
-    private var stdoutHandle: FileHandle?
-    private var readerTask: Task<Void, Never>?
-    private var streamContinuation: AsyncStream<Data>.Continuation?
-    private var lineBuffer = Data()
+    private var shellHandle: OpaquePointer?
+    private var vsockChannel: VsockShellChannel?
+    private var callbackID: UInt64 = 0
     private var sessionEpoch = 0
     private enum GuestLifecycleNotice { case none, paused, stopped }
     private var ipProbeInFlight = false
@@ -222,20 +327,19 @@ final class ShellSession: ObservableObject {
         self.diskPath = disk
         self.terminal.onReply = { [weak self] reply in
             guard let self, self.connected else { return }
-            self.sendJSON(["op": "input", "data": reply])
+            self.writeRawInput(reply)
         }
     }
 
     deinit {
-        stdoutHandle?.readabilityHandler = nil
-        Self.terminateProcess(process)
-    }
-
-    private static func terminateProcess(_ proc: Process?) {
-        guard let proc, proc.isRunning else { return }
-        let pid = proc.processIdentifier
-        if pid > 0 { _ = Darwin.kill(-pid, SIGTERM) }
-        if proc.isRunning { proc.terminate() }
+        let cb = callbackID
+        let handle = shellHandle
+        let vsock = vsockChannel
+        RustBridge.unregisterCallback(cb)
+        vsock?.close()
+        if let handle {
+            vmm_shell_free(handle)
+        }
     }
 
     var cols: Int { terminal.cols }
@@ -256,7 +360,8 @@ final class ShellSession: ObservableObject {
         }
         if sshReady != ready { sshReady = ready }
         if ready, error != nil { error = nil }
-        if autoConnect, ready, !connected, !connecting, !exitedRemotely, error == nil {
+        let canAutoConnect = ready || GuestVsockRegistry.socketDevice(for: disk) != nil
+        if autoConnect, canAutoConnect, !connected, !connecting, !exitedRemotely, error == nil {
             connect(disk: disk, ip: normalizedIP ?? ip)
         }
     }
@@ -282,81 +387,113 @@ final class ShellSession: ObservableObject {
         diskPath = targetDisk
         disconnect(resetExitFlag: true)
 
-        guard let worker = WorkerPath.url() else {
-            error = "The worker is not built. Run cargo build --release, then try again."
-            return
-        }
-
         sessionEpoch += 1
         let epoch = sessionEpoch
         connecting = true
         connected = false
         exitedRemotely = false
         error = nil
-        lineBuffer.removeAll(keepingCapacity: true)
         let activeIP = knownIP ?? ip
         if let activeIP, !activeIP.isEmpty { ip = activeIP }
 
         let initialSize = (terminal.cols, terminal.rows)
         lastSentSize = initialSize
 
-        let proc = Process()
-        proc.executableURL = worker
-        var args = ["shell", "--disk", targetDisk, "--cols", "\(initialSize.0)", "--rows", "\(initialSize.1)"]
-        if let activeIP, !activeIP.isEmpty { args.append(contentsOf: ["--ip", activeIP]) }
-        proc.arguments = args
-
-        let inPipe = Pipe()
-        let outPipe = Pipe()
-        _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
-
-        let (stream, continuation) = AsyncStream<Data>.makeStream()
-        streamContinuation = continuation
-
-        let outHandle = outPipe.fileHandleForReading
-        outHandle.readabilityHandler = { handle in
-            let chunk = handle.availableData
-            if chunk.isEmpty {
-                handle.readabilityHandler = nil
-                continuation.finish()
-            } else {
-                continuation.yield(chunk)
+        if let socketDevice = GuestVsockRegistry.socketDevice(for: targetDisk) {
+            socketDevice.connect(toPort: GuestVsockRegistry.shellPort) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self, self.sessionEpoch == epoch else {
+                        if case .success(let conn) = result { conn.close() }
+                        return
+                    }
+                    switch result {
+                    case .success(let conn):
+                        self.attachVsockConnection(conn, epoch: epoch, initialSize: initialSize)
+                    case .failure:
+                        // Guest vsock shell daemon not installed/ready yet; fall back seamlessly to SSH.
+                        self.connectSSH(targetDisk: targetDisk, activeIP: activeIP, epoch: epoch, initialSize: initialSize)
+                    }
+                }
             }
+            return
         }
 
-        proc.terminationHandler = { _ in
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.35) {
-                outHandle.readabilityHandler = nil
-                let rest = (try? outHandle.readToEnd()) ?? Data()
-                if !rest.isEmpty { continuation.yield(rest) }
-                continuation.finish()
-            }
-        }
+        connectSSH(targetDisk: targetDisk, activeIP: activeIP, epoch: epoch, initialSize: initialSize)
+    }
 
-        readerTask = Task { @MainActor [weak self] in
-            for await chunk in stream {
+    private func attachVsockConnection(
+        _ conn: VZVirtioSocketConnection,
+        epoch: Int,
+        initialSize: (Int, Int)
+    ) {
+        let channel = VsockShellChannel(connection: conn)
+        vsockChannel = channel
+        transport = .vsock
+        connecting = false
+        connected = true
+        exitedRemotely = false
+        error = nil
+        noteRunningIfNeeded()
+        terminal.prepareForNewSession()
+        revision = terminal.renderRevision
+        channel.sendResize(cols: initialSize.0, rows: initialSize.1)
+        lastSentSize = initialSize
+
+        channel.startReading(
+            onData: { [weak self] chunk in
                 guard let self, self.sessionEpoch == epoch else { return }
-                self.consume(chunk)
+                self.terminal.feed(chunk)
+                self.revision = self.terminal.renderRevision
+                let title = self.terminal.windowTitle
+                if !title.isEmpty, self.remoteTitle != title {
+                    self.remoteTitle = title
+                }
+                let announced = self.terminal.shellName
+                // Older guest daemons don't announce the shell; they always exec the debian user's
+                // login shell, which the Debian installer sets to bash.
+                let name = announced.isEmpty ? "bash" : announced
+                if self.shellName != name {
+                    self.shellName = name
+                }
+            },
+            onEOF: { [weak self] in
+                guard let self, self.sessionEpoch == epoch else { return }
+                self.vsockChannel?.close()
+                self.vsockChannel = nil
+                self.connecting = false
+                self.connected = false
+                self.shellName = ""
+                self.exitedRemotely = true
             }
-            guard let self, self.sessionEpoch == epoch else { return }
-            self.flushLineBuffer()
-            self.handleExit()
-        }
+        )
+    }
 
-        do {
-            try proc.run()
-            process = proc
-            stdinHandle = inPipe.fileHandleForWriting
-            stdoutHandle = outHandle
-        } catch {
-            outHandle.readabilityHandler = nil
-            continuation.finish()
-            connecting = false
-            self.error = "Could not start shell: \(error.localizedDescription)"
+    private func connectSSH(
+        targetDisk: String,
+        activeIP: String?,
+        epoch: Int,
+        initialSize: (Int, Int)
+    ) {
+        transport = .ssh
+        let cb = RustBridge.registerCallback { [weak self] in
+            self?.drainEvents(epoch: epoch)
         }
+        callbackID = cb
+        shellHandle = RustBridge.withBytes(targetDisk) { dPtr, dLen in
+            RustBridge.withBytes(activeIP ?? "") { iPtr, iLen in
+                vmm_shell_connect(
+                    dPtr,
+                    dLen,
+                    iPtr,
+                    iLen,
+                    UInt16(clamping: max(10, initialSize.0)),
+                    UInt16(clamping: max(2, initialSize.1)),
+                    RustBridge.cNotifyThunk,
+                    cb
+                )
+            }
+        }
+        drainEvents(epoch: epoch)
     }
 
     func sendInput(_ data: String) {
@@ -366,12 +503,12 @@ final class ShellSession: ObservableObject {
             return
         }
         guard connected else { return }
-        sendJSON(["op": "input", "data": data])
+        writeRawInput(data)
     }
 
     func sendPaste(_ text: String) {
         guard !text.isEmpty, connected else { return }
-        sendJSON(["op": "input", "data": terminal.formatPaste(text)])
+        writeRawInput(terminal.formatPaste(text))
     }
 
     func resize(cols: Int, rows: Int) {
@@ -383,19 +520,30 @@ final class ShellSession: ObservableObject {
             revision = terminal.renderRevision
         }
         guard connected || connecting, lastSentSize != (c, r) else { return }
+        if let vsock = vsockChannel {
+            lastSentSize = (c, r)
+            vsock.sendResize(cols: c, rows: r)
+            return
+        }
+        guard let handle = shellHandle else { return }
         lastSentSize = (c, r)
-        sendJSON(["op": "resize", "cols": c, "rows": r])
+        vmm_shell_resize(handle, UInt16(clamping: c), UInt16(clamping: r))
     }
 
     func sendCtrlC() {
         guard connected else { return }
-        sendJSON(["op": "ctrl_c"])
+        if let vsock = vsockChannel {
+            vsock.sendInput(Data([0x03]))
+            return
+        }
+        guard let handle = shellHandle else { return }
+        vmm_shell_ctrl_c(handle)
     }
 
     func clearScrollback() {
         terminal.clearScrollbackAndScreen()
         revision = terminal.renderRevision
-        if connected { sendJSON(["op": "input", "data": "\u{0c}"]) }
+        if connected { writeRawInput("\u{0c}") }
     }
 
     func stopForGuestHalt(paused: Bool = false) {
@@ -435,39 +583,59 @@ final class ShellSession: ObservableObject {
 
     func disconnect(resetExitFlag: Bool = true) {
         sessionEpoch += 1
-        sendJSON(["op": "close"])
-        stdoutHandle?.readabilityHandler = nil
-        _ = try? stdinHandle?.close()
-        _ = try? stdoutHandle?.close()
-        stdinHandle = nil
-        stdoutHandle = nil
-        streamContinuation?.finish()
-        streamContinuation = nil
-        readerTask?.cancel()
-        readerTask = nil
-        Self.terminateProcess(process)
-        process = nil
+        let cb = callbackID
+        let handle = shellHandle
+        let vsock = vsockChannel
+        callbackID = 0
+        shellHandle = nil
+        vsockChannel = nil
+        RustBridge.unregisterCallback(cb)
+        vsock?.close()
+        if let handle {
+            vmm_shell_free(handle)
+        }
         connecting = false
         connected = false
         shellName = ""
         if resetExitFlag { exitedRemotely = false }
     }
 
-    private func sendJSON(_ payload: [String: Any]) {
-        guard let handle = stdinHandle,
-              var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        data.append(10)
-        _ = try? handle.write(contentsOf: data)
+    private func writeRawInput(_ text: String) {
+        guard !text.isEmpty else { return }
+        if let vsock = vsockChannel {
+            vsock.sendInput(Data(text.utf8))
+            return
+        }
+        guard let handle = shellHandle else { return }
+        RustBridge.withBytes(text) { ptr, len in
+            vmm_shell_input(handle, ptr, len)
+        }
     }
 
-    private func consume(_ chunk: Data) {
-        lineBuffer.append(chunk)
-        while let newline = lineBuffer.firstIndex(of: 10) {
-            let line = Data(lineBuffer.prefix(upTo: newline))
-            lineBuffer.removeSubrange(...newline)
-            guard !line.isEmpty,
-                  let event = try? JSONDecoder().decode(WorkerEvent.self, from: line) else { continue }
-            apply(event)
+    private func drainEvents(epoch: Int) {
+        guard sessionEpoch == epoch, let handle = shellHandle else { return }
+        var done = false
+        let (_, text) = RustBridge.unpackOptional(vmm_shell_poll(handle, &done))
+        if let text, !text.isEmpty {
+            for line in text.split(separator: "\n") where !line.isEmpty {
+                guard sessionEpoch == epoch else { return }
+                if let event = try? JSONDecoder().decode(WorkerEvent.self, from: Data(line.utf8)) {
+                    apply(event)
+                }
+            }
+        }
+        if done, sessionEpoch == epoch {
+            let cb = callbackID
+            let active = shellHandle
+            callbackID = 0
+            shellHandle = nil
+            RustBridge.unregisterCallback(cb)
+            if let active {
+                vmm_shell_free(active)
+            }
+            connecting = false
+            connected = false
+            shellName = ""
         }
     }
 
@@ -486,7 +654,9 @@ final class ShellSession: ObservableObject {
                 terminal.prepareForNewSession()
                 revision = terminal.renderRevision
                 let size = (terminal.cols, terminal.rows)
-                sendJSON(["op": "resize", "cols": size.0, "rows": size.1])
+                if let handle = shellHandle {
+                    vmm_shell_resize(handle, UInt16(clamping: size.0), UInt16(clamping: size.1))
+                }
                 lastSentSize = size
             case "ip":
                 if let resolved = event.ip, !resolved.isEmpty { ip = resolved }
@@ -516,31 +686,10 @@ final class ShellSession: ObservableObject {
             connecting = false
             connected = false
             shellName = ""
-            error = event.detail ?? "SSH connection failed."
+            error = event.detail ?? "Could not connect to terminal."
         default:
             break
         }
-    }
-
-    private func flushLineBuffer() {
-        guard !lineBuffer.isEmpty else { return }
-        let tail = lineBuffer
-        lineBuffer.removeAll(keepingCapacity: false)
-        if let event = try? JSONDecoder().decode(WorkerEvent.self, from: tail) {
-            apply(event)
-        }
-    }
-
-    private func handleExit() {
-        stdoutHandle?.readabilityHandler = nil
-        _ = try? stdinHandle?.close()
-        _ = try? stdoutHandle?.close()
-        stdinHandle = nil
-        stdoutHandle = nil
-        process = nil
-        connecting = false
-        connected = false
-        shellName = ""
     }
 }
 
@@ -1083,6 +1232,7 @@ struct MachineShellPane: View {
     let disk: String
     var running: Bool
     var paused: Bool
+    var transitioning: Bool = false
     var ip: String? = nil
     var sshReady: Bool = false
     var active: Bool = true
@@ -1105,7 +1255,7 @@ struct MachineShellPane: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
-            if running && !shell.connected && !shell.exitedRemotely && shell.terminal.plainText().isEmpty {
+            if (running || transitioning) && !shell.connected && !shell.exitedRemotely && shell.terminal.plainText().isEmpty {
                 connectingOverlay
             } else if running, let err = shell.error, !shell.connected {
                 errorBanner(err)
@@ -1124,7 +1274,7 @@ struct MachineShellPane: View {
             }
         }
         .onChange(of: paused) { _, isPaused in
-            if !running { shell.stopForGuestHalt(paused: isPaused) }
+            if !running && !transitioning { shell.stopForGuestHalt(paused: isPaused) }
         }
         .onChange(of: ip) { _, nextIP in
             if running { shell.syncMachineAddress(disk: disk, ip: nextIP, sshReady: sshReady, autoConnect: active) }
@@ -1143,7 +1293,7 @@ struct MachineShellPane: View {
     }
 
     private func syncForDisk(_ targetDisk: String) {
-        if !running {
+        if !running && !transitioning {
             if paused { shell.notePausedIfNeeded() } else { shell.noteStoppedIfNeeded() }
         }
         shell.syncMachineAddress(disk: targetDisk, ip: ip, sshReady: sshReady, autoConnect: active && running)
@@ -1158,13 +1308,13 @@ struct MachineShellPane: View {
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 320)
                 Button("Reconnect") { shell.connect(disk: disk, ip: nil) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .vmmGlassButtonStyle()
+                    .environment(\.colorScheme, .dark)
             } else {
                 ProgressView()
                     .controlSize(.small)
                     .colorScheme(.dark)
-                Text(shell.connecting ? "Connecting over SSH…" : "Waiting for SSH…")
+                Text(shell.connecting ? "Connecting…" : (paused ? "Resuming…" : "Starting…"))
                     .font(.callout)
                     .foregroundStyle(Color.white.opacity(0.65))
             }
@@ -1184,12 +1334,11 @@ struct MachineShellPane: View {
                     .lineLimit(2)
                 Spacer()
                 Button("Reconnect") { shell.connect(disk: disk, ip: nil) }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .vmmGlassButtonStyle()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .vmmGlassCard(cornerRadius: 12)
             .environment(\.colorScheme, .dark)
             .padding(10)
         }

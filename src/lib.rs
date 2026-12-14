@@ -2,23 +2,36 @@
 //! APFS sparse snapshots & clones, cloud-init NoCloud seeds, MAC-verified SSH & PTY shell bridge,
 //! VT100 terminal emulation, and safe C-ABI bridge for the native macOS UI.
 
+pub mod apt;
+pub mod authorized_keys;
+pub mod backup;
+pub mod backup_schema;
+pub mod console;
+pub mod control;
 pub mod disk;
 pub mod ffi;
+pub mod gui;
 pub mod hardware;
+pub mod mcp;
+pub mod offline_fs;
 pub mod pause;
 pub mod preseed;
+pub mod remote;
 pub mod seed;
+pub mod share;
 pub mod shell;
 pub mod snapshot;
 pub mod ssh;
 pub mod ui;
 pub mod verify;
 pub mod vt;
+pub mod webdav;
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -50,6 +63,98 @@ pub(crate) fn le_u32(buf: &[u8], at: usize) -> Option<u32> {
 
 pub(crate) fn le_u64(buf: &[u8], at: usize) -> Option<u64> {
     buf.get(at..at + 8)?.try_into().ok().map(u64::from_le_bytes)
+}
+
+/// Standard RFC 4648 base64 encoder (zero extra crate dependencies).
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Standard RFC 4648 base64 decoder.
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let (quads, rest) = input.as_bytes().as_chunks::<4>();
+    if quads.is_empty() || !rest.is_empty() {
+        return None;
+    }
+    let last = quads.len() - 1;
+    let mut out = Vec::with_capacity(quads.len() * 3);
+    for (i, &[a, b, c, d]) in quads.iter().enumerate() {
+        let (a, b) = (val(a)?, val(b)?);
+        out.push((a << 2) | (b >> 4));
+        match (c, d) {
+            (b'=', b'=') if i == last => {}
+            (c, b'=') if i == last => out.push((b << 4) | (val(c)? >> 2)),
+            (c, d) => {
+                let (c, d) = (val(c)?, val(d)?);
+                out.extend([(b << 4) | (c >> 2), (c << 6) | d]);
+            }
+        }
+    }
+    Some(out)
+}
+
+pub(crate) fn json_opt_str(v: &serde_json::Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn json_opt_u32(v: &serde_json::Value, key: &str) -> Option<u32> {
+    v.get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+pub(crate) fn json_opt_u64(v: &serde_json::Value, key: &str) -> Option<u64> {
+    v.get(key).and_then(serde_json::Value::as_u64)
+}
+
+pub(crate) fn json_parse_shares(v: &serde_json::Value) -> Result<Option<Vec<share::SharedFolder>>> {
+    let Some(val) = v
+        .get("sharedFolders")
+        .or_else(|| v.get("shared_folders"))
+        .or_else(|| v.get("shares"))
+    else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(val.clone())
+        .map(Some)
+        .map_err(|err| anyhow!("invalid sharedFolders: {err}"))
 }
 
 #[derive(Default, Serialize)]
@@ -105,6 +210,16 @@ pub struct Event<'a> {
     pub golden_ready: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub machines: Option<Vec<snapshot::MachineEntry>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shares: Option<Vec<share::SharedFolder>>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "authorizedKeys")]
+    pub authorized_keys: Option<authorized_keys::AuthorizedKeysState>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "backupCount")]
+    pub backup_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "backupConfigured")]
+    pub backup_configured: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "backupApp")]
+    pub backup_app: Option<String>,
 }
 
 pub fn emit(event: Event) {
@@ -132,7 +247,11 @@ pub fn ev<'a>(event: &'a str, step: Option<&'a str>, state: Option<&'a str>) -> 
 }
 
 /// A step may run only after every earlier step has finished, and a finished step cannot start again.
-pub fn check_order(order: &mut [&'static str], id: &str, state: &str) -> Result<()> {
+pub fn check_order(
+    order: &mut [&'static str; STEPS.len()],
+    id: &str,
+    state: &str,
+) -> Result<()> {
     let Some(index) = STEPS.iter().position(|item| *item == id) else {
         bail!("unknown step {id}");
     };
@@ -199,8 +318,17 @@ impl Order {
     }
 
     pub fn step(&mut self, id: &'static str, state: &'static str) -> Result<()> {
+        self.step_with(id, state, &mut emit)
+    }
+
+    pub fn step_with(
+        &mut self,
+        id: &'static str,
+        state: &'static str,
+        out: &mut dyn FnMut(Event),
+    ) -> Result<()> {
         check_order(&mut self.order, id, state)?;
-        emit(ev("step", Some(id), Some(state)));
+        out(ev("step", Some(id), Some(state)));
         Ok(())
     }
 }
@@ -213,7 +341,6 @@ fn wrote(dir: &Path, cache: &Path, id: &str) -> bool {
         "sums" => has("SHA512SUMS"),
         "sign" => has("SHA512SUMS.sign"),
         "check" => true,
-        "download" => guest_arch().is_ok_and(|arch| cached_iso(cache, arch).is_ok()),
         "verify" => has("manifest.json"),
         "sshkey" => ["id_ed25519", "id_ed25519.pub", preseed::AUTHORIZED]
             .iter()
@@ -274,26 +401,23 @@ fn gib(n: u64) -> String {
 
 struct Progress {
     step: &'static str,
-    last: Instant,
+    last: Option<Instant>,
 }
 
 impl Progress {
     fn new(step: &'static str) -> Self {
-        Self {
-            step,
-            last: Instant::now() - Duration::from_secs(1),
-        }
+        Self { step, last: None }
     }
 
-    fn tick(&mut self, received: u64, total: u64, force: bool) {
-        if !force && self.last.elapsed() < Duration::from_millis(250) {
+    fn tick(&mut self, received: u64, total: u64, force: bool, out: &mut dyn FnMut(Event)) {
+        if !force && self.last.is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
             return;
         }
-        self.last = Instant::now();
+        self.last = Some(Instant::now());
         let mut event = ev("progress", Some(self.step), Some("now"));
         event.received = Some(received);
         event.total = Some(total);
-        emit(event);
+        out(event);
     }
 }
 
@@ -316,11 +440,25 @@ fn total_size(resp: &ureq::Response, status: u16, already: u64) -> u64 {
         })
 }
 
-fn download(agent: &ureq::Agent, url: &str, partial: &Path) -> Result<u64> {
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("cancelled");
+    }
+    Ok(())
+}
+
+fn download(
+    agent: &ureq::Agent,
+    url: &str,
+    partial: &Path,
+    cancel: Option<&AtomicBool>,
+    out: &mut dyn FnMut(Event),
+) -> Result<u64> {
+    check_cancel(cancel)?;
     let url = verify::locate(url);
     let mut have = partial.metadata().map(|m| m.len()).unwrap_or(0);
     let mut progress = Progress::new("download");
-    progress.tick(have, 0, true);
+    progress.tick(have, 0, true, out);
     let mut request = agent.get(&url);
     if have > 0 {
         request = request.set("Range", &format!("bytes={have}-"));
@@ -330,7 +468,7 @@ fn download(agent: &ureq::Agent, url: &str, partial: &Path) -> Result<u64> {
         Err(ureq::Error::Status(416, resp)) if have > 0 => {
             let remote = total_size(&resp, 416, 0);
             if remote == 0 || remote == have {
-                progress.tick(have, have, true);
+                progress.tick(have, have, true, out);
                 return Ok(have);
             }
             let _ = fs::remove_file(partial);
@@ -354,8 +492,9 @@ fn download(agent: &ureq::Agent, url: &str, partial: &Path) -> Result<u64> {
     };
     let mut reader = resp.into_reader();
     let mut buf = vec![0u8; 256 * 1024];
-    progress.tick(received, total, true);
+    progress.tick(received, total, true, out);
     loop {
+        check_cancel(cancel)?;
         let n = reader
             .read(&mut buf)
             .map_err(|err| anyhow!("download read: {err}"))?;
@@ -365,10 +504,10 @@ fn download(agent: &ureq::Agent, url: &str, partial: &Path) -> Result<u64> {
         file.write_all(&buf[..n])
             .map_err(|err| anyhow!("download write: {err}"))?;
         received += n as u64;
-        progress.tick(received, total, false);
+        progress.tick(received, total, false, out);
     }
     file.sync_all()?;
-    progress.tick(received, total.max(received), true);
+    progress.tick(received, total.max(received), true, out);
     if total > 0 && received != total {
         bail!("download stopped at {} of {}", gib(received), gib(total));
     }
@@ -393,29 +532,6 @@ fn read_cached(path: &Path) -> Result<Vec<u8>> {
         bail!("{} is empty", path.display());
     }
     Ok(bytes)
-}
-
-fn cached_iso(cache: &Path, arch: &str) -> Result<PathBuf> {
-    let suffix = format!("-{arch}-netinst.iso");
-    let mut found = Vec::new();
-    for entry in
-        fs::read_dir(cache).map_err(|err| anyhow!("cannot read {}: {err}", cache.display()))?
-    {
-        let path = entry
-            .map_err(|err| anyhow!("cannot read {}: {err}", cache.display()))?
-            .path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        if name.starts_with("debian-") && name.ends_with(&suffix) && path.is_file() {
-            found.push(path);
-        }
-    }
-    match found.len() {
-        1 => Ok(found.remove(0)),
-        0 => bail!("installer image is missing"),
-        _ => bail!("more than one installer image in {}", cache.display()),
-    }
 }
 
 fn write_manifest(url: &str, arch: &str, published: &verify::Published, dest: &Path) -> Result<()> {
@@ -462,16 +578,19 @@ fn cache_step(
     dir: &Path,
     cache: &Path,
     id: &'static str,
+    cancel: Option<&AtomicBool>,
+    out: &mut dyn FnMut(Event),
     write: impl FnMut() -> Result<()>,
 ) -> Result<Vec<u8>> {
-    order.step(id, "now")?;
+    check_cancel(cancel)?;
+    order.step_with(id, "now", out)?;
     keep(dir, cache, id, write)?;
     let bytes = read_cached(&cache.join(match id {
         "key" => verify::key_file(),
         "sums" => "SHA512SUMS",
         _ => "SHA512SUMS.sign",
     }))?;
-    order.step(id, "done")?;
+    order.step_with(id, "done", out)?;
     Ok(bytes)
 }
 
@@ -492,11 +611,22 @@ fn fetch_example(agent: &ureq::Agent, cache: &Path) -> Result<()> {
 }
 
 pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> {
+    run_download_with(dir, order, rebuild, None, &mut emit)
+}
+
+pub fn run_download_with(
+    dir: &Path,
+    order: &mut Order,
+    rebuild: bool,
+    cancel: Option<&AtomicBool>,
+    out: &mut dyn FnMut(Event),
+) -> Result<()> {
     let arch = guest_arch()?;
     let cache = dir.join("cache");
     fs::create_dir_all(&cache)
         .map_err(|err| anyhow!("cannot create {}: {err}", cache.display()))?;
     let _lock = hold_lock(&cache)?;
+    check_cancel(cancel)?;
     if rebuild {
         clear_for_rebuild(dir)?;
     }
@@ -506,7 +636,7 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
     let sums_was_cached = wrote(dir, &cache, "sums");
     let sign_was_cached = wrote(dir, &cache, "sign");
 
-    let key = cache_step(order, dir, &cache, "key", || {
+    let key = cache_step(order, dir, &cache, "key", cancel, out, || {
         if !wrote(dir, &cache, "key") {
             let fetched = verify::fetch_key(&agent)?;
             verify::debian_key(&fetched)?;
@@ -514,7 +644,7 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
         }
         Ok(())
     })?;
-    let sums = cache_step(order, dir, &cache, "sums", || {
+    let sums = cache_step(order, dir, &cache, "sums", cancel, out, || {
         if !wrote(dir, &cache, "sums") {
             write_atomic(
                 &cache.join("SHA512SUMS"),
@@ -523,7 +653,7 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
         }
         Ok(())
     })?;
-    let signature = cache_step(order, dir, &cache, "sign", || {
+    let signature = cache_step(order, dir, &cache, "sign", cancel, out, || {
         if !wrote(dir, &cache, "sign") {
             write_atomic(
                 &cache.join("SHA512SUMS.sign"),
@@ -533,7 +663,8 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
         Ok(())
     })?;
 
-    order.step("check", "now")?;
+    check_cancel(cancel)?;
+    order.step_with("check", "now", out)?;
     let published = match verify::published(arch, &key, &sums, &signature) {
         Ok(p) => p,
         Err(_) if (sums_was_cached || sign_was_cached) && !wrote(dir, &cache, "verify") => {
@@ -548,26 +679,28 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
         }
         Err(err) => return Err(err),
     };
-    order.step("check", "done")?;
+    order.step_with("check", "done", out)?;
 
+    check_cancel(cancel)?;
     let url = verify::image_url(&published.version, arch, &published.name);
     let dest = cache.join(&published.name);
-    order.step("download", "now")?;
+    order.step_with("download", "now", out)?;
     if !dest.is_file() {
-        keep(dir, &cache, "download", || {
-            let partial = cache.join(format!("{}.partial", published.name));
-            download(&agent, &url, &partial)?;
-            fs::rename(&partial, &dest)?;
-            Ok(())
-        })?;
+        let partial = partial_path(&dest);
+        download(&agent, &url, &partial, cancel, out)?;
+        fs::rename(&partial, &dest)?;
     }
-    order.step("download", "done")?;
+    order.step_with("download", "done", out)?;
 
-    order.step("verify", "now")?;
+    check_cancel(cancel)?;
+    order.step_with("verify", "now", out)?;
     let mut progress = Progress::new("verify");
-    let got = verify::hash_file(&dest, &mut |done, total| progress.tick(done, total, false))?;
+    let got = verify::hash_file(&dest, &mut |done, total| {
+        progress.tick(done, total, false, out);
+    })?;
+    check_cancel(cancel)?;
     let size = dest.metadata()?.len();
-    progress.tick(size, size, true);
+    progress.tick(size, size, true, out);
     if got != published.sha512 {
         let _ = fs::remove_file(&dest);
         bail!(
@@ -575,12 +708,8 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
             published.name
         );
     }
-    if !wrote(dir, &cache, "verify") {
-        keep(dir, &cache, "verify", || {
-            write_manifest(&url, arch, &published, &dest)
-        })?;
-    }
-    order.step("verify", "done")?;
+    write_manifest(&url, arch, &published, &dest)?;
+    order.step_with("verify", "done", out)?;
 
     let snap = dir.join(preseed::SNAPSHOT);
     if !snapshot::is_ready(&snap) {
@@ -595,7 +724,8 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
     }
 
     for id in ["sshkey", "preseed", "disk", "patch"] {
-        order.step(id, "now")?;
+        check_cancel(cancel)?;
+        order.step_with(id, "now", out)?;
         if !wrote(dir, &cache, id) {
             if id == "preseed" || id == "patch" {
                 fetch_example(&agent, &cache)?;
@@ -607,7 +737,7 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
                 _ => preseed::prepare_installer(&dest, dir).map(|_| ()),
             })?;
         }
-        order.step(id, "done")?;
+        order.step_with(id, "done", out)?;
     }
     let prepared = preseed::Prepared {
         disk: dir.join(preseed::SNAPSHOT).join(preseed::DISK),
@@ -620,7 +750,7 @@ pub fn run_download(dir: &Path, order: &mut Order, rebuild: bool) -> Result<()> 
     event.path = Some(dest.display().to_string());
     event.disk = Some(prepared.disk.display().to_string());
     event.key = Some(prepared.key.display().to_string());
-    emit(event);
+    out(event);
     Ok(())
 }
 
@@ -633,6 +763,7 @@ pub enum Action {
     Clone {
         dir: Option<PathBuf>,
         name: Option<String>,
+        from: Option<String>,
     },
     Name,
     Rename {
@@ -645,6 +776,9 @@ pub enum Action {
         disk: PathBuf,
     },
     Ip {
+        disk: PathBuf,
+    },
+    ProbeSsh {
         disk: PathBuf,
     },
     SshClient {
@@ -666,6 +800,16 @@ pub enum Action {
     Disk {
         disk: PathBuf,
         gb: Option<u64>,
+    },
+    Shares {
+        disk: PathBuf,
+        shares: Option<Vec<share::SharedFolder>>,
+    },
+    AuthorizedKeys {
+        disk: PathBuf,
+        keys: Option<Vec<String>>,
+        apply_live: bool,
+        ip: Option<String>,
     },
     Status {
         dir: Option<PathBuf>,
@@ -702,14 +846,50 @@ fn saved_json(tag: &str, result: Result<snapshot::Saved>) -> (i32, String) {
     }
 }
 
+pub(crate) fn disk_support_and_vm(disk: &Path) -> Result<(PathBuf, String)> {
+    let support = ssh::support_dir_for_disk(disk)
+        .ok_or_else(|| anyhow!("guest disk has no support directory"))?;
+    let vm_name = disk
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("guest disk has no virtual machine name"))?;
+    Ok((support, vm_name))
+}
+
+pub(crate) fn backup_state_value(disk: &Path) -> Result<serde_json::Value> {
+    let (_, vm_name) = disk_support_and_vm(disk)?;
+    let cfg = backup::load_config(disk);
+    let repo_path = backup::guest_repo_path(&cfg)?;
+    let snapshots = backup::list_snapshots_for(disk);
+    let repo_bytes = backup::repo_disk_bytes_for(disk);
+    let tool_versions = backup::tool_versions_for(disk);
+    let path_kinds = backup::probe_path_kinds(disk, &cfg);
+    Ok(serde_json::json!({
+        "vm": vm_name,
+        "configPath": backup::GUEST_BORGMATIC_CONFIG,
+        "repoPath": repo_path,
+        "repoBytes": repo_bytes,
+        "toolVersions": tool_versions,
+        "config": cfg,
+        "snapshots": snapshots,
+        "pathKinds": path_kinds,
+    }))
+}
+
 pub fn exec_action(action: Action) -> (i32, String) {
     match action {
         Action::Snapshot { dir } => {
             saved_json("snapshot", snapshot::save(&dir.unwrap_or_else(support_dir)))
         }
-        Action::Clone { dir, name } => saved_json(
+        Action::Clone { dir, name, from } => saved_json(
             "clone",
-            snapshot::clone_machine(&dir.unwrap_or_else(support_dir), name.as_deref()),
+            snapshot::clone_machine_from(
+                &dir.unwrap_or_else(support_dir),
+                name.as_deref(),
+                from.as_deref(),
+            ),
         ),
         Action::Name => {
             let mut event = ev("name", None, Some("done"));
@@ -724,6 +904,27 @@ pub fn exec_action(action: Action) -> (i32, String) {
             "delete",
             snapshot::delete_machine(&dir.unwrap_or_else(support_dir), &disk),
         ),
+        Action::ProbeSsh { disk } => match ssh::probe_disk_status(&disk) {
+            Ok(outcome) if outcome.verified => {
+                let mut event = ev("ssh", None, Some("done"));
+                event.ip = outcome.ip;
+                event.ssh_ready = Some(true);
+                ok_json(event)
+            }
+            Ok(outcome) => {
+                let mut event = ev("ssh", None, Some("wait"));
+                event.ip = outcome.ip;
+                event.ssh_ready = Some(false);
+                if outcome.port_open {
+                    event.detail = Some("port-open".to_string());
+                }
+                (
+                    1,
+                    serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_string()),
+                )
+            }
+            Err(err) => err_json(err),
+        },
         Action::Ip { disk } => {
             let mut event = ev("ip", None, Some("wait"));
             event.disk = Some(disk.display().to_string());
@@ -826,6 +1027,42 @@ pub fn exec_action(action: Action) -> (i32, String) {
                 Err(err) => err_json(err),
             }
         }
+        Action::Shares { disk, shares } => {
+            let result = match shares {
+                None => Ok(share::load(&disk)),
+                Some(items) => share::save(&disk, &items),
+            };
+            match result {
+                Ok(saved) => {
+                    let mut event = ev("shares", None, Some("done"));
+                    event.disk = Some(disk.display().to_string());
+                    event.shares = Some(saved);
+                    ok_json(event)
+                }
+                Err(err) => err_json(err),
+            }
+        }
+        Action::AuthorizedKeys {
+            disk,
+            keys,
+            apply_live,
+            ip,
+        } => {
+            let result = if keys.is_none() && !apply_live {
+                Ok(authorized_keys::state(&disk))
+            } else {
+                authorized_keys::save_and_patch(&disk, keys.as_deref(), apply_live, ip.as_deref())
+            };
+            match result {
+                Ok(saved) => {
+                    let mut event = ev("authorized-keys", None, Some("done"));
+                    event.disk = Some(disk.display().to_string());
+                    event.authorized_keys = Some(saved);
+                    ok_json(event)
+                }
+                Err(err) => err_json(err),
+            }
+        }
         Action::Status { dir, disk, prepare } => {
             let mut event = ev("status", None, Some("done"));
             if let Some(disk) = disk {
@@ -858,6 +1095,14 @@ pub fn exec_action(action: Action) -> (i32, String) {
                 event.paused = Some(paused);
                 event.preview = pause::preview_path(&disk);
                 event.machine_id = Some(snapshot::has_machine_id(&disk));
+                let loaded_shares = share::load(&disk);
+                if !loaded_shares.is_empty() {
+                    event.shares = Some(loaded_shares);
+                }
+                let bcfg = backup::load_config(&disk);
+                event.backup_configured = Some(!bcfg.paths.is_empty());
+                event.backup_app = bcfg.app.clone();
+                event.backup_count = Some(backup::list_snapshots_for(&disk).len());
             } else {
                 let support = dir.unwrap_or_else(support_dir);
                 event.path = Some(support.display().to_string());
@@ -872,7 +1117,17 @@ pub fn exec_action(action: Action) -> (i32, String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_order, STEPS};
+    use super::{base64_decode, base64_encode, check_order, STEPS};
+
+    #[test]
+    fn base64_round_trips_and_rejects_bad_padding() {
+        for input in [&b"f"[..], b"fo", b"foo", b"foob", b"\xff\x00\xfe"] {
+            assert_eq!(base64_decode(&base64_encode(input)).as_deref(), Some(input));
+        }
+        for bad in ["", "Zg=", "Zg=a", "Zg==Zm9v", "Z===", "Zm9v!A=="] {
+            assert_eq!(base64_decode(bad), None, "{bad}");
+        }
+    }
 
     fn run_seq(seq: &[(&str, &str)]) -> anyhow::Result<()> {
         let mut order = ["wait"; STEPS.len()];

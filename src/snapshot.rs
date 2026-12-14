@@ -37,7 +37,115 @@ pub struct MachineEntry {
     pub preview: Option<String>,
 }
 
-/// Copy the finished guest once. A second call keeps the first snapshot.
+#[derive(Debug, Default, Clone)]
+pub struct LiveMachineState {
+    pub state: String,
+    pub ip: Option<String>,
+    pub ssh_ready: bool,
+    pub error: Option<String>,
+    pub max_cpu: Option<u32>,
+    pub max_memory_gb: Option<u32>,
+}
+
+/// Canonical JSON description of a virtual machine shared by MCP (`mcp.rs`) and `ControlServer`.
+pub fn describe_machine(
+    _support: &Path,
+    m: &MachineEntry,
+    live: Option<&LiveMachineState>,
+) -> serde_json::Value {
+    let disk_path = Path::new(&m.disk);
+    let mut hw = crate::hardware::load(disk_path);
+    if let Some(l) = live {
+        if let Some(max_c) = l.max_cpu.filter(|&c| c >= 1) {
+            hw.cpu = hw.cpu.clamp(1, max_c);
+        }
+        if let Some(max_m) = l.max_memory_gb.filter(|&g| g >= 1) {
+            hw.memory_gb = hw.memory_gb.clamp(1, max_m);
+        }
+    }
+    let shares = crate::share::load(disk_path);
+    let bcfg = crate::backup::load_config(disk_path);
+    let state = live
+        .map(|l| l.state.as_str())
+        .unwrap_or(if m.paused { "paused" } else { "stopped" });
+    let ssh_ready = live
+        .map(|l| state == "running" && l.ssh_ready)
+        .unwrap_or(false);
+
+    let mut obj = serde_json::json!({
+        "key": m.key,
+        "name": m.name,
+        "disk": m.disk,
+        "state": state,
+        "cpu": hw.cpu,
+        "memoryGB": hw.memory_gb,
+        "sshReady": ssh_ready,
+        "sharedFolders": shares,
+    });
+    if let Ok(sz) = crate::disk::load(disk_path) {
+        obj["diskGB"] = serde_json::json!(sz.gib);
+    }
+    let count = crate::backup::list_snapshots_for(disk_path).len();
+    let configured = !bcfg.paths.is_empty();
+    if configured || count > 0 {
+        let repo_path = crate::backup::guest_repo_path(&bcfg)
+            .unwrap_or_else(|_| crate::backup::DEFAULT_GUEST_REPO.to_string());
+        let mut b = serde_json::json!({
+            "paths": bcfg.paths,
+            "configured": configured,
+            "repoPath": repo_path,
+            "count": count,
+        });
+        if let Some(app) = bcfg.app {
+            b["app"] = serde_json::json!(app);
+        }
+        obj["backup"] = b;
+    }
+    if state == "running" {
+        let ip = live
+            .and_then(|l| l.ip.clone())
+            .or_else(|| ssh::leased_ip(disk_path))
+            .filter(|s| !s.trim().is_empty());
+        if let Some(ip) = ip {
+            obj["ip"] = serde_json::json!(ip);
+        }
+    }
+    if let Some(err) = live
+        .and_then(|l| l.error.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        obj["error"] = serde_json::json!(err);
+    }
+    obj
+}
+
+/// Apply offline CPU, memory, disk size, and VirtioFS share updates and refresh `cidata.img`.
+pub fn configure_offline_machine(
+    disk_path: &Path,
+    cpu: Option<u32>,
+    memory_gb: Option<u32>,
+    disk_gb: Option<u64>,
+    shares: Option<&[crate::share::SharedFolder]>,
+) -> Result<()> {
+    if cpu.is_some() || memory_gb.is_some() {
+        let current = crate::hardware::load(disk_path);
+        crate::hardware::save(
+            disk_path,
+            cpu.unwrap_or(current.cpu),
+            memory_gb.unwrap_or(current.memory_gb),
+        )?;
+    }
+    if let Some(gb) = disk_gb {
+        crate::disk::resize(disk_path, gb)?;
+    }
+    if let Some(items) = shares {
+        crate::share::save(disk_path, items)?;
+    }
+    prepare_boot(disk_path);
+    Ok(())
+}
+
+/// Mark the finished guest as the snapshot once. A second call keeps the first snapshot.
 pub fn save(support: &Path) -> Result<Saved> {
     let guest = support.join(SNAPSHOT);
     let disk = guest.join(DISK);
@@ -47,31 +155,48 @@ pub fn save(support: &Path) -> Result<Saved> {
     installed(&disk)?;
     // The next Quick start reads this file beside the disk, not only the app-wide proof.
     ssh::record_login_beside(&disk)?;
-    let dest = support.join(SNAPSHOT);
-    if snapshot_ready(&dest)? {
-        return Ok(saved(&dest));
+    if snapshot_ready(&guest)? {
+        return Ok(saved(&guest));
     }
-    fs::create_dir_all(&dest).map_err(|err| anyhow!("cannot create {}: {err}", dest.display()))?;
-    // The installer writes snapshots/debian/disk.img. That file is the snapshot, so it is not copied onto itself.
-    copy_beside(&guest, &dest, &[DISK, NVRAM, MACHINE_ID])?;
-    crate::write_atomic(&dest.join(READY), b"ssh-ok\n")?;
+    // The installer wrote snapshots/debian/disk.img in place, so marking it ready is the snapshot.
+    crate::write_atomic(&guest.join(READY), b"ssh-ok\n")?;
     let prev = support.join(format!("{SNAPSHOT}.prev"));
     if prev.exists() {
         let _ = fs::remove_dir_all(&prev);
     }
-    Ok(saved(&dest))
+    Ok(saved(&guest))
 }
 
 /// Clone the snapshot into `machines/NAME`. The copy shares blocks when the disk allows it.
 pub fn clone_machine(support: &Path, name: Option<&str>) -> Result<Saved> {
-    let current = support.join("snapshots").join(MACHINE);
-    let prev = support.join(format!("{SNAPSHOT}.prev"));
-    let src = if snapshot_ready(&current)? {
-        current
-    } else if snapshot_ready(&prev)? {
-        prev
-    } else {
-        bail!("no Debian snapshot yet. Finish the installer first.");
+    clone_machine_from(support, name, None)
+}
+
+/// Clone either the golden Debian snapshot (`from: None`) or an existing virtual machine (`from: Some(...)`).
+pub fn clone_machine_from(
+    support: &Path,
+    name: Option<&str>,
+    from: Option<&str>,
+) -> Result<Saved> {
+    let src = match from.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(query) => {
+            let entry = resolve_machine(support, query)?;
+            Path::new(&entry.disk)
+                .parent()
+                .ok_or_else(|| anyhow!("source virtual machine has no directory"))?
+                .to_path_buf()
+        }
+        None => {
+            let current = support.join("snapshots").join(MACHINE);
+            let prev = support.join(format!("{SNAPSHOT}.prev"));
+            if snapshot_ready(&current)? {
+                current
+            } else if snapshot_ready(&prev)? {
+                prev
+            } else {
+                bail!("no Debian snapshot yet. Finish the installer first.");
+            }
+        }
     };
     let machines = support.join("machines");
     fs::create_dir_all(&machines)
@@ -90,19 +215,54 @@ pub fn clone_machine(support: &Path, name: Option<&str>) -> Result<Saved> {
         .map_err(|err| anyhow!("cannot create {}: {err}", stage.display()))?;
     let _ = ssh::ensure_for_support(support);
     let (key, mac) = unique_key_and_mac(support);
-    let instance_id = seed_instance_id(support, &key, &name);
-    let staged = copy_beside(&src, &stage, &[DISK, NVRAM])
-        .and_then(|()| pause::clear(&stage.join(DISK)))
-        .and_then(|()| crate::write_atomic(&stage.join(MACHINE_ID), &new_machine_id()))
-        .and_then(|()| crate::write_atomic(&stage.join(MACHINE_KEY), format!("{key}\n").as_bytes()))
-        .and_then(|()| crate::write_atomic(&stage.join(MAC_FILE), format!("{mac}\n").as_bytes()))
-        .and_then(|()| crate::seed::write(support, &stage, &instance_id, &name).map(|_| ()))
-        .and_then(|()| fs::rename(&stage, &dest).map_err(Into::into));
+    let staged = copy_beside(
+        &src,
+        &stage,
+        &[
+            DISK,
+            NVRAM,
+            crate::hardware::FILE,
+            crate::share::FILE,
+            crate::backup::PASSPHRASE_FILE,
+            crate::backup::SNAPSHOTS_CACHE_FILE,
+        ],
+    )
+    .and_then(|()| pause::clear(&stage.join(DISK)))
+    .and_then(|()| crate::write_atomic(&stage.join(MACHINE_ID), &new_machine_id()))
+    .and_then(|()| crate::write_atomic(&stage.join(MACHINE_KEY), format!("{key}\n").as_bytes()))
+    .and_then(|()| crate::write_atomic(&stage.join(MAC_FILE), format!("{mac}\n").as_bytes()))
+    .and_then(|()| {
+        let instance_id = seed_instance_id(support, &stage, &key, &name);
+        crate::seed::write(support, &stage, &instance_id, &name).map(|_| ())
+    })
+    .and_then(|()| fs::rename(&stage, &dest).map_err(Into::into));
     if let Err(err) = staged {
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
     Ok(saved(&dest))
+}
+
+/// Resolve a virtual machine under `machines/` by exact name, machine key, disk path, or case-insensitive name.
+pub fn resolve_machine(support: &Path, query: &str) -> Result<MachineEntry> {
+    let q = query.trim();
+    if q.is_empty() {
+        bail!("virtual machine name or id is required");
+    }
+    let mut items = list_machines(support);
+    if let Some(i) = items
+        .iter()
+        .position(|m| m.name == q || m.key == q || m.disk == q)
+    {
+        return Ok(items.swap_remove(i));
+    }
+    let mut ci = items.into_iter().filter(|m| m.name.eq_ignore_ascii_case(q));
+    if let Some(first) = ci.next() {
+        if ci.next().is_none() {
+            return Ok(first);
+        }
+    }
+    bail!("virtual machine '{q}' not found")
 }
 
 /// Rename a clone. The folder under machines/ is the name, so the directory moves with it.
@@ -127,7 +287,7 @@ pub fn rename_machine(support: &Path, disk: &Path, name: &str) -> Result<Saved> 
     if !pause::is_paused(&dest.join(DISK)) {
         let _ = ssh::ensure_for_support(support);
         let key = ensure_machine_key(&dest);
-        let instance_id = seed_instance_id(support, &key, &name);
+        let instance_id = seed_instance_id(support, &dest, &key, &name);
         let _ = crate::seed::write(support, &dest, &instance_id, &name);
     }
     Ok(saved(&dest))
@@ -238,10 +398,13 @@ pub fn prepare_boot(disk: &Path) {
         return;
     };
     let _ = ssh::ensure_for_support(&support);
+    let _ = crate::authorized_keys::sync_share_file(disk);
+    let _ = crate::write_atomic(&dir.join("vsock"), b"1\n");
+    let _ = crate::write_atomic(&dir.join(crate::console::MARKER), b"1\n");
     if dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("machines")) {
         if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
             let key = ensure_machine_key(dir);
-            let instance_id = seed_instance_id(&support, &key, name);
+            let instance_id = seed_instance_id(&support, dir, &key, name);
             if !crate::seed::ready(&support, dir, &instance_id, name) {
                 let _ = crate::seed::write(&support, dir, &instance_id, name);
             }
@@ -254,10 +417,29 @@ pub fn prepare_boot(disk: &Path) {
     }
 }
 
-fn seed_instance_id(support: &Path, key: &str, name: &str) -> String {
+fn seed_instance_id(support: &Path, dir: &Path, key: &str, name: &str) -> String {
     let slug = crate::seed::hostname_for(name);
     let tag = ssh::authorized_key_tag(support);
-    format!("{key}-{slug}-{tag}")
+    let disk = dir.join(DISK);
+    let gib = fs::metadata(&disk)
+        .map(|m| m.len() / (1024 * 1024 * 1024))
+        .unwrap_or(0);
+    let mut id = format!("{key}-{slug}-{tag}");
+    if gib > 8 {
+        id.push_str(&format!("-d{gib}"));
+    }
+    if let Some(shares) = crate::share::seed_digest(&disk) {
+        id.push('-');
+        id.push_str(&shares);
+    }
+    if let Some(auth) = crate::authorized_keys::seed_digest(&disk) {
+        id.push('-');
+        id.push_str(&auth);
+    }
+    let ud = crate::seed::user_data_digest(support, dir, name);
+    id.push('-');
+    id.push_str(&ud);
+    id
 }
 
 fn unique_key_and_mac(support: &Path) -> (String, String) {
@@ -394,24 +576,12 @@ fn installed(disk: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic(dest: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+fn place(src: &Path, dest: &Path) -> Result<()> {
     let tmp = crate::partial_path(dest);
-    if tmp.exists() {
-        fs::remove_file(&tmp)?;
-    }
-    write(&tmp)?;
+    copy_sparse(src, &tmp)
+        .map_err(|err| anyhow!("cannot copy {} to {}: {err}", src.display(), dest.display()))?;
     fs::rename(&tmp, dest)?;
     Ok(())
-}
-
-fn place(src: &Path, dest: &Path) -> Result<()> {
-    if dest.is_file() {
-        fs::remove_file(dest)?;
-    }
-    atomic(dest, |tmp| {
-        copy_sparse(src, tmp)
-            .map_err(|err| anyhow!("cannot copy {} to {}: {err}", src.display(), dest.display()))
-    })
 }
 
 const FIRST: &str = "My Debian";
@@ -419,6 +589,14 @@ const FIRST: &str = "My Debian";
 /// The popup's starting text. The typed name is still what Create uses.
 pub fn suggest_name() -> String {
     format!("{FIRST} {}", random_code(4))
+}
+
+/// 32-byte random hex token for `control.json`.
+pub fn random_token_hex() -> String {
+    random_bytes(32)
+        .into_iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn random_bytes(len: usize) -> Vec<u8> {
@@ -495,7 +673,9 @@ fn copy_sparse(src: &Path, dest: &Path) -> Result<()> {
         return Ok(());
     }
     let _ = fs::remove_file(dest);
-    copy_holes(src, dest)
+    copy_holes(src, dest).inspect_err(|_| {
+        let _ = fs::remove_file(dest);
+    })
 }
 
 /// Copy only non-zero 4 KiB blocks so an 8 GiB guest disk stays sparse on any filesystem.
@@ -750,17 +930,19 @@ mod tests {
         let c2 = clone_machine(&dir, Some("two"))?;
         assert_ne!(ssh::mac_string(&c1.disk), ssh::mac_string(&c2.disk));
         let seed_before = fs::read(c1.dir.join(crate::seed::FILE))?;
-        assert!(seed_before.windows(10).any(|w| w == b"AAAAKEYONE"));
+        let shared_before = fs::read_to_string(crate::authorized_keys::share_file(&c1.disk))?;
+        assert!(shared_before.contains("AAAAKEYONE"));
 
-        // Rotate authorized_keys: prepare_boot updates cidata.img with new key & bumped instance-id.
+        // Rotate authorized_keys: prepare_boot updates ssh-keys/authorized_keys & bumps cidata.img instance-id.
         fs::write(
             dir.join("ssh").join("authorized_keys"),
             b"ssh-ed25519 AAAAKEYTWO\n",
         )?;
         prepare_boot(&c1.disk);
         let seed_after = fs::read(c1.dir.join(crate::seed::FILE))?;
+        let shared_after = fs::read_to_string(crate::authorized_keys::share_file(&c1.disk))?;
         assert_ne!(seed_before, seed_after);
-        assert!(seed_after.windows(10).any(|w| w == b"AAAAKEYTWO"));
+        assert!(shared_after.contains("AAAAKEYTWO"));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
