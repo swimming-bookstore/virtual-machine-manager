@@ -1,7 +1,11 @@
 <div align="center">
-  <img src="docs/assets/hero.png" alt="Virtual Machine Manager — Give AI agents a real desktop: isolated Debian VMs via MCP" width="100%">
+  <img src="docs/assets/hero.png" alt="Virtual Machine Manager for macOS — Give AI agents a real Debian Linux desktop sandbox via MCP (Apple Silicon &amp; Intel)" width="100%">
 
-  <br><br>
+  <h1>Virtual Machine Manager — Linux Desktop Sandbox &amp; MCP Server for macOS</h1>
+
+  <p>
+    Spin up isolated, OpenPGP-verified <b>Debian 13 Linux desktop VMs</b> on <b>Apple Silicon &amp; Intel Macs</b> via Apple’s native <code>Virtualization.framework</code> and Rust — with a built-in <b>Model Context Protocol (MCP) server</b> for <b>Claude Code</b>, <b>Claude Desktop</b>, <b>Cursor</b>, <b>Codex</b>, and <b>Antigravity</b> computer-use agents.
+  </p>
 
   <p>
     <a href="https://github.com/swimming-bookstore/virtual-machine-manager/actions/workflows/ci.yml"><img src="https://github.com/swimming-bookstore/virtual-machine-manager/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -14,6 +18,7 @@
 
   <p>
     <a href="#-why-virtual-machine-manager"><b>Features</b></a> &nbsp;·&nbsp;
+    <a href="#-how-it-compares"><b>Comparison</b></a> &nbsp;·&nbsp;
     <a href="#-installation--quick-start"><b>Install</b></a> &nbsp;·&nbsp;
     <a href="#-ai-agents-mcp"><b>AI Agents (MCP)</b></a> &nbsp;·&nbsp;
     <a href="#-per-app-isolation--encrypted-backups"><b>App Backups</b></a> &nbsp;·&nbsp;
@@ -32,6 +37,16 @@ Most macOS Linux setups force a trade-off between headless CLI containers withou
 - 🌀 **OpenPGP-Verified Debian 13 (Trixie) Desktops** — Real Debian 13 XFCE desktops preconfigured with `sudo`, SSH, `python3`, `git`, and full Linux GUI app support (Anki, GnuCash, Vaultwarden, Firefox, Docker), isolated per app on native `ext4`.
 - 🤖 **First-Class MCP Server for AI Agents** — Point Claude Desktop, Cursor, or Antigravity at `virtual-machine-worker mcp` to give agents 10 native tools including **AT-SPI2 semantic Linux GUI control** (`snapshot` → `click_element` → `wait_for`), SSH execution, file transfers, localhost port forwarding, and out-of-band VirtIO serial recovery.
 - 🔐 **SQLite-Safe Encrypted App Backups** — Built-in **Borg + borgmatic** (`repokey` encrypted, deduplicated, `zstd` compressed) checkpoints SQLite WAL databases cleanly inside guest `ext4` and preserves backup history across VM forks.
+
+### ⚖️ How It Compares
+
+| Capability | Virtual Machine Manager | Docker / CLI Containers | QEMU / Heavy Emulators | Cloud Agent Sandboxes |
+| :--- | :---: | :---: | :---: | :---: |
+| **Real Linux GUI Desktop (XFCE)** | ✅ Native | ❌ Headless / X11 hacks | ✅ | ✅ |
+| **Built-in MCP Server & Semantic GUI Control** | ✅ 10 tools + AT-SPI2 | ❌ | ❌ | ⚠️ Cloud API only |
+| **100% Local & Private (`Virtualization.framework`)** | ✅ Near-native speed | ✅ | ⚠️ Emulation overhead | ❌ Paid per minute |
+| **Instant APFS Copy-on-Write VM Forking** | ✅ Sub-second | ❌ Image rebuilds | ⚠️ Full disk copies | ⚠️ Cloud snapshots |
+| **SQLite-Safe Encrypted App Backups (Borg)** | ✅ Built-in | ❌ Manual volumes | ❌ Full-disk images | ❌ Ephemeral |
 
 ---
 
