@@ -1,0 +1,45 @@
+name: Bug Report
+description: Report a crash, VM lifecycle bug, backup failure, or MCP tool issue
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Virtual Machine Manager
+        2. Clone a new Debian 13 VM...
+        3. Call `virtual_machine_...`
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Architecture
+      placeholder: "e.g. macOS 15.4 / macOS 26.0 (Apple M3 Max)"
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component
+      options:
+        - macOS App UI (SwiftUI / Virtualization.framework)
+        - MCP Server / AI Agent Tools (`virtual_machine_*`)
+        - Encrypted App Backups (Borg + borgmatic)
+        - Quick Start / Debian 13 Golden Image
+        - SSH / Terminal / VirtIO Console
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Error Output (Optional)
+      render: shell

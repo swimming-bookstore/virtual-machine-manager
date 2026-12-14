@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new VM capability, MCP tool enhancement, or workflow improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What workflow or pain point are you trying to solve?
+      placeholder: "e.g. When running an isolated Linux desktop app via Claude Code..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this working (CLI/MCP tool parameters, macOS HIG behavior, etc.).
+    validations:
+      required: true

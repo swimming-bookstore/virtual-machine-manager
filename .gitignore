@@ -1,4 +1,5 @@
 /virtual-machine-manager.app
+/dist/
 /*.mp4
 .DS_Store
 /.build/
