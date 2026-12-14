@@ -4,6 +4,37 @@ import CoreGraphics
 import Virtualization
 
 enum RustBridge {
+    private static var nextCallbackID: UInt64 = 0
+    private static var callbacks: [UInt64: () -> Void] = [:]
+
+    static let cNotifyThunk: vmm_notify_fn = { ctx in
+        DispatchQueue.main.async {
+            RustBridge.callbacks[ctx]?()
+        }
+    }
+
+    static func registerCallback(_ handler: @escaping () -> Void) -> UInt64 {
+        let install = { () -> UInt64 in
+            nextCallbackID &+= 1
+            if nextCallbackID == 0 { nextCallbackID = 1 }
+            let id = nextCallbackID
+            callbacks[id] = handler
+            return id
+        }
+        return Thread.isMainThread ? install() : DispatchQueue.main.sync(execute: install)
+    }
+
+    static func unregisterCallback(_ id: UInt64) {
+        guard id != 0 else { return }
+        if Thread.isMainThread {
+            callbacks.removeValue(forKey: id)
+        } else {
+            DispatchQueue.main.async {
+                callbacks.removeValue(forKey: id)
+            }
+        }
+    }
+
     static func packShort(_ s: String) -> vmm_str64_t {
         var out = vmm_str64_t()
         let utf8 = Array(s.utf8)
@@ -36,90 +67,22 @@ enum RustBridge {
         unpackOptionalShort(raw) ?? ""
     }
 
-    static func packInput(_ s: String) -> vmm_in_chunk_t {
-        let utf8 = Array(s.utf8)
-        let cap = 4080
-        if utf8.count <= cap {
-            var chunk = vmm_in_chunk_t()
-            chunk.len = UInt16(utf8.count)
-            chunk.finish = 1
-            if !utf8.isEmpty {
-                withUnsafeMutableBytes(of: &chunk.data) { dst in
-                    utf8.withUnsafeBytes { src in
-                        if let srcBase = src.baseAddress {
-                            dst.baseAddress?.copyMemory(from: srcBase, byteCount: utf8.count)
-                        }
-                    }
-                }
-            }
-            return chunk
+    static func withBytes<R>(_ s: String, _ body: (UnsafePointer<UInt8>?, Int) -> R) -> R {
+        var copy = s
+        return copy.withUTF8 { buf in
+            body(buf.baseAddress, buf.count)
         }
-        var streamID: UInt64 = 0
-        var offset = 0
-        while utf8.count - offset > cap {
-            var part = vmm_in_chunk_t()
-            part.stream_id = streamID
-            part.len = UInt16(cap)
-            part.finish = 0
-            withUnsafeMutableBytes(of: &part.data) { dst in
-                utf8.withUnsafeBytes { src in
-                    if let srcBase = src.baseAddress {
-                        dst.baseAddress?.copyMemory(from: srcBase.advanced(by: offset), byteCount: cap)
-                    }
-                }
-            }
-            streamID = vmm_in_push(part)
-            offset += cap
-        }
-        let tailCount = utf8.count - offset
-        var finalChunk = vmm_in_chunk_t()
-        finalChunk.stream_id = streamID
-        finalChunk.len = UInt16(tailCount)
-        finalChunk.finish = 1
-        if tailCount > 0 {
-            withUnsafeMutableBytes(of: &finalChunk.data) { dst in
-                utf8.withUnsafeBytes { src in
-                    if let srcBase = src.baseAddress {
-                        dst.baseAddress?.copyMemory(from: srcBase.advanced(by: offset), byteCount: tailCount)
-                    }
-                }
-            }
-        }
-        return finalChunk
     }
 
-    static func unpackOptionalOutput(_ first: vmm_out_chunk_t) -> (Int32, String?) {
-        guard first.present != 0 else { return (first.code, nil) }
-        let cap = 4080
-        if first.more == 0 {
-            let count = min(Int(first.len), cap)
-            guard count > 0 else { return (first.code, "") }
-            var copy = first.data
-            let str = withUnsafeBytes(of: &copy) { ptr in
-                String(decoding: UnsafeRawBufferPointer(start: ptr.baseAddress, count: count), as: UTF8.self)
-            }
-            return (first.code, str)
-        }
-        var acc = Data()
-        var cur = first
-        while true {
-            let count = min(Int(cur.len), cap)
-            if count > 0 {
-                var copy = cur.data
-                withUnsafeBytes(of: &copy) { ptr in
-                    if let base = ptr.baseAddress {
-                        acc.append(base.assumingMemoryBound(to: UInt8.self), count: count)
-                    }
-                }
-            }
-            guard cur.more != 0, cur.stream_id != 0 else { break }
-            cur = vmm_out_pull(cur.stream_id)
-        }
-        return (first.code, String(decoding: acc, as: UTF8.self))
+    static func unpackOptional(_ raw: vmm_buf_t) -> (Int32, String?) {
+        defer { vmm_buf_free(raw) }
+        guard raw.present != 0 else { return (raw.code, nil) }
+        guard let ptr = raw.ptr, raw.len > 0 else { return (raw.code, "") }
+        return (raw.code, String(decoding: UnsafeBufferPointer(start: ptr, count: raw.len), as: UTF8.self))
     }
 
-    static func unpackOutput(_ first: vmm_out_chunk_t) -> String {
-        unpackOptionalOutput(first).1 ?? ""
+    static func unpack(_ raw: vmm_buf_t) -> String {
+        unpackOptional(raw).1 ?? ""
     }
 
     static func call(_ payload: [String: Any]) -> (Int32, String) {
@@ -127,7 +90,8 @@ enum RustBridge {
               let json = String(data: data, encoding: .utf8) else {
             return (1, "")
         }
-        let (code, text) = unpackOptionalOutput(vmm_call(packInput(json)))
+        let raw = withBytes(json) { ptr, len in vmm_call(ptr, len) }
+        let (code, text) = unpackOptional(raw)
         return (code, text ?? "")
     }
 
@@ -147,7 +111,7 @@ enum WindowMetrics {
     static let quickStartWidth: CGFloat = 440
     static let quickStartMinHeight: CGFloat = 360
     static let splashWidth: CGFloat = 380
-    static let libraryMin = CGSize(width: 900, height: 560)
+    static let libraryMin = CGSize(width: 660, height: 560)
     private static let fallbackStage = CGSize(width: 1280, height: 800)
 
     /// Usable desktop area excluding the menu bar and the Dock.
@@ -267,7 +231,64 @@ enum Guest {
         config.audioDevices = (!isInstaller && attachAudio) ? [audio(hostOutput: hostAudio)] : []
         config.keyboards = (!isInstaller && keyboard) ? [VZUSBKeyboardConfiguration()] : []
         config.pointingDevices = pointer ? [VZUSBScreenCoordinatePointingDeviceConfiguration()] : []
+        config.consoleDevices = !isInstaller ? [spiceClipboard()] : []
         config.networkDevices = [try network(disk: disk, macText: prepared.mac)]
+        var shared: [VZDirectorySharingDeviceConfiguration] = []
+        if !isInstaller {
+            shared = Worker.shares(disk: disk).compactMap { item -> VZDirectorySharingDeviceConfiguration? in
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: item.hostPath, isDirectory: &isDir),
+                      isDir.boolValue,
+                      (try? VZVirtioFileSystemDeviceConfiguration.validateTag(item.tag)) != nil else {
+                    return nil
+                }
+                let dir = VZSharedDirectory(
+                    url: URL(fileURLWithPath: item.hostPath, isDirectory: true),
+                    readOnly: item.readOnly
+                )
+                let fs = VZVirtioFileSystemDeviceConfiguration(tag: item.tag)
+                fs.share = VZSingleDirectoryShare(directory: dir)
+                return fs
+            }
+        }
+        // `vmmssh` is attached to the installer VM too: the guest's sshd reads keys only from this share,
+        // so the first boot after the installer reboots can already pass SSH verification.
+        let sshKeysURL = disk.deletingLastPathComponent().appendingPathComponent("ssh-keys", isDirectory: true)
+        let sshMarkerURL = sshKeysURL.appendingPathComponent(".attached")
+        var sshIsDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: sshKeysURL.path, isDirectory: &sshIsDir),
+           sshIsDir.boolValue,
+           (try? VZVirtioFileSystemDeviceConfiguration.validateTag("vmmssh")) != nil {
+            let dir = VZSharedDirectory(url: sshKeysURL, readOnly: true)
+            let fs = VZVirtioFileSystemDeviceConfiguration(tag: "vmmssh")
+            fs.share = VZSingleDirectoryShare(directory: dir)
+            shared.append(fs)
+            try? Data("1\n".utf8).write(to: sshMarkerURL, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: sshMarkerURL)
+        }
+        if !shared.isEmpty {
+            config.directorySharingDevices = shared
+        }
+        if !isInstaller {
+            let vsockMarker = disk.deletingLastPathComponent().appendingPathComponent("vsock")
+            if FileManager.default.fileExists(atPath: vsockMarker.path) {
+                config.socketDevices = [VZVirtioSocketDeviceConfiguration()]
+            }
+            var inFD: Int32 = -1
+            var outFD: Int32 = -1
+            let openedConsole = RustBridge.withBytes(disk.path) { ptr, len in
+                vmm_console_open(ptr, len, &inFD, &outFD)
+            }
+            if openedConsole {
+                let serial = VZVirtioConsoleDeviceSerialPortConfiguration()
+                serial.attachment = VZFileHandleSerialPortAttachment(
+                    fileHandleForReading: FileHandle(fileDescriptor: inFD, closeOnDealloc: true),
+                    fileHandleForWriting: FileHandle(fileDescriptor: outFD, closeOnDealloc: true)
+                )
+                config.serialPorts = [serial]
+            }
+        }
         return config
     }
 
@@ -279,6 +300,17 @@ enum Guest {
         }
         sound.streams = [output]
         return sound
+    }
+
+    private static func spiceClipboard() -> VZVirtioConsoleDeviceConfiguration {
+        let console = VZVirtioConsoleDeviceConfiguration()
+        let port = VZVirtioConsolePortConfiguration()
+        port.name = VZSpiceAgentPortAttachment.spiceAgentPortName
+        let attachment = VZSpiceAgentPortAttachment()
+        attachment.sharesClipboard = true
+        port.attachment = attachment
+        console.ports[0] = port
+        return console
     }
 
     private static func network(disk: URL, macText: String?) throws -> VZVirtioNetworkDeviceConfiguration {
@@ -327,7 +359,7 @@ enum GuestHardware {
         return clamp(cpuCount: pair.0, memoryGB: pair.1)
     }
 
-    static func clamp(cpuCount: Int, memoryGB: Int) -> (cpu: Int, memoryGB: Int) {
+    static var bounds: (minCPU: Int, maxCPU: Int, minMemoryGB: Int, maxMemoryGB: Int) {
         let minCPU = max(1, VZVirtualMachineConfiguration.minimumAllowedCPUCount)
         let maxCPU = max(minCPU, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
         let gib: UInt64 = 1024 * 1024 * 1024
@@ -335,7 +367,12 @@ enum GuestHardware {
         let maxBytes = max(minBytes, VZVirtualMachineConfiguration.maximumAllowedMemorySize)
         let minGB = max(1, Int((minBytes + gib - 1) / gib))
         let maxGB = max(minGB, Int(maxBytes / gib))
-        return (min(max(cpuCount, minCPU), maxCPU), min(max(memoryGB, minGB), maxGB))
+        return (minCPU, maxCPU, minGB, maxGB)
+    }
+
+    static func clamp(cpuCount: Int, memoryGB: Int) -> (cpu: Int, memoryGB: Int) {
+        let b = bounds
+        return (min(max(cpuCount, b.minCPU), b.maxCPU), min(max(memoryGB, b.minMemoryGB), b.maxMemoryGB))
     }
 
     static func save(beside disk: URL, cpu: Int, memoryGB: Int) -> String? {
@@ -413,5 +450,38 @@ enum GuestPause {
 
     static func hasMachineID(beside disk: URL) -> Bool {
         Worker.status(disk: disk).machineID
+    }
+}
+
+/// Main-thread single-owner mapping from VM disk path to its running `VZVirtualMachine`
+/// so direct VirtIO vsock shell sessions connect over the hypervisor bus (zero locks).
+enum GuestVsockRegistry {
+    static let shellPort: UInt32 = 2222
+
+    private final class WeakVM {
+        weak var vm: VZVirtualMachine?
+        init(_ vm: VZVirtualMachine) { self.vm = vm }
+    }
+
+    private static var entries: [String: WeakVM] = [:]
+
+    static func register(disk: String, vm: VZVirtualMachine) {
+        guard !disk.isEmpty else { return }
+        let apply = { entries[disk] = WeakVM(vm) }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    static func unregister(disk: String, vm: VZVirtualMachine?) {
+        guard !disk.isEmpty else { return }
+        let apply = {
+            if let existing = entries[disk]?.vm, let vm, existing !== vm { return }
+            entries.removeValue(forKey: disk)
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    static func socketDevice(for disk: String) -> VZVirtioSocketDevice? {
+        guard !disk.isEmpty, Thread.isMainThread, let vm = entries[disk]?.vm else { return nil }
+        return vm.socketDevices.compactMap { $0 as? VZVirtioSocketDevice }.first
     }
 }

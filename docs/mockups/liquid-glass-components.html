@@ -1,0 +1,1165 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VMM — Component-by-Component Liquid Glass Catalog</title>
+<style>
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+
+    /* Dark Mode (Default) */
+    --bg-desktop: radial-gradient(circle at 18% 12%, #1d3557 0%, #101828 45%, #090d16 100%);
+    --bg-window: rgba(24, 26, 32, 0.72);
+    --bg-canvas: #16181d;
+    --bg-group: rgba(255, 255, 255, 0.055);
+    --bg-group-hover: rgba(255, 255, 255, 0.085);
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --divider: rgba(255, 255, 255, 0.08);
+
+    --text-primary: rgba(255, 255, 255, 0.94);
+    --text-secondary: rgba(255, 255, 255, 0.60);
+    --text-tertiary: rgba(255, 255, 255, 0.34);
+
+    --accent: #0a84ff;
+    --accent-glow: rgba(10, 132, 255, 0.42);
+    --green: #30d158;
+    --orange: #ff9f0a;
+    --red: #ff453a;
+
+    /* Liquid Glass tokens (macOS 26 Tahoe) */
+    --glass-bg: linear-gradient(180deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.07) 100%);
+    --glass-bg-hover: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.11) 100%);
+    --glass-border: rgba(255, 255, 255, 0.24);
+    --glass-specular: inset 0 1px 0.5px rgba(255, 255, 255, 0.42), inset 0 -0.5px 0.5px rgba(0, 0, 0, 0.25);
+    --glass-shadow: 0 6px 20px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.24);
+
+    --glass-prominent-bg: linear-gradient(180deg, rgba(36, 152, 255, 0.92) 0%, rgba(10, 118, 240, 0.86) 100%);
+    --glass-prominent-specular: inset 0 1px 1px rgba(255, 255, 255, 0.52), inset 0 -1px 1px rgba(0, 40, 120, 0.3);
+    --glass-prominent-shadow: 0 6px 18px rgba(10, 132, 255, 0.42), 0 1px 3px rgba(0, 0, 0, 0.28);
+
+    --glass-well: rgba(0, 0, 0, 0.28);
+    --glass-well-border: rgba(255, 255, 255, 0.08);
+
+    --input-bg: rgba(255, 255, 255, 0.065);
+    --input-border: rgba(255, 255, 255, 0.14);
+    --input-specular: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 1px 3px rgba(0, 0, 0, 0.25);
+
+    --knob-rest-bg: radial-gradient(120% 100% at 50% 12%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0.08) 55%, rgba(255,255,255,0.18) 100%);
+    --knob-rest-shadow: 0 3px 10px rgba(0,0,0,0.40), inset 0 1.25px 1px rgba(255,255,255,0.72), inset 0 -1px 1.5px rgba(255,255,255,0.22), 0 0 0 0.75px rgba(255,255,255,0.42);
+    --knob-drag-bg: radial-gradient(120% 100% at 50% 10%, rgba(255,255,255,0.46) 0%, rgba(255,255,255,0.06) 52%, rgba(255,255,255,0.24) 100%);
+    --knob-drag-shadow: 0 7px 22px rgba(0,0,0,0.48), inset 0 1.5px 1.5px rgba(255,255,255,0.88), inset 0 -1.5px 2px rgba(255,255,255,0.38), 0 0 0 0.85px rgba(255,255,255,0.62);
+  }
+
+  [data-theme="light"] {
+    --bg-desktop: radial-gradient(circle at 20% 10%, #dcebff 0%, #eef2f9 50%, #e4e8f0 100%);
+    --bg-window: rgba(250, 251, 254, 0.78);
+    --bg-canvas: #f2f4f8;
+    --bg-group: rgba(0, 0, 0, 0.036);
+    --bg-group-hover: rgba(0, 0, 0, 0.06);
+    --border-subtle: rgba(0, 0, 0, 0.08);
+    --divider: rgba(0, 0, 0, 0.08);
+
+    --text-primary: rgba(0, 0, 0, 0.88);
+    --text-secondary: rgba(0, 0, 0, 0.54);
+    --text-tertiary: rgba(0, 0, 0, 0.30);
+
+    --accent: #007aff;
+    --accent-glow: rgba(0, 122, 255, 0.30);
+    --green: #28cd41;
+    --orange: #ff9500;
+    --red: #ff3b30;
+
+    --glass-bg: linear-gradient(180deg, rgba(255,255,255,0.82) 0%, rgba(255,255,255,0.58) 100%);
+    --glass-bg-hover: linear-gradient(180deg, rgba(255,255,255,0.92) 0%, rgba(255,255,255,0.72) 100%);
+    --glass-border: rgba(255, 255, 255, 0.85);
+    --glass-specular: inset 0 1px 0.5px rgba(255, 255, 255, 0.95), inset 0 -0.5px 0.5px rgba(0, 0, 0, 0.06);
+    --glass-shadow: 0 4px 16px rgba(15, 23, 42, 0.10), 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+
+    --glass-prominent-bg: linear-gradient(180deg, rgba(22, 138, 255, 0.94) 0%, rgba(0, 108, 240, 0.92) 100%);
+    --glass-prominent-specular: inset 0 1px 1px rgba(255, 255, 255, 0.55), inset 0 -1px 1px rgba(0, 40, 120, 0.20);
+    --glass-prominent-shadow: 0 5px 14px rgba(0, 122, 255, 0.32), 0 1px 2px rgba(0, 0, 0, 0.12);
+
+    --glass-well: rgba(0, 0, 0, 0.065);
+    --glass-well-border: rgba(0, 0, 0, 0.06);
+
+    --input-bg: rgba(255, 255, 255, 0.72);
+    --input-border: rgba(0, 0, 0, 0.10);
+    --input-specular: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 1px 2px rgba(0, 0, 0, 0.04);
+
+    --knob-rest-bg: radial-gradient(120% 100% at 50% 12%, rgba(255,255,255,0.56) 0%, rgba(255,255,255,0.16) 56%, rgba(255,255,255,0.32) 100%);
+    --knob-rest-shadow: 0 3px 10px rgba(15,23,42,0.16), inset 0 1.25px 1px rgba(255,255,255,0.92), inset 0 -1px 1.5px rgba(0,0,0,0.06), 0 0 0 0.75px rgba(255,255,255,0.85);
+    --knob-drag-bg: radial-gradient(120% 100% at 50% 10%, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0.12) 52%, rgba(255,255,255,0.40) 100%);
+    --knob-drag-shadow: 0 7px 20px rgba(15,23,42,0.22), inset 0 1.5px 1.5px rgba(255,255,255,0.98), inset 0 -1.5px 2px rgba(0,0,0,0.08), 0 0 0 0.85px rgba(255,255,255,0.95);
+  }
+
+  [data-reduce-transparency="true"] .lg-surface,
+  [data-reduce-transparency="true"] .lg-btn,
+  [data-reduce-transparency="true"] .lg-circle,
+  [data-reduce-transparency="true"] .lg-tab-pill,
+  [data-reduce-transparency="true"] .lg-seg-pill,
+  [data-reduce-transparency="true"] .lg-input {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  [data-reduce-transparency="true"][data-theme="dark"] .lg-btn,
+  [data-reduce-transparency="true"][data-theme="dark"] .lg-circle {
+    background: #2c2f36 !important;
+    border-color: rgba(255,255,255,0.2) !important;
+  }
+  [data-reduce-transparency="true"][data-theme="light"] .lg-btn,
+  [data-reduce-transparency="true"][data-theme="light"] .lg-circle {
+    background: #ffffff !important;
+    border-color: rgba(0,0,0,0.18) !important;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg-desktop);
+    color: var(--text-primary);
+    min-height: 100vh;
+    padding: 28px 32px 64px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Floating Top Bar */
+  .topbar {
+    position: sticky;
+    top: 16px;
+    z-index: 100;
+    max-width: 1180px;
+    margin: 0 auto 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+  }
+  .topbar-title {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .topbar-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(10, 132, 255, 0.18);
+    color: var(--accent);
+  }
+  .topbar-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Shared Liquid Glass Primitives */
+  .lg-btn {
+    appearance: none;
+    border: 0.5px solid var(--glass-border);
+    background: var(--glass-bg);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s, box-shadow 0.15s;
+    user-select: none;
+  }
+  .lg-btn:hover { background: var(--glass-bg-hover); }
+  .lg-btn:active { transform: scale(0.96); }
+  .lg-btn.lg-lg { height: 34px; padding: 0 16px; font-size: 13px; font-weight: 600; }
+  .lg-btn.lg-prominent {
+    background: var(--glass-prominent-bg);
+    border-color: rgba(255,255,255,0.32);
+    box-shadow: var(--glass-prominent-shadow), var(--glass-prominent-specular);
+    color: #fff;
+  }
+  .lg-btn.lg-prominent:hover { filter: brightness(1.08); }
+  .lg-btn:disabled { opacity: 0.42; pointer-events: none; }
+
+  .lg-circle {
+    appearance: none;
+    border: 0.5px solid var(--glass-border);
+    background: var(--glass-bg);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+    color: var(--text-primary);
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s;
+  }
+  .lg-circle:hover { background: var(--glass-bg-hover); transform: scale(1.05); }
+  .lg-circle:active { transform: scale(0.93); }
+  .lg-circle.sm { width: 24px; height: 24px; font-size: 11px; }
+  .lg-circle.hero {
+    width: 56px;
+    height: 56px;
+    font-size: 20px;
+    background: radial-gradient(120% 100% at 50% 15%, rgba(255,255,255,0.28) 0%, rgba(255,255,255,0.10) 100%);
+    color: #fff;
+    border-color: rgba(255,255,255,0.36);
+  }
+
+  /* Page Grid */
+  .container {
+    max-width: 1180px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .intro {
+    padding: 4px 6px 8px;
+  }
+  .intro h1 {
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    margin-bottom: 6px;
+  }
+  .intro p {
+    font-size: 13.5px;
+    color: var(--text-secondary);
+    max-width: 780px;
+    line-height: 1.5;
+  }
+
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+  }
+  @media (max-width: 900px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+
+  .card {
+    border-radius: 20px;
+    background: var(--bg-window);
+    backdrop-filter: blur(28px);
+    -webkit-backdrop-filter: blur(28px);
+    border: 0.5px solid var(--border-subtle);
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.18);
+  }
+  .card.full { grid-column: 1 / -1; }
+
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .card-num {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    margin-bottom: 2px;
+  }
+  .card-title {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  .card-file {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+    background: var(--bg-group);
+    padding: 3px 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .card-note {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.48;
+  }
+  .card-note strong { color: var(--text-primary); font-weight: 600; }
+
+  .compare {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 640px) {
+    .compare { grid-template-columns: 1fr; }
+  }
+  .pane {
+    border-radius: 14px;
+    background: var(--bg-group);
+    border: 0.5px solid var(--border-subtle);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .pane.new {
+    background: linear-gradient(180deg, rgba(10,132,255,0.06) 0%, var(--bg-group) 100%);
+    border-color: rgba(10,132,255,0.22);
+  }
+  .pane-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .pane.new .pane-label { color: var(--accent); }
+
+  /* 1. LIQUID GLASS SLIDER (Drag Bar + Morphing Glass Lens Thumb) */
+  .slider-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .slider-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+  .slider-val {
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+  }
+  .slider-bounds {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Legacy flat slider */
+  .legacy-slider {
+    width: 100%;
+    height: 4px;
+    appearance: none;
+    background: rgba(128,128,128,0.3);
+    border-radius: 999px;
+    outline: none;
+  }
+  .legacy-slider::-webkit-slider-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: #d8dce3;
+    border: 0.5px solid rgba(0,0,0,0.25);
+    cursor: pointer;
+  }
+
+  /* Liquid Glass Interactive Slider */
+  .lg-slider-wrap {
+    position: relative;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    user-select: none;
+    touch-action: none;
+  }
+  .lg-slider-track {
+    position: relative;
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.12) 100%);
+    backdrop-filter: blur(10px) saturate(140%);
+    -webkit-backdrop-filter: blur(10px) saturate(140%);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.28), inset 0 -0.5px 0.5px rgba(255,255,255,0.18), 0 0 0 0.5px rgba(255,255,255,0.12);
+    overflow: hidden;
+  }
+  [data-theme="light"] .lg-slider-track {
+    background: linear-gradient(180deg, rgba(0,0,0,0.07) 0%, rgba(0,0,0,0.04) 100%);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.10), inset 0 -0.5px 0.5px rgba(255,255,255,0.85), 0 0 0 0.5px rgba(0,0,0,0.08);
+  }
+  .lg-slider-locked {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: repeating-linear-gradient(-45deg, rgba(140,140,150,0.18), rgba(140,140,150,0.18) 3px, transparent 3px, transparent 6px);
+    border-right: 1px solid rgba(255,255,255,0.22);
+  }
+  .lg-slider-fill {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(96, 186, 255, 0.88) 0%, rgba(10, 132, 255, 0.72) 55%, rgba(0, 102, 235, 0.82) 100%);
+    backdrop-filter: blur(8px) saturate(180%);
+    -webkit-backdrop-filter: blur(8px) saturate(180%);
+    box-shadow: inset 0 1px 0.75px rgba(255,255,255,0.68), inset 0 -0.75px 1px rgba(0,40,130,0.35), 0 0 12px var(--accent-glow);
+  }
+  .lg-slider-fill::after {
+    content: "";
+    position: absolute;
+    left: 3px; right: 3px; top: 1px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.58) 50%, rgba(255,255,255,0.72) 100%);
+  }
+  .lg-slider-thumb {
+    position: absolute;
+    top: 50%;
+    width: 32px;
+    height: 19px;
+    border-radius: 999px;
+    transform: translate(-50%, -50%);
+    background: var(--knob-rest-bg);
+    backdrop-filter: blur(4px) brightness(1.12) saturate(160%);
+    -webkit-backdrop-filter: blur(4px) brightness(1.12) saturate(160%);
+    box-shadow: var(--knob-rest-shadow);
+    transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+                height 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+                background 0.18s ease,
+                box-shadow 0.18s ease,
+                backdrop-filter 0.18s ease;
+    pointer-events: none;
+  }
+  .lg-slider-thumb::after {
+    content: "";
+    position: absolute;
+    inset: 2px 5px auto 5px;
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.68), rgba(255,255,255,0));
+  }
+  /* Intensified Clear Refractive Liquid Glass Lens when dragging! */
+  .lg-slider-wrap.dragging .lg-slider-thumb {
+    width: 38px;
+    height: 24px;
+    background: var(--knob-drag-bg);
+    backdrop-filter: blur(3px) brightness(1.20) contrast(1.08) saturate(175%);
+    -webkit-backdrop-filter: blur(3px) brightness(1.20) contrast(1.08) saturate(175%);
+    box-shadow: var(--knob-drag-shadow);
+  }
+  .lg-slider-wrap.dragging .lg-slider-thumb::after {
+    height: 5px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.85), rgba(255,255,255,0));
+  }
+  .lg-slider-tip {
+    position: absolute;
+    bottom: 32px;
+    transform: translateX(-50%) scale(0.88);
+    opacity: 0;
+    pointer-events: none;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    background: var(--glass-bg);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+    color: var(--text-primary);
+    transition: opacity 0.15s, transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+    white-space: nowrap;
+  }
+  .lg-slider-wrap.dragging .lg-slider-tip {
+    opacity: 1;
+    transform: translateX(-50%) scale(1);
+  }
+
+  /* 2. LIQUID GLASS TABS (Morphing Active Glass Pill) */
+  .tab-strip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--glass-well);
+    border: 0.5px solid var(--glass-well-border);
+  }
+  .tab-strip.legacy {
+    background: rgba(255,255,255,0.08);
+  }
+  .tab-item {
+    position: relative;
+    z-index: 2;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: color 0.15s;
+  }
+  .tab-item.active { color: var(--text-primary); }
+  .tab-strip.legacy .tab-item.active {
+    background: rgba(150,150,160,0.32);
+  }
+  .lg-tab-pill {
+    position: absolute;
+    z-index: 1;
+    top: 3px;
+    bottom: 3px;
+    border-radius: 999px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(16px) saturate(180%);
+    -webkit-backdrop-filter: blur(16px) saturate(180%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: 0 2px 10px rgba(0,0,0,0.22), var(--glass-specular);
+    transition: left 0.26s cubic-bezier(0.22, 1, 0.36, 1), width 0.26s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  /* Status Dot */
+  .dot {
+    width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0;
+  }
+  .dot.green { background: var(--green); box-shadow: 0 0 8px rgba(48, 209, 88, 0.65); }
+  .dot.orange { background: var(--orange); box-shadow: 0 0 7px rgba(255, 159, 10, 0.55); }
+  .dot.off { background: var(--text-tertiary); }
+
+  /* 3. TEXT INPUTS (Concentric Liquid Glass Inputs) */
+  .legacy-input {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(128,128,128,0.35);
+    background: rgba(0,0,0,0.18);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    outline: none;
+    width: 100%;
+  }
+  .lg-input {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 10px;
+    border: 0.5px solid var(--input-border);
+    background: var(--input-bg);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: var(--input-specular);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    outline: none;
+    width: 100%;
+    transition: border-color 0.16s, box-shadow 0.16s, background 0.16s;
+  }
+  .lg-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-glow), var(--input-specular);
+  }
+  .lg-input.mono { font-family: var(--font-mono); font-size: 12px; }
+  .lg-input.pill { border-radius: 999px; height: 38px; padding: 0 14px; }
+
+  /* 4. POP-UP MENU */
+  .menu-wrap { position: relative; display: inline-block; }
+  .lg-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    min-width: 185px;
+    padding: 5px;
+    border-radius: 14px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(28px) saturate(200%);
+    -webkit-backdrop-filter: blur(28px) saturate(200%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: 0 14px 36px rgba(0,0,0,0.38), var(--glass-specular);
+    display: none;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 40;
+  }
+  .lg-popover.open { display: flex; }
+  .lg-popover-item {
+    padding: 6px 10px;
+    border-radius: 9px;
+    font-size: 12.5px;
+    color: var(--text-primary);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    cursor: pointer;
+    border: none;
+    background: transparent;
+    text-align: left;
+  }
+  .lg-popover-item:hover { background: var(--accent); color: #fff; }
+
+  /* 5. PROGRESS BARS */
+  .lg-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--glass-well);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.25);
+    overflow: hidden;
+    position: relative;
+  }
+  .lg-progress-fill {
+    height: 100%;
+    width: 64%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(10,132,255,0.85), #5ac8fa);
+    box-shadow: 0 0 12px var(--accent-glow);
+    position: relative;
+  }
+  .lg-progress-fill::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(90deg, transparent, rgba(255,255,255,0.55), transparent);
+    animation: shimmer 2s infinite;
+  }
+  .lg-progress-indet {
+    position: absolute;
+    top: 0; bottom: 0;
+    width: 38%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, transparent, #38a0ff, #7cd4ff, transparent);
+    animation: indet 1.5s ease-in-out infinite;
+  }
+  @keyframes shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(140%); }
+  }
+  @keyframes indet {
+    0% { left: -40%; }
+    100% { left: 105%; }
+  }
+
+  /* 6. ROW ACTION HOVER GLASS PILL */
+  .row-demo {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--bg-group);
+    font-size: 12.5px;
+  }
+  .row-icon-btn {
+    width: 24px; height: 24px;
+    border-radius: 50%;
+    border: 0.5px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.15s;
+  }
+  .row-icon-btn:hover {
+    color: var(--text-primary);
+    background: var(--glass-bg);
+    border-color: var(--glass-border);
+    box-shadow: var(--glass-specular), 0 2px 8px rgba(0,0,0,0.2);
+  }
+  .row-icon-btn.danger:hover {
+    color: var(--red);
+    background: rgba(255, 69, 58, 0.16);
+    border-color: rgba(255, 69, 58, 0.35);
+  }
+
+  /* 7. DISCLOSURE */
+  .disc-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 3px 8px 3px 6px;
+    border-radius: 999px;
+    transition: background 0.15s, color 0.15s;
+  }
+  .disc-btn:hover { background: var(--bg-group-hover); color: var(--text-primary); }
+  .disc-chev { display: inline-block; transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+  .disc-btn.open .disc-chev { transform: rotate(90deg); }
+  .log-box {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.55;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--bg-group);
+    color: var(--text-secondary);
+    display: none;
+  }
+  .log-box.open { display: block; }
+
+  .hero-stage {
+    height: 116px;
+    border-radius: 14px;
+    background: radial-gradient(circle at 50% 45%, #233349 0%, #0d1117 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+  }
+  .flex-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pill-badge {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-group-hover);
+    color: var(--text-secondary);
+    border: 0.5px solid var(--border-subtle);
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-title">
+    <span>Virtual Machine Manager</span>
+    <span class="topbar-badge">Liquid Glass Component Audit</span>
+  </div>
+  <div class="topbar-controls">
+    <button class="lg-btn" id="toggleTheme">Light Mode</button>
+    <button class="lg-btn" id="toggleRT">Reduce Transparency: Off</button>
+    <a class="lg-btn lg-prominent" href="liquid-glass-forms.html" style="text-decoration:none;">View Form Redesign →</a>
+  </div>
+</div>
+
+<div class="container">
+  <div class="intro">
+    <h1>Component-by-Component Liquid Glass Review</h1>
+    <p>Every interactive component in <code>Sources/</code> audited against macOS 26 Tahoe Liquid Glass HIG. Try dragging the sliders, switching tabs, opening the pop-up menu, focusing inputs, and toggling Light/Dark or Reduce Transparency above.</p>
+  </div>
+
+  <div class="grid">
+
+    <!-- 1. SLIDER / DRAG BAR -->
+    <section class="card full">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 01 · Interactive Drag Bar</div>
+          <div class="card-title">Slider &amp; ClampedSlider — Morphing Liquid Glass Lens Thumb</div>
+        </div>
+        <span class="card-file">Install.swift · MachineSettings / ClampedSlider</span>
+      </div>
+      <p class="card-note">
+        <strong>Research finding (macOS 26 Tahoe):</strong> Native sliders use an elongated capsule thumb that <strong>transforms into clear refractive Liquid Glass</strong> when dragged — expanding smoothly with a bright specular rim and optical lensing over the track. Migrating <code>ClampedSlider</code> from legacy AppKit <code>NSSlider</code> to pure SwiftUI with <code>.glassEffect(.regular.interactive(), in: .capsule)</code> (switching to clear refraction + optional floating glass value pill while dragging) fixes Tahoe rendering and gives CPU, Memory, and Storage identical tactile physics.
+      </p>
+      <div class="compare">
+        <div class="pane">
+          <div class="pane-label"><span>Current (Legacy NSSlider)</span><span>Static circular knob</span></div>
+          <div class="slider-row">
+            <div class="slider-meta"><span>Storage</span><span class="slider-val">64 GB</span></div>
+            <input type="range" class="legacy-slider" min="8" max="510" value="64" />
+            <div class="slider-bounds"><span>8 GB</span><span>510 GB</span></div>
+          </div>
+        </div>
+        <div class="pane new">
+          <div class="pane-label"><span>Liquid Glass (Try Dragging!)</span><span>Always-transparent glass lens</span></div>
+          <div class="slider-row">
+            <div class="slider-meta">
+              <span>Storage <span style="color:var(--text-secondary);font-size:11px;">(min floor 40 GB locked)</span></span>
+              <span class="slider-val" id="storageReadout">160 GB</span>
+            </div>
+            <div class="lg-slider-wrap" id="lgStorageSlider" data-min="0" data-max="510" data-allowed-min="40" data-val="160" data-unit="GB">
+              <div class="lg-slider-track">
+                <div class="lg-slider-locked" style="width: 7.8%;"></div>
+                <div class="lg-slider-fill" style="width: 31.4%;"></div>
+              </div>
+              <div class="lg-slider-tip" style="left: 31.4%;">160 GB</div>
+              <div class="lg-slider-thumb" style="left: 31.4%;"></div>
+            </div>
+            <div class="slider-bounds"><span>40 GB</span><span>510 GB</span></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. BROWSER TAB BAR & TERMINAL SUB-TABS -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 02 · Tab Strips</div>
+          <div class="card-title">Browser Tab Bar &amp; Terminal Sub-Tabs</div>
+        </div>
+        <span class="card-file">Welcome.swift / SidePanel.swift</span>
+      </div>
+      <p class="card-note">
+        Currently the active tab uses a flat <code>quaternaryLabelColor</code> fill. Upgrading to a recessed well with a <strong>sliding Liquid Glass active pill</strong> (<code>matchedGeometryEffect</code> + <code>GlassEffectContainer</code>) eliminates glass-on-glass and matches Safari/Tahoe tab physics.
+      </p>
+      <div class="compare" style="grid-template-columns:1fr;">
+        <div class="pane">
+          <div class="pane-label"><span>Current</span><span>Flat quaternary fill</span></div>
+          <div class="flex-row">
+            <div class="tab-strip legacy">
+              <button class="tab-item active"><span class="dot green"></span>Debian Anki ×</button>
+              <button class="tab-item"><span class="dot orange"></span>Obsidian</button>
+              <button class="tab-item">+ New Tab</button>
+            </div>
+          </div>
+        </div>
+        <div class="pane new">
+          <div class="pane-label"><span>Liquid Glass (Click tabs to glide!)</span><span>Morphing glass pill</span></div>
+          <div class="flex-row">
+            <div class="tab-strip" id="lgTabStrip">
+              <div class="lg-tab-pill" id="lgTabPill"></div>
+              <button class="tab-item active" data-tab="0"><span class="dot green"></span>Debian Anki <span style="opacity:.6">×</span></button>
+              <button class="tab-item" data-tab="1"><span class="dot orange"></span>Obsidian</button>
+              <button class="tab-item" data-tab="2">+ New Tab</button>
+            </div>
+            <button class="lg-circle" title="New Tab">+</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. INSPECTOR SEGMENTED CONTROL -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 03 · Segmented Control</div>
+          <div class="card-title">Inspector Tool Picker (Terminal / Backups / Updates / Settings)</div>
+        </div>
+        <span class="card-file">SidePanel.swift · toolPicker</span>
+      </div>
+      <p class="card-note">
+        Native macOS 26 <code>Picker(.segmented)</code> with a recessed track and gliding Liquid Glass selection capsule, paired with trailing glass action circles inside a unified toolbar.
+      </p>
+      <div class="pane new">
+        <div class="pane-label"><span>Liquid Glass Inspector Toolbar (Click icons!)</span><span>⌥⌘1 – ⌥⌘4</span></div>
+        <div class="flex-row" style="justify-content: space-between;">
+          <div class="tab-strip" id="lgSegStrip">
+            <div class="lg-tab-pill" id="lgSegPill"></div>
+            <button class="tab-item active" title="Terminal ⌥⌘1" style="padding:0 12px;">⌘_</button>
+            <button class="tab-item" title="Backups ⌥⌘2" style="padding:0 12px;">⌸</button>
+            <button class="tab-item" title="Updates ⌥⌘3" style="padding:0 12px;">↻</button>
+            <button class="tab-item" title="Settings ⌥⌘4" style="padding:0 12px;">⚙</button>
+          </div>
+          <div class="flex-row">
+            <button class="lg-circle" title="Open in Terminal.app">↗</button>
+            <button class="lg-circle" title="Hide Inspector ⌥⌘I">◧</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. TEXT FIELDS & SEARCH -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 04 · Text Inputs</div>
+          <div class="card-title">Form TextFields &amp; New Tab Search Pill</div>
+        </div>
+        <span class="card-file">Install.swift / Backups.swift / Welcome.swift</span>
+      </div>
+      <p class="card-note">
+        Replace flat <code>.roundedBorder</code> text boxes with <strong>concentric translucent inputs</strong> (<code>R_inner = R_outer − p</code>), 0.5pt top specular edge, and soft accent refraction bloom on focus.
+      </p>
+      <div class="compare">
+        <div class="pane">
+          <div class="pane-label"><span>Current (.roundedBorder)</span></div>
+          <input class="legacy-input" value="/home/debian/notes" />
+          <input class="legacy-input" value="64" style="width:64px;text-align:right;" />
+        </div>
+        <div class="pane new">
+          <div class="pane-label"><span>Liquid Glass (Click to focus)</span></div>
+          <input class="lg-input mono" value="/home/debian/notes" placeholder="Path" />
+          <div class="flex-row">
+            <input class="lg-input" value="64" style="width:72px;text-align:right;font-variant-numeric:tabular-nums;" />
+            <span style="font-size:12.5px;color:var(--text-secondary);">GB</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. BUTTONS (ALL 5 TIERS) -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 05 · Buttons</div>
+          <div class="card-title">5-Tier Liquid Glass Button Hierarchy</div>
+        </div>
+        <span class="card-file">SidePanel.swift · vmmGlass*</span>
+      </div>
+      <p class="card-note">
+        Prominent accent glass, regular glass, circular icon glass, 56pt clear glass hero Play button over VM canvas, and quiet row icons that bloom into tiny glass pills on hover.
+      </p>
+      <div class="pane new">
+        <div class="flex-row">
+          <button class="lg-btn lg-prominent">Back Up Now</button>
+          <button class="lg-btn">Show in Finder</button>
+          <button class="lg-btn">Choose…</button>
+          <button class="lg-circle sm" title="Add">+</button>
+          <button class="lg-circle sm" title="Copy Log">⧉</button>
+        </div>
+        <div class="hero-stage">
+          <button class="lg-circle hero" title="Start / Resume VM">▶</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. POP-UP MENU PICKER -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 06 · Pop-Up Menus</div>
+          <div class="card-title">Mutually Exclusive Glass Pop-Up Pickers</div>
+        </div>
+        <span class="card-file">Backups.swift · glassMenuPicker</span>
+      </div>
+      <p class="card-note">
+        Interactive Liquid Glass capsule trigger with dual chevron; expands into an elevated concentric Liquid Glass popover menu (click below to test).
+      </p>
+      <div class="pane new" style="min-height:110px;">
+        <div class="flex-row">
+          <div class="menu-wrap">
+            <button class="lg-btn" id="modeMenuBtn">Source Directories <span style="opacity:.6;font-size:10px;">⌄</span></button>
+            <div class="lg-popover" id="modePopover">
+              <button class="lg-popover-item" data-val="Source Directories"><span>Source Directories</span><span>✓</span></button>
+              <button class="lg-popover-item" data-val="Patterns"><span>Patterns</span><span></span></button>
+            </div>
+          </div>
+          <div class="menu-wrap">
+            <button class="lg-btn" style="font-family:var(--font-mono);">R <span style="opacity:.6;font-size:10px;">⌄</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. PROGRESS BARS -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 07 · Progress Indicators</div>
+          <div class="card-title">Luminous Determinate &amp; Indeterminate Tracks</div>
+        </div>
+        <span class="card-file">QuickStart.swift / SidePanel.swift</span>
+      </div>
+      <p class="card-note">
+        Recessed translucent track well with a glowing accent liquid fill + specular light sweep for downloads, backups, and APT updates.
+      </p>
+      <div class="pane new">
+        <div class="slider-row">
+          <div class="slider-meta"><span style="font-size:12px;">Downloading Debian 13…</span><span class="slider-val">64%</span></div>
+          <div class="lg-progress-track"><div class="lg-progress-fill"></div></div>
+        </div>
+        <div class="slider-row" style="margin-top:4px;">
+          <div class="slider-meta"><span style="font-size:12px;">Backing up…</span><span class="slider-val">142 MB copied</span></div>
+          <div class="lg-progress-track"><div class="lg-progress-indet"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. INLINE ROW ACTIONS & BADGES -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 08 · Row Actions &amp; Status</div>
+          <div class="card-title">Always-Visible Row Icons + Hover Glass Bloom</div>
+        </div>
+        <span class="card-file">SidePanel.swift · VMMRowIconButton</span>
+      </div>
+      <p class="card-note">
+        Preserves the HIG rule that row actions are always visible (never hover-only), while adding a crisp Liquid Glass circle bloom on hover (red-tinted glass for destructive actions).
+      </p>
+      <div class="pane new">
+        <div class="row-demo">
+          <div class="flex-row">
+            <span class="dot green"></span>
+            <span>Today, 18:02</span>
+            <span class="pill-badge">Open</span>
+          </div>
+          <div class="flex-row" style="gap:4px;">
+            <span class="slider-val" style="margin-right:6px;">412 MB</span>
+            <button class="row-icon-btn" title="Restore…">↺</button>
+            <button class="row-icon-btn danger" title="Delete…">🗑</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 9. DISCLOSURE & LOG -->
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-num">Component 09 · Disclosure Control</div>
+          <div class="card-title">Animated Log Disclosure + Glass Copy Circle</div>
+        </div>
+        <span class="card-file">Updates.swift · logSection</span>
+      </div>
+      <p class="card-note">
+        Smooth chevron rotation with pill hover state; expands to reveal the quiet monospaced log surface and a circular Liquid Glass copy button.
+      </p>
+      <div class="pane new">
+        <div class="flex-row" style="justify-content:space-between;">
+          <button class="disc-btn open" id="discBtn"><span class="disc-chev">›</span> Log</button>
+          <button class="lg-circle sm" id="copyBtn" title="Copy Log">⧉</button>
+        </div>
+        <div class="log-box open" id="logBox">
+          Get:1 http://deb.debian.org/debian trixie InRelease [142 kB]<br/>
+          Unpacking openssl (3.5.1-1) over (3.5.0-2) …<br/>
+          Setting up openssl (3.5.1-1) …
+        </div>
+      </div>
+    </section>
+
+  </div>
+</div>
+
+<script>
+  // Theme & Reduce Transparency toggles
+  const html = document.documentElement;
+  const toggleTheme = document.getElementById('toggleTheme');
+  toggleTheme.addEventListener('click', () => {
+    const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    html.setAttribute('data-theme', next);
+    toggleTheme.textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+  });
+
+  const toggleRT = document.getElementById('toggleRT');
+  toggleRT.addEventListener('click', () => {
+    const cur = html.getAttribute('data-reduce-transparency') === 'true';
+    html.setAttribute('data-reduce-transparency', String(!cur));
+    toggleRT.textContent = `Reduce Transparency: ${!cur ? 'On' : 'Off'}`;
+  });
+
+  // 1. Liquid Glass Slider physics
+  function initGlassSlider(el, readoutEl) {
+    const min = Number(el.dataset.min);
+    const max = Number(el.dataset.max);
+    const allowedMin = Number(el.dataset.allowedMin ?? min);
+    const unit = el.dataset.unit || '';
+    const fill = el.querySelector('.lg-slider-fill');
+    const thumb = el.querySelector('.lg-slider-thumb');
+    const tip = el.querySelector('.lg-slider-tip');
+
+    function setFromClientX(clientX) {
+      const rect = el.getBoundingClientRect();
+      const rawPct = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      let val = Math.round(min + rawPct * (max - min));
+      val = Math.max(allowedMin, Math.min(max, val));
+      const pct = ((val - min) / (max - min)) * 100;
+      fill.style.width = pct + '%';
+      thumb.style.left = pct + '%';
+      if (tip) {
+        tip.style.left = pct + '%';
+        tip.textContent = `${val} ${unit}`;
+      }
+      if (readoutEl) readoutEl.textContent = `${val} ${unit}`;
+    }
+
+    el.addEventListener('pointerdown', (e) => {
+      el.classList.add('dragging');
+      el.setPointerCapture(e.pointerId);
+      setFromClientX(e.clientX);
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!el.classList.contains('dragging')) return;
+      setFromClientX(e.clientX);
+    });
+    const end = () => el.classList.remove('dragging');
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  }
+  initGlassSlider(document.getElementById('lgStorageSlider'), document.getElementById('storageReadout'));
+
+  // 2 & 3. Sliding Liquid Glass Pill for Tab Strip & Segmented Control
+  function initGlidingPill(stripId, pillId) {
+    const strip = document.getElementById(stripId);
+    const pill = document.getElementById(pillId);
+    const items = Array.from(strip.querySelectorAll('.tab-item'));
+    function moveTo(btn) {
+      items.forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      pill.style.left = btn.offsetLeft + 'px';
+      pill.style.width = btn.offsetWidth + 'px';
+    }
+    items.forEach(btn => btn.addEventListener('click', () => moveTo(btn)));
+    requestAnimationFrame(() => moveTo(items[0]));
+    window.addEventListener('resize', () => {
+      const active = strip.querySelector('.tab-item.active');
+      if (active) moveTo(active);
+    });
+  }
+  initGlidingPill('lgTabStrip', 'lgTabPill');
+  initGlidingPill('lgSegStrip', 'lgSegPill');
+
+  // 6. Pop-up menu
+  const modeBtn = document.getElementById('modeMenuBtn');
+  const modePop = document.getElementById('modePopover');
+  modeBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    modePop.classList.toggle('open');
+  });
+  modePop.querySelectorAll('.lg-popover-item').forEach(item => {
+    item.addEventListener('click', () => {
+      const val = item.dataset.val;
+      modeBtn.innerHTML = `${val} <span style="opacity:.6;font-size:10px;">⌄</span>`;
+      modePop.querySelectorAll('.lg-popover-item').forEach(i => i.lastElementChild.textContent = i === item ? '✓' : '');
+      modePop.classList.remove('open');
+    });
+  });
+  document.addEventListener('click', () => modePop.classList.remove('open'));
+
+  // 9. Disclosure + Copy
+  const discBtn = document.getElementById('discBtn');
+  const logBox = document.getElementById('logBox');
+  discBtn.addEventListener('click', () => {
+    discBtn.classList.toggle('open');
+    logBox.classList.toggle('open');
+  });
+  const copyBtn = document.getElementById('copyBtn');
+  copyBtn.addEventListener('click', () => {
+    copyBtn.textContent = '✓';
+    copyBtn.style.color = 'var(--accent)';
+    setTimeout(() => { copyBtn.textContent = '⧉'; copyBtn.style.color = ''; }, 1400);
+  });
+</script>
+</body>
+</html>

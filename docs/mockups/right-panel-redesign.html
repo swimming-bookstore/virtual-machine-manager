@@ -1,0 +1,970 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VMM — Right Panel Redesign</title>
+<style>
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+
+    /* macOS 26 Tahoe Liquid Glass — Dark */
+    --wallpaper:
+      radial-gradient(900px 560px at 14% 8%, rgba(44, 108, 214, 0.42) 0%, transparent 62%),
+      radial-gradient(760px 520px at 88% 24%, rgba(124, 58, 168, 0.30) 0%, transparent 58%),
+      linear-gradient(160deg, #0b101b 0%, #0e1422 52%, #090c14 100%);
+    --win-bg: rgba(24, 25, 30, 0.92);
+    --toolbar-bg: rgba(28, 29, 35, 0.78);
+    --inspector-bg: rgba(28, 30, 36, 0.88);
+    --surface: rgba(255, 255, 255, 0.055);
+    --surface-hover: rgba(255, 255, 255, 0.085);
+    --surface-edge: rgba(255, 255, 255, 0.08);
+    --surface-hi: inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+    --sep: rgba(255, 255, 255, 0.08);
+
+    --label: rgba(255, 255, 255, 0.93);
+    --label-2: rgba(255, 255, 255, 0.55);
+    --label-3: rgba(255, 255, 255, 0.28);
+
+    --accent: #0a84ff;
+    --accent-soft: rgba(10, 132, 255, 0.18);
+    --green: #30d158;
+    --orange: #ff9f0a;
+
+    --glass: linear-gradient(180deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.07) 100%);
+    --glass-hover: linear-gradient(180deg, rgba(255,255,255,0.23) 0%, rgba(255,255,255,0.11) 100%);
+    --glass-active: linear-gradient(180deg, rgba(255,255,255,0.26) 0%, rgba(255,255,255,0.14) 100%);
+    --glass-border: rgba(255, 255, 255, 0.20);
+    --glass-hi: inset 0 0.75px 0 rgba(255, 255, 255, 0.36), inset 0 -0.5px 0 rgba(0, 0, 0, 0.22);
+    --glass-shadow: 0 4px 14px rgba(0, 0, 0, 0.34), 0 1px 2px rgba(0, 0, 0, 0.24);
+
+    --prominent: linear-gradient(180deg, rgba(36, 152, 255, 0.96) 0%, rgba(10, 120, 242, 0.92) 100%);
+    --prominent-hi: inset 0 1px 0.5px rgba(255, 255, 255, 0.45);
+    --prominent-shadow: 0 4px 14px rgba(10, 132, 255, 0.36);
+
+    --rail: rgba(255, 255, 255, 0.075);
+    --rail-border: rgba(255, 255, 255, 0.12);
+    --input-bg: rgba(0, 0, 0, 0.28);
+    --input-border: rgba(255, 255, 255, 0.14);
+    --track-bg: rgba(255, 255, 255, 0.12);
+    --knob-bg: radial-gradient(120% 100% at 50% 12%, rgba(255,255,255,0.38) 0%, rgba(255,255,255,0.09) 55%, rgba(255,255,255,0.20) 100%);
+    --knob-shadow: 0 3px 9px rgba(0,0,0,0.42), inset 0 1px 1px rgba(255,255,255,0.75), 0 0 0 0.75px rgba(255,255,255,0.40);
+  }
+
+  [data-theme="light"] {
+    --wallpaper:
+      radial-gradient(900px 560px at 14% 8%, rgba(128, 186, 255, 0.55) 0%, transparent 62%),
+      radial-gradient(760px 520px at 88% 24%, rgba(235, 178, 218, 0.42) 0%, transparent 58%),
+      linear-gradient(160deg, #e4ecf8 0%, #eef2f9 52%, #e2e8f2 100%);
+    --win-bg: rgba(246, 247, 250, 0.94);
+    --toolbar-bg: rgba(246, 247, 250, 0.84);
+    --inspector-bg: rgba(249, 250, 253, 0.90);
+    --surface: rgba(255, 255, 255, 0.72);
+    --surface-hover: rgba(255, 255, 255, 0.92);
+    --surface-edge: rgba(0, 0, 0, 0.065);
+    --surface-hi: inset 0 0.5px 0 rgba(255, 255, 255, 0.96), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --sep: rgba(0, 0, 0, 0.075);
+
+    --label: rgba(0, 0, 0, 0.88);
+    --label-2: rgba(0, 0, 0, 0.52);
+    --label-3: rgba(0, 0, 0, 0.28);
+
+    --accent: #007aff;
+    --accent-soft: rgba(0, 122, 255, 0.13);
+    --green: #28cd41;
+    --orange: #ff9500;
+
+    --glass: linear-gradient(180deg, rgba(255,255,255,0.88) 0%, rgba(255,255,255,0.68) 100%);
+    --glass-hover: linear-gradient(180deg, rgba(255,255,255,0.98) 0%, rgba(255,255,255,0.84) 100%);
+    --glass-active: linear-gradient(180deg, rgba(255,255,255,0.98) 0%, rgba(255,255,255,0.88) 100%);
+    --glass-border: rgba(255, 255, 255, 0.92);
+    --glass-hi: inset 0 0.75px 0 rgba(255, 255, 255, 0.98), inset 0 -0.5px 0 rgba(0, 0, 0, 0.05);
+    --glass-shadow: 0 3px 10px rgba(15, 23, 42, 0.09), 0 0 0 0.5px rgba(0, 0, 0, 0.07);
+
+    --prominent: linear-gradient(180deg, rgba(24, 140, 255, 0.96) 0%, rgba(0, 110, 240, 0.94) 100%);
+    --prominent-hi: inset 0 1px 0.5px rgba(255, 255, 255, 0.52);
+    --prominent-shadow: 0 4px 12px rgba(0, 122, 255, 0.26);
+
+    --rail: rgba(0, 0, 0, 0.055);
+    --rail-border: rgba(0, 0, 0, 0.065);
+    --input-bg: rgba(255, 255, 255, 0.85);
+    --input-border: rgba(0, 0, 0, 0.11);
+    --track-bg: rgba(0, 0, 0, 0.09);
+    --knob-bg: radial-gradient(120% 100% at 50% 12%, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0.22) 56%, rgba(255,255,255,0.38) 100%);
+    --knob-shadow: 0 2px 8px rgba(15,23,42,0.18), inset 0 1px 1px rgba(255,255,255,0.95), 0 0 0 0.75px rgba(255,255,255,0.88);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    font-size: 13px;
+    color: var(--label);
+    background: var(--wallpaper);
+    min-height: 100vh;
+    padding: 20px 24px 48px;
+    -webkit-font-smoothing: antialiased;
+  }
+  .num { font-variant-numeric: tabular-nums; }
+  svg { display: block; flex: none; }
+
+  /* Minimal Top Switcher */
+  .switcher-bar {
+    max-width: 1120px;
+    margin: 0 auto 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .rail {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--rail);
+    border: 0.5px solid var(--rail-border);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+  }
+  .pill-btn {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--label-2);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 13px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: background .15s, color .15s, box-shadow .15s;
+  }
+  .pill-btn:hover { color: var(--label); }
+  .pill-btn.active {
+    background: var(--glass-active);
+    color: var(--label);
+    box-shadow: var(--glass-hi), 0 2px 7px rgba(0,0,0,0.16);
+  }
+  .pill-btn.icon { width: 32px; padding: 0; justify-content: center; height: 26px; }
+
+  .gbtn {
+    appearance: none;
+    border: 0.5px solid var(--glass-border);
+    background: var(--glass);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    box-shadow: var(--glass-shadow), var(--glass-hi);
+    color: var(--label);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: background .14s, transform .1s, color .14s, border-color .14s;
+    user-select: none;
+  }
+  .gbtn:hover { background: var(--glass-hover); }
+  .gbtn:active { transform: scale(0.96); }
+  .gbtn.circle { width: 30px; padding: 0; }
+  .gbtn.sm { height: 26px; font-size: 12px; padding: 0 11px; }
+  .gbtn.prominent {
+    background: var(--prominent);
+    border-color: rgba(255,255,255,0.28);
+    box-shadow: var(--prominent-shadow), var(--prominent-hi);
+    color: #fff;
+    font-weight: 600;
+  }
+  .gbtn.on {
+    background: var(--accent-soft);
+    border-color: rgba(10, 132, 255, 0.42);
+    color: var(--accent);
+  }
+
+  .ggroup {
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
+    padding: 2px;
+    gap: 1px;
+    border-radius: 999px;
+    background: var(--glass);
+    backdrop-filter: blur(20px) saturate(180%);
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: var(--glass-shadow), var(--glass-hi);
+  }
+  .ggroup .gbtn {
+    border: none;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    height: 26px;
+    width: 30px;
+    padding: 0;
+  }
+  .ggroup .gbtn:hover { background: var(--surface-hover); }
+  .ggroup .gbtn.on {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .dot.green { background: var(--green); }
+  .dot.orange { background: var(--orange); }
+  .dot.gray { background: var(--label-3); }
+
+  /* macOS Window */
+  .window {
+    position: relative;
+    max-width: 1120px;
+    height: 640px;
+    margin: 0 auto 18px;
+    border-radius: 22px;
+    overflow: hidden;
+    background: var(--win-bg);
+    box-shadow: 0 34px 90px rgba(0,0,0,0.42), 0 0 0 0.5px rgba(255,255,255,0.14);
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* 52pt Toolbar */
+  .toolbar {
+    height: 52px;
+    flex: none;
+    padding: 0 14px 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: var(--toolbar-bg);
+    border-bottom: 0.5px solid var(--sep);
+    position: relative;
+    z-index: 20;
+  }
+  .toolbar-left { display: flex; align-items: center; gap: 14px; }
+  .toolbar-right { display: flex; align-items: center; gap: 8px; }
+  .lights { display: flex; gap: 8px; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .lights i:nth-child(1) { background: #ff5f57; }
+  .lights i:nth-child(2) { background: #febc2e; }
+  .lights i:nth-child(3) { background: #28c840; }
+
+  .vmtab {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--label-2);
+    cursor: pointer;
+  }
+  .vmtab.active {
+    background: var(--glass-active);
+    color: var(--label);
+    font-weight: 500;
+    box-shadow: var(--glass-hi), 0 1px 4px rgba(0,0,0,0.16);
+  }
+
+  /* Split Body */
+  .body { flex: 1; display: flex; min-height: 0; position: relative; }
+
+  /* Guest Screen */
+  .guest {
+    flex: 1;
+    position: relative;
+    overflow: hidden;
+    background:
+      radial-gradient(640px 440px at 26% 42%, rgba(39, 122, 198, 0.52) 0%, transparent 66%),
+      linear-gradient(155deg, #0b203a 0%, #173d63 54%, #2b1d47 100%);
+  }
+  .guest-bar {
+    height: 24px;
+    background: rgba(10, 12, 18, 0.72);
+    color: rgba(255,255,255,0.86);
+    font-size: 11px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .guest-area { padding: 28px; }
+  .guest-win {
+    width: 340px;
+    max-width: 82%;
+    border-radius: 10px;
+    overflow: hidden;
+    background: rgba(22, 26, 36, 0.90);
+    border: 1px solid rgba(255,255,255,0.12);
+    box-shadow: 0 20px 44px rgba(0,0,0,0.44);
+    color: rgba(255,255,255,0.88);
+  }
+  .guest-win-head {
+    height: 28px;
+    padding: 0 11px;
+    background: rgba(255,255,255,0.06);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: rgba(255,255,255,0.68);
+  }
+  .guest-win-body { padding: 14px; font-size: 12px; line-height: 1.6; }
+  .guest-overlay {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .guest-overlay.stopped { background: #000; }
+  .play-orb {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    border: 0.5px solid rgba(255,255,255,0.34);
+    background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.08) 100%);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+    box-shadow: 0 10px 28px rgba(0,0,0,0.45), inset 0 1px 1px rgba(255,255,255,0.45);
+    color: #fff;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform .15s;
+  }
+  .play-orb:hover { transform: scale(1.06); }
+
+  /* Right Panel */
+  .panel {
+    width: 416px;
+    flex: none;
+    border-left: 0.5px solid var(--sep);
+    background: var(--inspector-bg);
+    backdrop-filter: blur(28px) saturate(160%);
+    -webkit-backdrop-filter: blur(28px) saturate(160%);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    transition: width .22s cubic-bezier(.22,1,.36,1), opacity .16s;
+  }
+  .panel.closed { width: 0; opacity: 0; border-left-color: transparent; pointer-events: none; }
+
+  .panel-head {
+    height: 44px;
+    flex: none;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 0.5px solid var(--sep);
+  }
+  .panel-title { font-size: 13px; font-weight: 600; }
+  .panel-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* Quiet Grouped Surface (VMMGroup) */
+  .sec-head {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--label-2);
+    padding: 0 6px 6px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .group {
+    border-radius: 16px;
+    background: var(--surface);
+    border: 0.5px solid var(--surface-edge);
+    box-shadow: var(--surface-hi);
+    overflow: hidden;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 11px 14px;
+    position: relative;
+  }
+  .row + .row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 14px;
+    right: 14px;
+    border-top: 0.5px solid var(--sep);
+  }
+  .hero {
+    padding: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .hero-t { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 7px; }
+  .hero-s { font-size: 12px; color: var(--label-2); margin-top: 2px; }
+
+  /* Terminal */
+  .term {
+    flex: 1;
+    background: #111216;
+    color: #e4e9f4;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .term-tabs {
+    padding: 10px 12px 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .term-tab-rail {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
+    border: 0.5px solid rgba(255,255,255,0.12);
+  }
+  .term-tab {
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: #fff;
+    background: rgba(255,255,255,0.16);
+    box-shadow: inset 0 0.5px 0 rgba(255,255,255,0.34);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .term-canvas {
+    flex: 1;
+    padding: 8px 14px 14px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.65;
+  }
+  .t-dim { color: rgba(228,233,244,0.44); }
+  .t-g { color: #4cd97b; }
+  .t-b { color: #6bb5ff; }
+  .cursor {
+    display: inline-block;
+    width: 7px;
+    height: 13px;
+    background: rgba(212,220,242,0.88);
+    vertical-align: -2px;
+    animation: blink 1.1s steps(1) infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+
+  /* Authentic Liquid Glass Sliders */
+  .hw-row { padding: 12px 14px; position: relative; }
+  .hw-row + .hw-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 14px;
+    right: 14px;
+    border-top: 0.5px solid var(--sep);
+  }
+  .hw-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .hw-name { display: inline-flex; align-items: center; gap: 7px; font-weight: 500; }
+  .hw-val { color: var(--label-2); font-size: 12.5px; }
+  .hw-bounds { display: flex; justify-content: space-between; font-size: 11px; color: var(--label-2); margin-top: 7px; }
+  .locked { opacity: 0.48; pointer-events: none; }
+
+  .lg-slider {
+    position: relative;
+    height: 22px;
+    display: flex;
+    align-items: center;
+  }
+  .lg-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--track-bg);
+    overflow: hidden;
+  }
+  .lg-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(10, 132, 255, 0.72), rgba(46, 160, 255, 0.96));
+    box-shadow: inset 0 0.5px 0 rgba(255,255,255,0.45);
+  }
+  .lg-thumb {
+    position: absolute;
+    width: 30px;
+    height: 18px;
+    border-radius: 999px;
+    transform: translateX(-50%);
+    background: var(--knob-bg);
+    backdrop-filter: blur(10px) saturate(160%);
+    -webkit-backdrop-filter: blur(10px) saturate(160%);
+    box-shadow: var(--knob-shadow);
+    pointer-events: none;
+  }
+  .lg-range-input {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    height: 22px;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .gb-field {
+    width: 56px;
+    height: 26px;
+    text-align: right;
+    padding: 0 8px;
+    border-radius: 10px;
+    border: 0.75px solid var(--input-border);
+    background: var(--input-bg);
+    color: var(--label);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+  }
+
+  /* Short Caption Under Window */
+  .caption {
+    max-width: 1120px;
+    margin: 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    font-size: 12.5px;
+    color: var(--label-2);
+    padding: 0 4px;
+  }
+  .caption strong { color: var(--label); font-weight: 600; }
+</style>
+</head>
+<body>
+
+  <div class="switcher-bar">
+    <div class="rail" role="tablist">
+      <button class="pill-btn active" data-opt="1">1 · Direct Toolbar (All 4 in Right Panel)</button>
+      <button class="pill-btn" data-opt="2">2 · Terminal-First Right Panel</button>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;">
+      <div class="rail">
+        <button class="pill-btn active" data-vm="running"><span class="dot green"></span>Running</button>
+        <button class="pill-btn" data-vm="paused"><span class="dot orange"></span>Paused</button>
+        <button class="pill-btn" data-vm="stopped"><span class="dot gray"></span>Stopped</button>
+      </div>
+      <button class="gbtn sm" id="themeBtn">Light</button>
+    </div>
+  </div>
+
+  <div class="window" id="win">
+    <div class="toolbar">
+      <div class="toolbar-left">
+        <div class="lights"><i></i><i></i><i></i></div>
+        <div class="rail">
+          <div class="vmtab active"><span class="dot green" id="tabDot"></span>My Debian anki</div>
+          <div class="vmtab"><span class="dot gray"></span>My Debian dev</div>
+        </div>
+        <button class="gbtn circle" style="width:28px;height:28px;" title="New Tab (⌘T)">
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
+        </button>
+      </div>
+      <div class="toolbar-right" id="toolbarRight"></div>
+    </div>
+
+    <div class="body">
+      <div class="guest">
+        <div class="guest-bar">
+          <span>Applications &nbsp; Places</span>
+          <span class="num">Mon 11:18</span>
+          <span>debian</span>
+        </div>
+        <div class="guest-area">
+          <div class="guest-win">
+            <div class="guest-win-head"><span>Anki</span><span>− □ ×</span></div>
+            <div class="guest-win-body">
+              <div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid rgba(255,255,255,0.08);">
+                <span>Debian Linux</span><span class="num" style="color:#4cd97b;">18</span>
+              </div>
+              <div style="display:flex;justify-content:space-between;padding:4px 0;">
+                <span>Swift</span><span class="num" style="color:#6bb5ff;">12</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="guest-overlay" id="guestOverlay" style="display:none;">
+          <button class="play-orb" onclick="togglePower()" title="Start">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor"><path d="M6.5 4.2a1 1 0 0 1 1.5-.86l8.6 5.8a1 1 0 0 1 0 1.72l-8.6 5.8a1 1 0 0 1-1.5-.86V4.2z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <aside class="panel" id="panel">
+        <div class="panel-head" id="panelHead"></div>
+        <div id="panelBody" style="flex:1;display:flex;flex-direction:column;min-height:0;"></div>
+      </aside>
+    </div>
+  </div>
+
+  <div class="caption">
+    <div id="captionText"></div>
+    <div id="captionHint" style="white-space:nowrap;"></div>
+  </div>
+
+<script>
+const I = {
+  play: `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 3.1a.8.8 0 0 1 1.22-.68l7.3 4.9a.8.8 0 0 1 0 1.36l-7.3 4.9A.8.8 0 0 1 4.5 12.9V3.1z"/></svg>`,
+  pause: `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="2.8" width="3.2" height="10.4" rx="1"/><rect x="9.3" y="2.8" width="3.2" height="10.4" rx="1"/></svg>`,
+  stop: `<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="2"/></svg>`,
+  sidebar: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2.2"/><path d="M10.2 2.5v11"/></svg>`,
+  terminal: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.6 6.2 8l-3.4 3.4M7.8 11.4h5.4"/></svg>`,
+  backups: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="2" y="2.6" width="12" height="3" rx="1"/><path d="M3 5.6v6.8a1.2 1.2 0 0 0 1.2 1.2h7.6a1.2 1.2 0 0 0 1.2-1.2V5.6M6.5 8.6h3"/></svg>`,
+  updates: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8a5 5 0 0 1-8.7 3.3M3 8a5 5 0 0 1 8.7-3.3"/><path d="M12.2 2.7v2.6H9.6M3.8 13.3v-2.6h2.6"/></svg>`,
+  gear: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="2.3"/><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.7 3.7l1.1 1.1M11.2 11.2l1.1 1.1M12.3 3.7l-1.1 1.1M4.8 11.2l-1.1 1.1"/></svg>`,
+  lock: `<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><path d="M5 7V5a3 3 0 0 1 6 0v2h.8A1.2 1.2 0 0 1 13 8.2v4.6a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 12.8V8.2A1.2 1.2 0 0 1 4.2 7H5zm1.5 0h3V5a1.5 1.5 0 0 0-3 0v2z"/></svg>`,
+  ext: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h6v6M12.5 3.5 5.5 10.5"/><path d="M11 10v2.2a1.3 1.3 0 0 1-1.3 1.3H3.8a1.3 1.3 0 0 1-1.3-1.3V6.3A1.3 1.3 0 0 1 3.8 5H6"/></svg>`,
+  close: `<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>`,
+  cpu: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="4" y="4" width="8" height="8" rx="1.5"/><path d="M6.5 2v2M9.5 2v2M6.5 12v2M9.5 12v2M2 6.5h2M2 9.5h2M12 6.5h2M12 9.5h2"/></svg>`,
+  ram: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="4.5" width="12" height="7" rx="1.4"/><path d="M5 7v2M8 7v2M11 7v2"/></svg>`,
+  disk: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.5" y="3" width="11" height="10" rx="2"/><circle cx="10.5" cy="10" r="1" fill="currentColor" stroke="none"/></svg>`
+};
+
+const S = {
+  opt: '2',          // '1' = Direct Toolbar (all 4 in right panel), '2' = Terminal-First Right Panel
+  vm: 'running',     // 'running' | 'paused' | 'stopped'
+  panelOpen: true,
+  tool: 'terminal',  // 'terminal' | 'backups' | 'updates' | 'settings'
+  cpu: 2,
+  ram: 2,
+  disk: 8
+};
+
+function pct(val, min, max) {
+  return Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
+}
+
+function render() {
+  document.getElementById('tabDot').className = 'dot ' + (S.vm === 'running' ? 'green' : S.vm === 'paused' ? 'orange' : 'gray');
+  const ov = document.getElementById('guestOverlay');
+  ov.style.display = S.vm === 'running' ? 'none' : 'flex';
+  ov.className = 'guest-overlay' + (S.vm === 'stopped' ? ' stopped' : '');
+
+  renderToolbar();
+  renderPanel();
+
+  document.querySelectorAll('[data-opt]').forEach(b => b.classList.toggle('active', b.dataset.opt === S.opt));
+  document.querySelectorAll('[data-vm]').forEach(b => b.classList.toggle('active', b.dataset.vm === S.vm));
+
+  if (S.opt === '1') {
+    document.getElementById('captionText').innerHTML =
+      '<strong>1 · Direct Toolbar:</strong> No hidden right menu and no popups. Click <strong>Terminal</strong>, <strong>Backups</strong>, <strong>Updates</strong>, or <strong>Settings</strong> directly in the toolbar to open that tool in the right panel (click again to close).';
+    document.getElementById('captionHint').textContent = 'Click >_, 🗄, 🔄, or ⚙ in the toolbar';
+  } else {
+    document.getElementById('captionText').innerHTML =
+      '<strong>2 · Terminal-First Right Panel:</strong> Minimal toolbar with <strong>◧</strong>. Opening the right panel lands directly on <strong>Terminal</strong> instead of Settings, with all 4 tools in the panel header.';
+    document.getElementById('captionHint').textContent = 'Toggle ◧ or switch tabs inside the panel';
+  }
+}
+
+function renderToolbar() {
+  const running = S.vm === 'running';
+  const power = `
+    <div class="ggroup">
+      <button class="gbtn" title="${running ? 'Pause' : 'Start'}" onclick="togglePower()">${running ? I.pause : I.play}</button>
+      <button class="gbtn" title="Stop…" onclick="stopVM()" ${S.vm === 'stopped' ? 'style="opacity:.32;pointer-events:none;"' : ''}>${I.stop}</button>
+    </div>
+  `;
+
+  if (S.opt === '1') {
+    const on = (t) => S.panelOpen && S.tool === t ? 'on' : '';
+    document.getElementById('toolbarRight').innerHTML = `
+      ${power}
+      <div class="ggroup">
+        <button class="gbtn ${on('terminal')}" title="Terminal  ⌥⌘1" onclick="toggleDirect('terminal')">${I.terminal}</button>
+        <button class="gbtn ${on('backups')}" title="Backups  ⌥⌘2" onclick="toggleDirect('backups')">${I.backups}</button>
+        <button class="gbtn ${on('updates')}" title="Updates  ⌥⌘3" onclick="toggleDirect('updates')">${I.updates}</button>
+        <button class="gbtn ${on('settings')}" title="Settings  ⌥⌘4" onclick="toggleDirect('settings')">${I.gear}</button>
+      </div>
+    `;
+  } else {
+    document.getElementById('toolbarRight').innerHTML = `
+      ${power}
+      <button class="gbtn circle ${S.panelOpen ? 'on' : ''}" title="${S.panelOpen ? 'Hide Inspector  ⌥⌘I' : 'Show Inspector  ⌥⌘I'}" onclick="togglePanel()">${I.sidebar}</button>
+    `;
+  }
+}
+
+function renderPanel() {
+  const el = document.getElementById('panel');
+  el.classList.toggle('closed', !S.panelOpen);
+  if (!S.panelOpen) return;
+
+  const titles = { terminal: 'Terminal', backups: 'Backups', updates: 'Updates', settings: 'Settings' };
+
+  if (S.opt === '1') {
+    document.getElementById('panelHead').innerHTML = `
+      <span class="panel-title">${titles[S.tool]}</span>
+      <div style="display:flex;align-items:center;gap:6px;">
+        ${S.tool === 'terminal' ? `<button class="gbtn circle" style="width:26px;height:26px;" title="Open in Terminal.app">${I.ext}</button>` : ''}
+        <button class="gbtn circle" style="width:26px;height:26px;" title="Close" onclick="closePanel()">${I.close}</button>
+      </div>
+    `;
+  } else {
+    document.getElementById('panelHead').innerHTML = `
+      <div class="rail">
+        <button class="pill-btn icon ${S.tool === 'terminal' ? 'active' : ''}" title="Terminal  ⌥⌘1" onclick="setTool('terminal')">${I.terminal}</button>
+        <button class="pill-btn icon ${S.tool === 'backups' ? 'active' : ''}" title="Backups  ⌥⌘2" onclick="setTool('backups')">${I.backups}</button>
+        <button class="pill-btn icon ${S.tool === 'updates' ? 'active' : ''}" title="Updates  ⌥⌘3" onclick="setTool('updates')">${I.updates}</button>
+        <button class="pill-btn icon ${S.tool === 'settings' ? 'active' : ''}" title="Settings  ⌥⌘4" onclick="setTool('settings')">${I.gear}</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;">
+        ${S.tool === 'terminal' ? `<button class="gbtn circle" style="width:26px;height:26px;" title="Open in Terminal.app">${I.ext}</button>` : ''}
+        <button class="gbtn circle" style="width:26px;height:26px;" title="Hide Inspector  ⌥⌘I" onclick="closePanel()">${I.sidebar}</button>
+      </div>
+    `;
+  }
+
+  const body = document.getElementById('panelBody');
+  if (S.tool === 'terminal') body.innerHTML = renderTerminal();
+  else if (S.tool === 'backups') body.innerHTML = renderBackups();
+  else if (S.tool === 'updates') body.innerHTML = renderUpdates();
+  else body.innerHTML = renderSettings();
+}
+
+function renderTerminal() {
+  if (S.vm !== 'running') {
+    return `
+      <div class="term">
+        <div class="term-tabs"><div class="term-tab-rail"><span class="term-tab">Terminal</span></div></div>
+        <div class="term-canvas">
+          <div class="t-dim">[Virtual machine ${S.vm}]</div>
+        </div>
+      </div>
+    `;
+  }
+  return `
+    <div class="term">
+      <div class="term-tabs">
+        <div class="term-tab-rail"><span class="term-tab">bash <span style="opacity:.6;">×</span></span></div>
+        <button class="gbtn circle" style="width:24px;height:24px;font-size:14px;">+</button>
+      </div>
+      <div class="term-canvas">
+        <div><span class="t-g">debian@anki</span>:<span class="t-b">~</span>$ uname -sr</div>
+        <div>Linux 6.12.17-arm64</div>
+        <div><span class="t-g">debian@anki</span>:<span class="t-b">~</span>$ <span class="cursor"></span></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderBackups() {
+  return `
+    <div class="panel-scroll">
+      <div class="group">
+        <div class="hero">
+          <div>
+            <div class="hero-t"><span class="dot green"></span> Last Backup</div>
+            <div class="hero-s num">Today, 18:02, 1.42 GB</div>
+          </div>
+          <button class="gbtn prominent sm">Back Up Now</button>
+        </div>
+      </div>
+      <div>
+        <div class="sec-head"><span>History</span></div>
+        <div class="group">
+          <div class="row"><span class="num">Today, 18:02</span><span class="num" style="color:var(--label-2);">1.42 GB</span></div>
+          <div class="row"><span class="num">Yesterday, 18:00</span><span class="num" style="color:var(--label-2);">1.39 GB</span></div>
+          <div class="row"><span class="num">Dec 11, 18:01</span><span class="num" style="color:var(--label-2);">1.36 GB</span></div>
+        </div>
+      </div>
+      <div>
+        <div class="sec-head"><span>Source Directories</span></div>
+        <div class="group">
+          <div class="row"><span style="font-family:var(--font-mono);font-size:12px;">/home/debian/.local/share/Anki2</span></div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderUpdates() {
+  return `
+    <div class="panel-scroll">
+      <div class="group">
+        <div class="hero">
+          <div>
+            <div class="hero-t"><span class="dot green"></span> Up to Date</div>
+            <div class="hero-s num">Checked today at 18:02</div>
+          </div>
+          <button class="gbtn prominent sm">Update</button>
+        </div>
+      </div>
+      <div>
+        <div class="sec-head"><span>Updated</span></div>
+        <div class="group">
+          <div class="row"><span>openssl</span><span class="num" style="color:var(--label-2);">3.5.1</span></div>
+          <div class="row"><span>systemd</span><span class="num" style="color:var(--label-2);">257.4</span></div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSettings() {
+  const locked = S.vm !== 'stopped';
+  const cpuP = pct(S.cpu, 1, 8);
+  const ramP = pct(S.ram, 1, 16);
+  const diskP = pct(S.disk, 8, 510);
+
+  return `
+    <div class="panel-scroll">
+      <div>
+        <div class="sec-head">
+          <span>Hardware</span>
+          ${locked ? `<span style="display:inline-flex;align-items:center;gap:4px;">${I.lock}</span>` : ''}
+        </div>
+        <div class="group ${locked ? 'locked' : ''}">
+          <div class="hw-row">
+            <div class="hw-top">
+              <span class="hw-name">${I.cpu} CPU</span>
+              <span class="hw-val num">${S.cpu} ${S.cpu === 1 ? 'core' : 'cores'}</span>
+            </div>
+            <div class="lg-slider">
+              <div class="lg-track"><div class="lg-fill" style="width:${cpuP}%;"></div></div>
+              <div class="lg-thumb" style="left:${cpuP}%;"></div>
+              <input class="lg-range-input" type="range" min="1" max="8" value="${S.cpu}" oninput="setHW('cpu', this.value)" />
+            </div>
+            <div class="hw-bounds num"><span>1 core</span><span>8 cores</span></div>
+          </div>
+
+          <div class="hw-row">
+            <div class="hw-top">
+              <span class="hw-name">${I.ram} Memory</span>
+              <span class="hw-val num">${S.ram} GB</span>
+            </div>
+            <div class="lg-slider">
+              <div class="lg-track"><div class="lg-fill" style="width:${ramP}%;"></div></div>
+              <div class="lg-thumb" style="left:${ramP}%;"></div>
+              <input class="lg-range-input" type="range" min="1" max="16" value="${S.ram}" oninput="setHW('ram', this.value)" />
+            </div>
+            <div class="hw-bounds num"><span>1 GB</span><span>16 GB</span></div>
+          </div>
+
+          <div class="hw-row">
+            <div class="hw-top">
+              <span class="hw-name">${I.disk} Storage</span>
+              <span style="display:inline-flex;align-items:center;gap:5px;">
+                <input class="gb-field num" type="text" value="${S.disk}" onchange="setHW('disk', this.value)" />
+                <span class="hw-val">GB</span>
+              </span>
+            </div>
+            <div class="lg-slider">
+              <div class="lg-track"><div class="lg-fill" style="width:${diskP}%;"></div></div>
+              <div class="lg-thumb" style="left:${diskP}%;"></div>
+              <input class="lg-range-input" type="range" min="8" max="510" value="${S.disk}" oninput="setHW('disk', this.value)" />
+            </div>
+            <div class="hw-bounds num"><span>8 GB</span><span>510 GB</span></div>
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;">
+        <button class="gbtn sm" onclick="flashFinder(this)">Show in Finder</button>
+      </div>
+    </div>
+  `;
+}
+
+/* Interactions */
+function toggleDirect(tool) {
+  if (S.panelOpen && S.tool === tool) {
+    S.panelOpen = false;
+  } else {
+    S.tool = tool;
+    S.panelOpen = true;
+  }
+  render();
+}
+function togglePanel() {
+  S.panelOpen = !S.panelOpen;
+  render();
+}
+function closePanel() {
+  S.panelOpen = false;
+  render();
+}
+function setTool(tool) {
+  S.tool = tool;
+  S.panelOpen = true;
+  render();
+}
+function togglePower() {
+  S.vm = S.vm === 'running' ? 'paused' : 'running';
+  render();
+}
+function stopVM() {
+  S.vm = 'stopped';
+  render();
+}
+function setHW(k, v) {
+  const n = parseInt(v, 10);
+  if (isNaN(n)) return;
+  if (k === 'cpu') S.cpu = Math.min(8, Math.max(1, n));
+  if (k === 'ram') S.ram = Math.min(16, Math.max(1, n));
+  if (k === 'disk') S.disk = Math.min(510, Math.max(8, n));
+  render();
+}
+function flashFinder(btn) {
+  const t = btn.textContent;
+  btn.textContent = 'Revealed in Finder';
+  setTimeout(() => { btn.textContent = t; }, 1100);
+}
+
+document.querySelectorAll('[data-opt]').forEach(b => b.addEventListener('click', () => {
+  S.opt = b.dataset.opt;
+  S.panelOpen = true;
+  S.tool = 'terminal';
+  render();
+}));
+document.querySelectorAll('[data-vm]').forEach(b => b.addEventListener('click', () => {
+  S.vm = b.dataset.vm;
+  render();
+}));
+document.getElementById('themeBtn').addEventListener('click', (e) => {
+  const root = document.documentElement;
+  const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+  root.setAttribute('data-theme', next);
+  e.target.textContent = next === 'dark' ? 'Light' : 'Dark';
+});
+
+render();
+</script>
+</body>
+</html>

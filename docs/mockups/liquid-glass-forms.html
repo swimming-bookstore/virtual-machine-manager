@@ -1,0 +1,839 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>VMM — Liquid Glass Form Redesign Mockup</title>
+<style>
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+
+    /* Dark Mode */
+    --bg-desktop: radial-gradient(circle at 18% 12%, #1b365d 0%, #101726 46%, #080b12 100%);
+    --bg-panel: rgba(24, 26, 32, 0.78);
+    --bg-group: rgba(255, 255, 255, 0.055);
+    --bg-group-top: linear-gradient(180deg, rgba(255,255,255,0.075) 0%, rgba(255,255,255,0.045) 100%);
+    --border-subtle: rgba(255, 255, 255, 0.09);
+    --group-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
+    --divider: rgba(255, 255, 255, 0.075);
+
+    --text-primary: rgba(255, 255, 255, 0.94);
+    --text-secondary: rgba(255, 255, 255, 0.58);
+    --text-tertiary: rgba(255, 255, 255, 0.32);
+
+    --accent: #0a84ff;
+    --accent-glow: rgba(10, 132, 255, 0.38);
+    --green: #30d158;
+    --red: #ff453a;
+
+    --glass-bg: linear-gradient(180deg, rgba(255,255,255,0.16) 0%, rgba(255,255,255,0.07) 100%);
+    --glass-bg-hover: linear-gradient(180deg, rgba(255,255,255,0.23) 0%, rgba(255,255,255,0.11) 100%);
+    --glass-border: rgba(255, 255, 255, 0.24);
+    --glass-specular: inset 0 1px 0.5px rgba(255, 255, 255, 0.42), inset 0 -0.5px 0.5px rgba(0, 0, 0, 0.22);
+    --glass-shadow: 0 6px 20px rgba(0, 0, 0, 0.34), 0 1px 3px rgba(0, 0, 0, 0.22);
+
+    --glass-prominent-bg: linear-gradient(180deg, rgba(36, 152, 255, 0.94) 0%, rgba(10, 118, 240, 0.88) 100%);
+    --glass-prominent-specular: inset 0 1px 1px rgba(255, 255, 255, 0.52), inset 0 -1px 1px rgba(0, 40, 120, 0.28);
+    --glass-prominent-shadow: 0 5px 16px rgba(10, 132, 255, 0.40), 0 1px 2px rgba(0, 0, 0, 0.24);
+
+    --glass-well: rgba(0, 0, 0, 0.30);
+    --glass-well-border: rgba(255, 255, 255, 0.08);
+
+    --input-bg: rgba(0, 0, 0, 0.24);
+    --input-border: rgba(255, 255, 255, 0.14);
+    --input-specular: inset 0 1px 0 rgba(255, 255, 255, 0.10), inset 0 1px 3px rgba(0, 0, 0, 0.28);
+
+    --knob-rest-bg: radial-gradient(120% 100% at 50% 12%, rgba(255,255,255,0.34) 0%, rgba(255,255,255,0.08) 55%, rgba(255,255,255,0.18) 100%);
+    --knob-rest-shadow: 0 3px 10px rgba(0,0,0,0.40), inset 0 1.25px 1px rgba(255,255,255,0.72), inset 0 -1px 1.5px rgba(255,255,255,0.22), 0 0 0 0.75px rgba(255,255,255,0.42);
+    --knob-drag-bg: radial-gradient(120% 100% at 50% 10%, rgba(255,255,255,0.46) 0%, rgba(255,255,255,0.06) 52%, rgba(255,255,255,0.24) 100%);
+    --knob-drag-shadow: 0 7px 22px rgba(0,0,0,0.48), inset 0 1.5px 1.5px rgba(255,255,255,0.88), inset 0 -1.5px 2px rgba(255,255,255,0.38), 0 0 0 0.85px rgba(255,255,255,0.62);
+  }
+
+  [data-theme="light"] {
+    --bg-desktop: radial-gradient(circle at 20% 10%, #dcebff 0%, #eef2f9 50%, #e4e8f0 100%);
+    --bg-panel: rgba(247, 249, 253, 0.84);
+    --bg-group: rgba(0, 0, 0, 0.035);
+    --bg-group-top: linear-gradient(180deg, rgba(255,255,255,0.72) 0%, rgba(255,255,255,0.52) 100%);
+    --border-subtle: rgba(0, 0, 0, 0.08);
+    --group-specular: inset 0 0.5px 0 rgba(255, 255, 255, 0.95), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --divider: rgba(0, 0, 0, 0.075);
+
+    --text-primary: rgba(0, 0, 0, 0.88);
+    --text-secondary: rgba(0, 0, 0, 0.54);
+    --text-tertiary: rgba(0, 0, 0, 0.30);
+
+    --accent: #007aff;
+    --accent-glow: rgba(0, 122, 255, 0.26);
+    --green: #28cd41;
+    --red: #ff3b30;
+
+    --glass-bg: linear-gradient(180deg, rgba(255,255,255,0.86) 0%, rgba(255,255,255,0.62) 100%);
+    --glass-bg-hover: linear-gradient(180deg, rgba(255,255,255,0.95) 0%, rgba(255,255,255,0.78) 100%);
+    --glass-border: rgba(255, 255, 255, 0.9);
+    --glass-specular: inset 0 1px 0.5px rgba(255, 255, 255, 0.95), inset 0 -0.5px 0.5px rgba(0, 0, 0, 0.05);
+    --glass-shadow: 0 4px 14px rgba(15, 23, 42, 0.10), 0 1px 2px rgba(15, 23, 42, 0.08), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+
+    --glass-prominent-bg: linear-gradient(180deg, rgba(22, 138, 255, 0.94) 0%, rgba(0, 108, 240, 0.92) 100%);
+    --glass-prominent-specular: inset 0 1px 1px rgba(255, 255, 255, 0.55), inset 0 -1px 1px rgba(0, 40, 120, 0.18);
+    --glass-prominent-shadow: 0 5px 14px rgba(0, 122, 255, 0.30), 0 1px 2px rgba(0, 0, 0, 0.10);
+
+    --glass-well: rgba(0, 0, 0, 0.065);
+    --glass-well-border: rgba(0, 0, 0, 0.06);
+
+    --input-bg: rgba(255, 255, 255, 0.78);
+    --input-border: rgba(0, 0, 0, 0.11);
+    --input-specular: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 1px 2px rgba(0, 0, 0, 0.04);
+
+    --knob-rest-bg: radial-gradient(120% 100% at 50% 12%, rgba(255,255,255,0.56) 0%, rgba(255,255,255,0.16) 56%, rgba(255,255,255,0.32) 100%);
+    --knob-rest-shadow: 0 3px 10px rgba(15,23,42,0.16), inset 0 1.25px 1px rgba(255,255,255,0.92), inset 0 -1px 1.5px rgba(0,0,0,0.06), 0 0 0 0.75px rgba(255,255,255,0.85);
+    --knob-drag-bg: radial-gradient(120% 100% at 50% 10%, rgba(255,255,255,0.68) 0%, rgba(255,255,255,0.12) 52%, rgba(255,255,255,0.40) 100%);
+    --knob-drag-shadow: 0 7px 20px rgba(15,23,42,0.22), inset 0 1.5px 1.5px rgba(255,255,255,0.98), inset 0 -1.5px 2px rgba(0,0,0,0.08), 0 0 0 0.85px rgba(255,255,255,0.95);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg-desktop);
+    color: var(--text-primary);
+    min-height: 100vh;
+    padding: 28px 32px 72px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 16px;
+    z-index: 100;
+    max-width: 1220px;
+    margin: 0 auto 28px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 16px;
+    border-radius: 999px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(24px) saturate(180%);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+  }
+  .topbar-title { display: flex; align-items: center; gap: 10px; font-size: 13.5px; font-weight: 600; }
+  .topbar-badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: rgba(10,132,255,0.18); color: var(--accent); }
+  .topbar-controls { display: flex; align-items: center; gap: 8px; }
+
+  .lg-btn {
+    appearance: none;
+    border: 0.5px solid var(--glass-border);
+    background: var(--glass-bg);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 12px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    cursor: pointer;
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), background 0.15s;
+    user-select: none;
+    white-space: nowrap;
+  }
+  .lg-btn:hover { background: var(--glass-bg-hover); }
+  .lg-btn:active { transform: scale(0.96); }
+  .lg-btn.lg-lg { height: 34px; padding: 0 16px; font-size: 13px; font-weight: 600; }
+  .lg-btn.lg-prominent {
+    background: var(--glass-prominent-bg);
+    border-color: rgba(255,255,255,0.32);
+    box-shadow: var(--glass-prominent-shadow), var(--glass-prominent-specular);
+    color: #fff;
+  }
+  .lg-btn:disabled { opacity: 0.4; pointer-events: none; }
+
+  .lg-circle {
+    appearance: none;
+    border: 0.5px solid var(--glass-border);
+    background: var(--glass-bg);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+    color: var(--text-primary);
+    width: 24px; height: 24px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    cursor: pointer;
+    transition: transform 0.15s, background 0.15s;
+  }
+  .lg-circle:hover { background: var(--glass-bg-hover); transform: scale(1.06); }
+  .lg-circle:active { transform: scale(0.92); }
+
+  .container { max-width: 1220px; margin: 0 auto; display: flex; flex-direction: column; gap: 22px; }
+  .intro h1 { font-size: 26px; font-weight: 700; letter-spacing: -0.025em; margin-bottom: 6px; }
+  .intro p { font-size: 13.5px; color: var(--text-secondary); max-width: 820px; line-height: 1.5; }
+
+  /* Two-column macOS Inspector Showcase Grid */
+  .showcase {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 22px;
+    align-items: start;
+  }
+  @media (max-width: 960px) { .showcase { grid-template-columns: 1fr; } }
+
+  /* macOS Inspector Window Frame */
+  .mac-panel {
+    border-radius: 22px;
+    background: var(--bg-panel);
+    backdrop-filter: blur(36px) saturate(160%);
+    -webkit-backdrop-filter: blur(36px) saturate(160%);
+    border: 0.5px solid var(--border-subtle);
+    box-shadow: 0 24px 60px rgba(0,0,0,0.34), inset 0 0.5px 0 rgba(255,255,255,0.16);
+    overflow: hidden;
+  }
+  .mac-panel-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    border-bottom: 0.5px solid var(--divider);
+  }
+  .mac-panel-title { font-size: 12.5px; font-weight: 600; color: var(--text-primary); display: flex; align-items: center; gap: 8px; }
+  .mac-panel-sub { font-size: 11px; color: var(--text-secondary); }
+  .mac-panel-body { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
+
+  /* Redesigned Liquid Glass Grouped Form Section (Concentric R_outer=16 -> R_inner=10) */
+  .vmm-section { display: flex; flex-direction: column; gap: 6px; }
+  .vmm-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px;
+    min-height: 24px;
+  }
+  .vmm-sec-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    letter-spacing: 0.01em;
+  }
+  .vmm-sec-foot {
+    font-size: 11px;
+    color: var(--text-secondary);
+    padding: 0 10px;
+    line-height: 1.4;
+  }
+
+  .vmm-group {
+    border-radius: 16px;
+    background: var(--bg-group-top);
+    border: 0.5px solid var(--border-subtle);
+    box-shadow: var(--group-specular);
+    overflow: hidden;
+  }
+  .vmm-group.disabled { opacity: 0.52; pointer-events: none; }
+
+  .vmm-divider {
+    height: 0.5px;
+    background: var(--divider);
+    margin: 0 14px;
+  }
+  .vmm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 40px;
+    padding: 8px 14px;
+    font-size: 13px;
+  }
+  .vmm-row-val {
+    font-variant-numeric: tabular-nums;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+  }
+  .vmm-row-mono { font-family: var(--font-mono); font-size: 12px; }
+
+  .row-icon-btn {
+    width: 24px; height: 24px;
+    border-radius: 50%;
+    border: 0.5px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: all 0.15s;
+  }
+  .row-icon-btn:hover {
+    color: var(--text-primary);
+    background: var(--glass-bg);
+    border-color: var(--glass-border);
+    box-shadow: var(--glass-specular), 0 2px 8px rgba(0,0,0,0.2);
+  }
+  .row-icon-btn.danger:hover {
+    color: var(--red);
+    background: rgba(255,69,58,0.16);
+    border-color: rgba(255,69,58,0.35);
+  }
+
+  /* Concentric Liquid Glass Text Field (R_outer=16, p=6 -> R_inner=10) */
+  .lg-input {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 0.5px solid var(--input-border);
+    background: var(--input-bg);
+    box-shadow: var(--input-specular);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    outline: none;
+    width: 100%;
+    transition: border-color 0.16s, box-shadow 0.16s;
+  }
+  .lg-input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-glow), var(--input-specular);
+  }
+  .lg-input.mono { font-family: var(--font-mono); font-size: 11.5px; }
+  .lg-input.lg { height: 36px; border-radius: 12px; padding: 0 12px; font-size: 13.5px; }
+
+  /* Slider inside Form Row */
+  .form-slider-row {
+    padding: 12px 14px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .form-slider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+  }
+  .form-slider-label { display: flex; align-items: center; gap: 9px; font-weight: 500; }
+  .form-slider-icon { width: 18px; text-align: center; opacity: 0.82; font-size: 13px; }
+  .form-slider-bounds {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .lg-slider-wrap {
+    position: relative;
+    height: 26px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    user-select: none;
+    touch-action: none;
+  }
+  .lg-slider-track {
+    position: relative;
+    width: 100%;
+    height: 8px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.06) 0%, rgba(255,255,255,0.12) 100%);
+    backdrop-filter: blur(10px) saturate(140%);
+    -webkit-backdrop-filter: blur(10px) saturate(140%);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.28), inset 0 -0.5px 0.5px rgba(255,255,255,0.18), 0 0 0 0.5px rgba(255,255,255,0.12);
+    overflow: hidden;
+  }
+  [data-theme="light"] .lg-slider-track {
+    background: linear-gradient(180deg, rgba(0,0,0,0.07) 0%, rgba(0,0,0,0.04) 100%);
+    box-shadow: inset 0 1px 2px rgba(0,0,0,0.10), inset 0 -0.5px 0.5px rgba(255,255,255,0.85), 0 0 0 0.5px rgba(0,0,0,0.08);
+  }
+  .lg-slider-locked {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: repeating-linear-gradient(-45deg, rgba(140,140,150,0.18), rgba(140,140,150,0.18) 3px, transparent 3px, transparent 6px);
+    border-right: 1px solid rgba(255,255,255,0.22);
+  }
+  .lg-slider-fill {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(96, 186, 255, 0.88) 0%, rgba(10, 132, 255, 0.72) 55%, rgba(0, 102, 235, 0.82) 100%);
+    backdrop-filter: blur(8px) saturate(180%);
+    -webkit-backdrop-filter: blur(8px) saturate(180%);
+    box-shadow: inset 0 1px 0.75px rgba(255,255,255,0.68), inset 0 -0.75px 1px rgba(0,40,130,0.35), 0 0 12px var(--accent-glow);
+  }
+  .lg-slider-fill::after {
+    content: "";
+    position: absolute;
+    left: 3px; right: 3px; top: 1px;
+    height: 2.5px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.58) 50%, rgba(255,255,255,0.72) 100%);
+  }
+  .lg-slider-thumb {
+    position: absolute;
+    top: 50%;
+    width: 30px;
+    height: 18px;
+    border-radius: 999px;
+    transform: translate(-50%, -50%);
+    background: var(--knob-rest-bg);
+    backdrop-filter: blur(4px) brightness(1.12) saturate(160%);
+    -webkit-backdrop-filter: blur(4px) brightness(1.12) saturate(160%);
+    box-shadow: var(--knob-rest-shadow);
+    transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+                height 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+                background 0.18s ease,
+                box-shadow 0.18s ease;
+    pointer-events: none;
+  }
+  .lg-slider-thumb::after {
+    content: "";
+    position: absolute;
+    inset: 2px 5px auto 5px;
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.68), rgba(255,255,255,0));
+  }
+  .lg-slider-wrap.dragging .lg-slider-thumb {
+    width: 36px;
+    height: 23px;
+    background: var(--knob-drag-bg);
+    backdrop-filter: blur(3px) brightness(1.20) saturate(175%);
+    -webkit-backdrop-filter: blur(3px) brightness(1.20) saturate(175%);
+    box-shadow: var(--knob-drag-shadow);
+  }
+  .lg-slider-wrap.dragging .lg-slider-thumb::after {
+    height: 5px;
+    background: linear-gradient(180deg, rgba(255,255,255,0.85), rgba(255,255,255,0));
+  }
+  .lg-slider-tip {
+    position: absolute;
+    bottom: 30px;
+    transform: translateX(-50%) scale(0.88);
+    opacity: 0;
+    pointer-events: none;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    background: var(--glass-bg);
+    backdrop-filter: blur(18px) saturate(180%);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: var(--glass-shadow), var(--glass-specular);
+    color: var(--text-primary);
+    transition: opacity 0.14s, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    white-space: nowrap;
+  }
+  .lg-slider-wrap.dragging .lg-slider-tip { opacity: 1; transform: translateX(-50%) scale(1); }
+
+  /* Inline Composer Container */
+  .composer {
+    padding: 10px 12px;
+    background: rgba(10, 132, 255, 0.045);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .composer-row { display: flex; align-items: center; gap: 6px; }
+
+  /* Status Header */
+  .status-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 4px;
+    gap: 12px;
+  }
+  .status-title { font-size: 13.5px; font-weight: 600; }
+  .status-sub { font-size: 12px; color: var(--text-secondary); margin-top: 2px; font-variant-numeric: tabular-nums; }
+
+  /* Sheet */
+  .sheet-card {
+    border-radius: 22px;
+    background: var(--glass-bg);
+    backdrop-filter: blur(36px) saturate(180%);
+    -webkit-backdrop-filter: blur(36px) saturate(180%);
+    border: 0.5px solid var(--glass-border);
+    box-shadow: 0 28px 64px rgba(0,0,0,0.42), var(--glass-specular);
+    padding: 22px;
+    max-width: 360px;
+    margin: 0 auto;
+  }
+  .sheet-title { font-size: 14.5px; font-weight: 600; }
+  .sheet-sub { font-size: 12.5px; color: var(--text-secondary); margin-top: 4px; line-height: 1.45; }
+  .sheet-err { font-size: 12px; color: var(--red); margin-top: 6px; min-height: 16px; }
+  .sheet-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+
+  /* Progress */
+  .lg-progress-track {
+    width: 100%; height: 6px; border-radius: 999px;
+    background: var(--glass-well);
+    overflow: hidden;
+  }
+  .lg-progress-fill {
+    height: 100%; width: 42%; border-radius: 999px;
+    background: linear-gradient(90deg, rgba(10,132,255,0.85), #5ac8fa);
+    box-shadow: 0 0 10px var(--accent-glow);
+  }
+  .step-row { display: flex; align-items: flex-start; gap: 10px; padding: 10px 14px; font-size: 13px; }
+  .step-icon { width: 18px; height: 18px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; font-size: 13px; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="topbar-title">
+    <span>Virtual Machine Manager</span>
+    <span class="topbar-badge">Liquid Glass Form Redesign</span>
+  </div>
+  <div class="topbar-controls">
+    <a class="lg-btn" href="liquid-glass-components.html" style="text-decoration:none;">← Component Catalog</a>
+    <button class="lg-btn" id="toggleTheme">Light Mode</button>
+  </div>
+</div>
+
+<div class="container">
+  <div class="intro">
+    <h1>Liquid Glass Form Redesign (macOS 26 Tahoe)</h1>
+    <p>Two-layer Liquid Glass form architecture: <strong>concentric grouped content cards</strong> (<code>R_outer = 16</code>, top specular hairline, zero glass-on-glass) paired with <strong>floating Liquid Glass controls</strong> (morphing clear-lens sliders, concentric <code>R_inner = 10</code> inputs, capsule pop-ups, and hover-blooming row actions).</p>
+  </div>
+
+  <div class="showcase">
+
+    <!-- FORM 1: SETTINGS -->
+    <div class="mac-panel">
+      <div class="mac-panel-bar">
+        <div>
+          <div class="mac-panel-title">Settings Form <span class="mac-panel-sub">Sources/Install.swift</span></div>
+        </div>
+        <button class="lg-btn" id="toggleRunning">State: Stopped</button>
+      </div>
+      <div class="mac-panel-body">
+        <div class="vmm-group" id="settingsGroup">
+          <!-- CPU -->
+          <div class="form-slider-row">
+            <div class="form-slider-head">
+              <div class="form-slider-label"><span class="form-slider-icon">▦</span> CPU</div>
+              <div class="vmm-row-val" id="cpuVal">4 cores</div>
+            </div>
+            <div class="lg-slider-wrap" id="cpuSlider" data-min="1" data-max="12" data-val="4" data-unit="cores">
+              <div class="lg-slider-track"><div class="lg-slider-fill" style="width:27.2%;"></div></div>
+              <div class="lg-slider-tip" style="left:27.2%;">4 cores</div>
+              <div class="lg-slider-thumb" style="left:27.2%;"></div>
+            </div>
+            <div class="form-slider-bounds"><span>1 core</span><span>12 cores</span></div>
+          </div>
+          <div class="vmm-divider"></div>
+
+          <!-- Memory -->
+          <div class="form-slider-row">
+            <div class="form-slider-head">
+              <div class="form-slider-label"><span class="form-slider-icon">▭</span> Memory</div>
+              <div class="vmm-row-val" id="memVal">8 GB</div>
+            </div>
+            <div class="lg-slider-wrap" id="memSlider" data-min="1" data-max="32" data-val="8" data-unit="GB">
+              <div class="lg-slider-track"><div class="lg-slider-fill" style="width:22.6%;"></div></div>
+              <div class="lg-slider-tip" style="left:22.6%;">8 GB</div>
+              <div class="lg-slider-thumb" style="left:22.6%;"></div>
+            </div>
+            <div class="form-slider-bounds"><span>1 GB</span><span>32 GB</span></div>
+          </div>
+          <div class="vmm-divider"></div>
+
+          <!-- Storage -->
+          <div class="form-slider-row">
+            <div class="form-slider-head">
+              <div class="form-slider-label"><span class="form-slider-icon">⌸</span> Storage</div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <input class="lg-input" id="diskInput" value="64" style="width:62px;height:26px;text-align:right;font-variant-numeric:tabular-nums;border-radius:8px;" />
+                <span class="vmm-row-val">GB</span>
+              </div>
+            </div>
+            <div class="lg-slider-wrap" id="diskSlider" data-min="0" data-max="510" data-allowed-min="24" data-val="64" data-unit="GB">
+              <div class="lg-slider-track">
+                <div class="lg-slider-locked" style="width:4.7%;"></div>
+                <div class="lg-slider-fill" style="width:12.5%;"></div>
+              </div>
+              <div class="lg-slider-tip" style="left:12.5%;">64 GB</div>
+              <div class="lg-slider-thumb" style="left:12.5%;"></div>
+            </div>
+            <div class="form-slider-bounds"><span>24 GB</span><span>510 GB</span></div>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:flex-end;">
+          <button class="lg-btn">Show in Finder</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- FORM 2: BACKUPS -->
+    <div class="mac-panel">
+      <div class="mac-panel-bar">
+        <div class="mac-panel-title">Backups Form <span class="mac-panel-sub">Sources/Backups.swift</span></div>
+        <span class="mac-panel-sub">Click + to test inline composers</span>
+      </div>
+      <div class="mac-panel-body">
+        <div class="status-head">
+          <div>
+            <div class="status-title">Last backup</div>
+            <div class="status-sub">Today at 18:02</div>
+          </div>
+          <button class="lg-btn lg-prominent">Back Up Now</button>
+        </div>
+
+        <!-- History -->
+        <div class="vmm-section">
+          <div class="vmm-sec-head"><span class="vmm-sec-title">History</span></div>
+          <div class="vmm-group">
+            <div class="vmm-row">
+              <span>Today, 18:02</span>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <span class="vmm-row-val" style="margin-right:4px;">412 MB</span>
+                <button class="row-icon-btn" title="Restore…">↺</button>
+                <button class="row-icon-btn danger" title="Delete…">🗑</button>
+              </div>
+            </div>
+            <div class="vmm-divider"></div>
+            <div class="vmm-row">
+              <span>Yesterday, 18:00</span>
+              <div style="display:flex;align-items:center;gap:4px;">
+                <span class="vmm-row-val" style="margin-right:4px;">409 MB</span>
+                <button class="row-icon-btn" title="Restore…">↺</button>
+                <button class="row-icon-btn danger" title="Delete…">🗑</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Source Directories + Concentric Inline Composer -->
+        <div class="vmm-section">
+          <div class="vmm-sec-head">
+            <button class="lg-btn" style="height:24px;font-size:11.5px;padding:0 10px;">Source Directories <span style="opacity:.6;">⌄</span></button>
+            <button class="lg-circle" id="toggleDirComposer" title="Add Directory">×</button>
+          </div>
+          <div class="vmm-group">
+            <div class="vmm-row">
+              <span>📁 /home/debian/Anki2</span>
+              <button class="row-icon-btn danger" title="Remove">−</button>
+            </div>
+            <div id="dirComposer">
+              <div class="vmm-divider"></div>
+              <div class="composer">
+                <div class="composer-row">
+                  <input class="lg-input mono" placeholder="Path" value="/home/debian/Documents" />
+                  <button class="lg-btn">Choose…</button>
+                  <button class="lg-btn lg-prominent">Add</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SQLite Databases Composer -->
+        <div class="vmm-section">
+          <div class="vmm-sec-head">
+            <span class="vmm-sec-title">SQLite Databases</span>
+            <button class="lg-circle" id="toggleSqlComposer" title="Add Database">×</button>
+          </div>
+          <div class="vmm-group">
+            <div class="vmm-row" style="padding-top:9px;padding-bottom:9px;">
+              <div>
+                <div>collection</div>
+                <div style="font-size:11px;color:var(--text-secondary);">/home/debian/Anki2/User 1/collection.anki2</div>
+              </div>
+              <button class="row-icon-btn danger" title="Remove">−</button>
+            </div>
+            <div id="sqlComposer">
+              <div class="vmm-divider"></div>
+              <div class="composer">
+                <input class="lg-input" placeholder="Name" />
+                <div class="composer-row">
+                  <input class="lg-input mono" placeholder="Path" />
+                  <button class="lg-btn">Choose…</button>
+                  <button class="lg-btn lg-prominent" disabled>Add</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- FORM 3: NAME MACHINE MODAL SHEET -->
+    <div class="mac-panel">
+      <div class="mac-panel-bar">
+        <div class="mac-panel-title">New / Rename VM Sheet <span class="mac-panel-sub">Sources/Welcome.swift · NameMachine</span></div>
+      </div>
+      <div class="mac-panel-body" style="padding:28px 16px;">
+        <div class="sheet-card">
+          <div class="sheet-title">New Virtual Machine</div>
+          <div class="sheet-sub">A copy of the Debian 13 snapshot is created with this name.</div>
+          <div style="margin-top:14px;">
+            <input class="lg-input lg" id="vmNameInput" placeholder="Name" value="My Debian Anki" />
+            <div class="sheet-err" id="vmNameErr"></div>
+          </div>
+          <div class="sheet-actions">
+            <button class="lg-btn lg-lg">Cancel</button>
+            <button class="lg-btn lg-lg lg-prominent" id="vmCreateBtn">Create</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- FORM 4: QUICK START & UPDATES -->
+    <div class="mac-panel">
+      <div class="mac-panel-bar">
+        <div class="mac-panel-title">Quick Start Step Form <span class="mac-panel-sub">Sources/QuickStart.swift</span></div>
+      </div>
+      <div class="mac-panel-body">
+        <div>
+          <div style="font-size:18px;font-weight:600;letter-spacing:-0.015em;">Set Up Debian 13</div>
+          <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px;">About 10 minutes</div>
+        </div>
+        <div class="vmm-group">
+          <div class="step-row">
+            <div class="step-icon" style="color:var(--green);">✓</div>
+            <div>Check system requirements</div>
+          </div>
+          <div class="vmm-divider" style="margin-left:42px;"></div>
+          <div class="step-row">
+            <div class="step-icon" style="color:var(--accent);">◌</div>
+            <div style="flex:1;display:flex;flex-direction:column;gap:7px;">
+              <div style="font-weight:600;">Download Debian 13</div>
+              <div class="lg-progress-track"><div class="lg-progress-fill"></div></div>
+              <div class="form-slider-bounds"><span>412 MB of 980 MB</span><span>42%</span></div>
+            </div>
+          </div>
+          <div class="vmm-divider" style="margin-left:42px;"></div>
+          <div class="step-row" style="color:var(--text-secondary);">
+            <div class="step-icon" style="color:var(--text-tertiary);">○</div>
+            <div>Install and configure SSH</div>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button class="lg-btn lg-lg">Reset</button>
+          <button class="lg-btn lg-lg">Cancel</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+  // Theme toggle
+  const html = document.documentElement;
+  const toggleTheme = document.getElementById('toggleTheme');
+  toggleTheme.addEventListener('click', () => {
+    const next = html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    html.setAttribute('data-theme', next);
+    toggleTheme.textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+  });
+
+  // Stopped / Running state toggle for Settings
+  const toggleRunning = document.getElementById('toggleRunning');
+  const settingsGroup = document.getElementById('settingsGroup');
+  let isRunning = false;
+  toggleRunning.addEventListener('click', () => {
+    isRunning = !isRunning;
+    settingsGroup.classList.toggle('disabled', isRunning);
+    toggleRunning.textContent = isRunning ? 'State: Running (Locked)' : 'State: Stopped';
+  });
+
+  // Sliders
+  function bindSlider(id, onVal) {
+    const el = document.getElementById(id);
+    const min = Number(el.dataset.min);
+    const max = Number(el.dataset.max);
+    const allowedMin = Number(el.dataset.allowedMin ?? min);
+    const unit = el.dataset.unit || '';
+    const fill = el.querySelector('.lg-slider-fill');
+    const thumb = el.querySelector('.lg-slider-thumb');
+    const tip = el.querySelector('.lg-slider-tip');
+
+    function update(val) {
+      val = Math.max(allowedMin, Math.min(max, Math.round(val)));
+      const pct = ((val - min) / (max - min)) * 100;
+      fill.style.width = pct + '%';
+      thumb.style.left = pct + '%';
+      const label = unit === 'cores' ? (val === 1 ? '1 core' : `${val} cores`) : `${val} ${unit}`;
+      if (tip) { tip.style.left = pct + '%'; tip.textContent = label; }
+      onVal(val, label);
+    }
+
+    function fromClientX(clientX) {
+      const rect = el.getBoundingClientRect();
+      const rawPct = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      update(min + rawPct * (max - min));
+    }
+
+    el.addEventListener('pointerdown', (e) => {
+      el.classList.add('dragging');
+      el.setPointerCapture(e.pointerId);
+      fromClientX(e.clientX);
+    });
+    el.addEventListener('pointermove', (e) => {
+      if (!el.classList.contains('dragging')) return;
+      fromClientX(e.clientX);
+    });
+    const end = () => el.classList.remove('dragging');
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+    return update;
+  }
+
+  bindSlider('cpuSlider', (_, label) => document.getElementById('cpuVal').textContent = label);
+  bindSlider('memSlider', (_, label) => document.getElementById('memVal').textContent = label);
+  const setDisk = bindSlider('diskSlider', (val) => document.getElementById('diskInput').value = val);
+  document.getElementById('diskInput').addEventListener('change', (e) => {
+    const n = parseInt(e.target.value, 10);
+    if (!Number.isNaN(n)) setDisk(n);
+  });
+
+  // Inline composer toggles
+  function bindComposer(btnId, boxId) {
+    const btn = document.getElementById(btnId);
+    const box = document.getElementById(boxId);
+    let open = true;
+    btn.addEventListener('click', () => {
+      open = !open;
+      box.style.display = open ? 'block' : 'none';
+      btn.textContent = open ? '×' : '+';
+    });
+  }
+  bindComposer('toggleDirComposer', 'dirComposer');
+  bindComposer('toggleSqlComposer', 'sqlComposer');
+
+  // NameMachine live validation demo
+  const vmNameInput = document.getElementById('vmNameInput');
+  const vmNameErr = document.getElementById('vmNameErr');
+  const vmCreateBtn = document.getElementById('vmCreateBtn');
+  vmNameInput.addEventListener('input', () => {
+    const v = vmNameInput.value.trim();
+    if (!v) {
+      vmNameErr.textContent = '';
+      vmCreateBtn.disabled = true;
+    } else if (/[\/:]/.test(v)) {
+      vmNameErr.textContent = 'Name cannot contain “/” or “:”.';
+      vmCreateBtn.disabled = true;
+    } else {
+      vmNameErr.textContent = '';
+      vmCreateBtn.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

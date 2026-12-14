@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use virtual_machine_worker::{emit, ev, exec_action, run_download, shell, ssh, support_dir, Action, Order};
+use virtual_machine_worker::{
+    emit, ev, exec_action, mcp, run_download, shell, support_dir, Action, Order,
+};
 
 #[derive(Parser)]
 #[command(
@@ -31,12 +33,14 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
-    /// Clone the snapshot into a new machine directory.
+    /// Clone the snapshot (or an existing machine) into a new machine directory.
     Clone {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
+        #[arg(long, value_name = "VM")]
+        from: Option<String>,
     },
     /// A first-machine name: "My Debian" plus a short random code.
     Name,
@@ -122,11 +126,15 @@ enum Command {
         #[arg(long)]
         prepare: bool,
     },
+    /// Serve the Model Context Protocol (MCP) over stdio for AI agents.
+    Mcp {
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
 }
 
 fn die(err: anyhow::Error, step: Option<&str>) -> ! {
-    let mut event = ev("error", None, step.map(|_| "fail"));
-    event.step = step;
+    let mut event = ev("error", step, step.map(|_| "fail"));
     event.detail = Some(err.to_string());
     emit(event);
     std::process::exit(1);
@@ -141,7 +149,7 @@ fn run_sync(action: Action) {
 }
 
 fn main() {
-    let cli = Cli::try_parse().unwrap_or_else(|err| err.exit());
+    let cli = Cli::parse();
     match cli.command {
         Command::Download { dir, rebuild } => {
             let mut order = Order::new();
@@ -152,25 +160,7 @@ fn main() {
         }
         Command::Ssh { disk } => {
             shell::own_group();
-            match ssh::probe_disk_status(&disk) {
-                Ok(outcome) if outcome.verified => {
-                    let mut event = ev("ssh", None, Some("done"));
-                    event.ip = outcome.ip;
-                    event.ssh_ready = Some(true);
-                    emit(event);
-                }
-                Ok(outcome) => {
-                    let mut event = ev("ssh", None, Some("wait"));
-                    event.ip = outcome.ip;
-                    event.ssh_ready = Some(false);
-                    if outcome.port_open {
-                        event.detail = Some("port-open".to_string());
-                    }
-                    emit(event);
-                    std::process::exit(1);
-                }
-                Err(err) => die(err, None),
-            }
+            run_sync(Action::ProbeSsh { disk });
         }
         Command::Shell {
             disk,
@@ -183,7 +173,7 @@ fn main() {
             }
         }
         Command::Snapshot { dir } => run_sync(Action::Snapshot { dir }),
-        Command::Clone { dir, name } => run_sync(Action::Clone { dir, name }),
+        Command::Clone { dir, name, from } => run_sync(Action::Clone { dir, name, from }),
         Command::Name => run_sync(Action::Name),
         Command::Rename { dir, disk, name } => run_sync(Action::Rename { dir, disk, name }),
         Command::Delete { dir, disk } => run_sync(Action::Delete { dir, disk }),
@@ -204,5 +194,11 @@ fn main() {
         }),
         Command::Disk { disk, gb } => run_sync(Action::Disk { disk, gb }),
         Command::Status { dir, disk, prepare } => run_sync(Action::Status { dir, disk, prepare }),
+        Command::Mcp { dir } => {
+            if let Err(err) = mcp::run(dir) {
+                let _ = writeln!(io::stderr().lock(), "{err}");
+                std::process::exit(1);
+            }
+        }
     }
 }

@@ -1,12 +1,5 @@
 //! Pure-Rust UI logic for Wizard steps, byte formatting, storage scale layout, and side panel bounds.
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StepItem {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub state: &'static str,
-}
-
 pub const SHOWN_STEPS: [&str; 3] = ["download", "partition", "snapshot"];
 
 pub const INITIAL_STEPS: [(&str, &str); 13] = [
@@ -153,7 +146,13 @@ mod tests {
             "wait"
         );
         assert_eq!(format_byte_count(52_428_800.0), "50 MB");
-        assert_eq!(clamped_side_panel_width(480.0, 1200.0, 320.0, 820.0, 320.0), 480.0);
-        assert_eq!(clamped_side_panel_width(480.0, 660.0, 320.0, 820.0, 320.0), 340.0);
+        assert_eq!(
+            clamped_side_panel_width(480.0, 1200.0, 320.0, 820.0, 320.0),
+            480.0
+        );
+        assert_eq!(
+            clamped_side_panel_width(480.0, 660.0, 320.0, 820.0, 320.0),
+            340.0
+        );
     }
 }

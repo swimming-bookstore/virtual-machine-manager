@@ -68,14 +68,10 @@ struct Install: View {
     var machineName: String? = nil
     /// Dedicated guest window mode. When true, uses the compact window toolbar.
     var windowed = false
-    var onDelete: (() -> Void)? = nil
-    var deleteDisabled = false
     var onOpen: (() -> Void)? = nil
     @ObservedObject private var slot: GuestSlot
     @ObservedObject private var tabsSlot: SideTabsSlot
     @State private var confirmingStop = false
-    private var externalPanel: Binding<MachineSidePanelState>?
-    @State private var localPanel = MachineSidePanelState()
 
     init(
         disk: String,
@@ -84,17 +80,11 @@ struct Install: View {
         slot: GuestSlot? = nil,
         tabsSlot: SideTabsSlot? = nil,
         session: GuestSession? = nil,
-        panel: Binding<MachineSidePanelState>? = nil,
-        onDelete: (() -> Void)? = nil,
-        deleteDisabled: Bool = false,
         onOpen: (() -> Void)? = nil
     ) {
         self.disk = disk
         self.machineName = machineName
         self.windowed = windowed
-        self.externalPanel = panel
-        self.onDelete = onDelete
-        self.deleteDisabled = deleteDisabled
         self.onOpen = onOpen
         if let slot {
             self.slot = slot
@@ -110,10 +100,6 @@ struct Install: View {
 
     private var guest: GuestSession { slot.session }
 
-    private var panelBinding: Binding<MachineSidePanelState> { externalPanel ?? $localPanel }
-
-    private var panel: MachineSidePanelState { panelBinding.wrappedValue }
-
     private var captureActive: Bool { !guest.stopped && !guest.paused && !guest.pausing && !guest.starting && !guest.stopping }
 
     private var isGuestRunning: Bool { !guest.stopped && !guest.paused && !guest.pausing && !guest.starting && !guest.stopping }
@@ -121,11 +107,11 @@ struct Install: View {
     var body: some View {
         mainArea
         .onAppear {
-            guest.holdClone(disk)
+            guest.holdCloneAsync(disk)
         }
         .onChange(of: disk) { _, next in
             confirmingStop = false
-            guest.holdClone(next)
+            guest.holdCloneAsync(next)
         }
         .onChange(of: isGuestRunning) { _, running in
             if !running {
@@ -137,15 +123,22 @@ struct Install: View {
                 confirmingStop = false
             }
         }
-        .sheet(isPresented: $confirmingStop) {
-            StopMachine(
-                name: machineName ?? "this virtual machine",
-                onCancel: { confirmingStop = false },
-                onConfirm: {
-                    confirmingStop = false
-                    guest.halt()
-                }
-            )
+        .onReceive(NotificationCenter.default.publisher(for: .vmmRequestStop)) { note in
+            // Only the pane that currently shows this guest answers (library detail or its dedicated window).
+            guard (note.object as? String) == disk, !stopDisabled, windowed || !guest.inDedicatedWindow else { return }
+            confirmingStop = true
+        }
+        .alert(
+            "Stop “\(machineName ?? "this virtual machine")”?",
+            isPresented: $confirmingStop
+        ) {
+            Button("Cancel", role: .cancel) { confirmingStop = false }
+            Button("Stop", role: .destructive) {
+                confirmingStop = false
+                guest.halt()
+            }
+        } message: {
+            Text("The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.")
         }
     }
 
@@ -154,20 +147,58 @@ struct Install: View {
         if windowed {
             guestStage
                 .toolbar { windowedToolbar }
+                .navigationTitle(machineName ?? "Debian")
+                .navigationSubtitle(statusSubtitle)
         } else {
             guestStage
-                .toolbar { libraryToolbar }
         }
+    }
+
+    /// Window subtitle: state, plus the guest address while running (comma, no middle dot).
+    private var statusSubtitle: String {
+        if !windowed && guest.inDedicatedWindow && !guest.stopped {
+            return "Running in separate window"
+        }
+        if guest.starting { return "Starting…" }
+        if guest.stopping { return "Stopping…" }
+        if guest.pausing { return "Pausing…" }
+        if guest.paused { return "Paused" }
+        if guest.stopped { return "Stopped" }
+        if let ip = guest.ip, !ip.isEmpty { return "Running, \(ip)" }
+        return "Running"
     }
 
     private var guestStage: some View {
         ZStack {
             screenBody
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(.black)
+                .background(.black, ignoresSafeAreaEdges: [])
+            if showsGuest {
+                idleOverlay
+            }
             if let error = guest.error {
                 Text(error).font(.callout).foregroundStyle(.red).padding()
             }
+        }
+    }
+
+    /// Paused or stopped canvas: one centred transparent Liquid Glass Play button (no caption).
+    @ViewBuilder
+    private var idleOverlay: some View {
+        let isPaused = guest.paused && !guest.starting && !guest.stopping
+        let isStopped = guest.stopped && !guest.paused && !guest.pausing && !guest.starting && !guest.stopping
+        if isPaused || isStopped {
+            Button {
+                guest.bootDisk(disk, pointer: true)
+            } label: {
+                Image(systemName: "play.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(width: 56, height: 56)
+            }
+            .vmmGlassButtonStyle(shape: .circle)
+            .environment(\.colorScheme, .dark)
+            .help(isPaused ? "Resume" : "Start")
+            .accessibilityLabel(isPaused ? "Resume" : "Start")
         }
     }
 
@@ -188,10 +219,17 @@ struct Install: View {
                 Image(nsImage: preview)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
+                    .opacity(0.45)
             }
             if let onOpen {
-                Button("Show window", action: onOpen)
-                    .buttonStyle(.borderedProminent)
+                VStack(spacing: 10) {
+                    Button("Show Window", action: onOpen)
+                        .vmmGlassProminentButtonStyle()
+                        .controlSize(.large)
+                    Text("Open in a separate window")
+                        .font(.callout)
+                        .foregroundStyle(Color.white.opacity(0.7))
+                }
             }
         }
     }
@@ -203,7 +241,7 @@ struct Install: View {
             keyboard: captureActive,
             preview: guest.pausePreview
         )
-        .background(.black)
+        .background(.black, ignoresSafeAreaEdges: [])
     }
 
     @ToolbarContentBuilder
@@ -211,31 +249,6 @@ struct Install: View {
         ToolbarItemGroup(placement: .primaryAction) {
             playPauseButton
             stopButton
-        }
-    }
-
-    @ToolbarContentBuilder
-    private var libraryToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            Button { onOpen?() } label: {
-                Image(systemName: "rectangle.on.rectangle")
-            }
-            .disabled(onOpen == nil)
-            .help("Open in a window")
-            playPauseButton
-            stopButton
-        }
-        ToolbarItemGroup(placement: .confirmationAction) {
-            Button { onDelete?() } label: {
-                Image(systemName: "trash")
-                    .foregroundStyle(.red)
-            }
-            .tint(.red)
-            .disabled(deleteDisabled || onDelete == nil)
-            .help("Delete this virtual machine")
-            if !panel.isPresented {
-                panelToggleButton
-            }
         }
     }
 
@@ -266,51 +279,7 @@ struct Install: View {
             Image(systemName: "stop.fill")
         }
         .disabled(stopDisabled)
-        .help("Stop")
-    }
-
-    private var panelToggleButton: some View {
-        Button {
-            if !panelBinding.wrappedValue.isPresented, tabsSlot.session.tabs.isEmpty, !disk.isEmpty {
-                _ = tabsSlot.session.addTab(.newTab)
-            }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                panelBinding.wrappedValue.toggle()
-            }
-        } label: {
-            Image(systemName: "sidebar.trailing")
-        }
-        .keyboardShortcut("i", modifiers: [.command, .option])
-        .help("Show Right Panel")
-    }
-}
-
-/// Stop powers off the guest immediately. The confirm is required; Cancel leaves the guest running.
-private struct StopMachine: View {
-    let name: String
-    let onCancel: () -> Void
-    let onConfirm: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Stop this virtual machine?")
-                .font(.headline)
-            Text("\(name) will be powered off immediately. Unsaved guest work may be lost.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Spacer()
-                Button("Cancel", action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("Stop", action: onConfirm)
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(20)
-        .frame(width: 320)
+        .help("Stop…")
     }
 }
 
@@ -346,63 +315,83 @@ struct MachineSettings: View {
     private var maxMemory: Int { max(1, Int(VZVirtualMachineConfiguration.maximumAllowedMemorySize / (1024 * 1024 * 1024))) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            settingsCard(title: "Settings") {
-                VStack(alignment: .leading, spacing: 18) {
+        ScrollView {
+            VStack(alignment: .trailing, spacing: 12) {
+                VMMSection {
+                    VMMSectionHeader {
+                        HStack(spacing: 5) {
+                            VMMSectionTitle("Hardware")
+                            if locked {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .help("Stop VM to edit hardware")
+                                    .transition(.opacity.combined(with: .scale(scale: 0.85)))
+                            }
+                        }
+                    } trailing: {
+                        EmptyView()
+                    }
+                } content: {
                     row(
-                        icon: "cpu",
                         title: "CPU",
+                        systemImage: "cpu",
+                        valueText: Self.cores(cpu),
+                        minText: Self.cores(1),
+                        maxText: Self.cores(maxCPU),
                         value: cpu,
                         range: 1...maxCPU,
-                        unit: cpu == 1 ? "core" : "cores",
                         set: { cpu = $0 },
                         commit: store
                     )
-                    Divider()
+                    VMMRowDivider()
                     row(
-                        icon: "memorychip",
                         title: "Memory",
+                        systemImage: "memorychip",
+                        valueText: "\(memory) GB",
+                        minText: "1 GB",
+                        maxText: "\(maxMemory) GB",
                         value: memory,
                         range: 1...maxMemory,
-                        unit: "GB",
                         set: { memory = $0 },
                         commit: store
                     )
-                    Divider()
+                    VMMRowDivider()
                     diskRow
                 }
-            }
+                .animation(.easeInOut(duration: 0.18), value: locked)
 
-            if let error {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text(error)
-                        .font(.callout)
-                        .foregroundStyle(.red)
+                Button("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: disk)])
                 }
-                .padding(.horizontal, 4)
+                .vmmGlassButtonStyle()
+                .disabled(disk.isEmpty)
             }
-
-            settingsCard(title: "Details") {
-                infoRow(icon: "folder", label: "Disk Image") {
-                    Button("Show in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: disk)])
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
-        .padding(WindowMetrics.pagePad)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.background)
+        .vmmSoftScrollEdge()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .alert(
+            "Couldn’t Update Settings",
+            isPresented: Binding(
+                get: { error != nil },
+                set: { if !$0 { error = nil } }
+            ),
+            presenting: error
+        ) { _ in
+            Button("OK", role: .cancel) { error = nil }
+        } message: { message in
+            Text(message)
+        }
         .onAppear { load() }
         .onChange(of: disk) { _, _ in
+            sizeField = false
             load()
         }
         .onChange(of: running) { _, isRunning in
             if isRunning {
+                sizeField = false
                 settleReads = 0
                 refreshEnds()
             } else {
@@ -424,64 +413,39 @@ struct MachineSettings: View {
     private var diskLower: Int { max(8, minDiskGB) }
     private var diskUpper: Int { max(diskLower, maxDiskGB) }
 
-    private func settingsCard<Content: View>(
-        title: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(.title3.weight(.semibold))
-            content()
-                .padding(16)
-                .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                        )
-                )
-        }
-    }
-
-    private func infoRow<Trailing: View>(
-        icon: String,
-        label: String,
-        @ViewBuilder trailing: () -> Trailing
-    ) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon)
-                .frame(width: 18)
-                .foregroundStyle(.secondary)
-            Text(label)
-                .font(.body)
-            Spacer()
-            trailing()
-        }
+    static func cores(_ count: Int) -> String {
+        count == 1 ? "1 core" : "\(count) cores"
     }
 
     private var diskRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
                 Image(systemName: "internaldrive")
-                    .frame(width: 18)
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .frame(width: 18, alignment: .center)
                 Text("Storage")
                 Spacer()
-                TextField("GB", text: $typedGB)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 68)
-                    .multilineTextAlignment(.trailing)
-                    .monospacedDigit()
-                    .disabled(locked || resizing)
-                    .focused($sizeField)
-                    .onSubmit { commitTyped() }
-                Text("GB").foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    TextField("GB", text: $typedGB)
+                        .labelsHidden()
+                        .vmmGlassInput(cornerRadius: 8, height: 26, focused: sizeField)
+                        .frame(width: 62)
+                        .multilineTextAlignment(.trailing)
+                        .monospacedDigit()
+                        .disabled(locked || resizing)
+                        .focused($sizeField)
+                        .onSubmit { commitTyped() }
+                        .help(locked ? "Stop VM to resize storage" : "Enter size in GB")
+                    Text("GB")
+                        .foregroundStyle(.secondary)
+                }
             }
-            ClampedSlider(
+            VMMGlassSlider(
                 value: $sliderGB,
                 trackRange: 0...Double(diskUpper),
                 allowedRange: Double(diskLower)...Double(diskUpper),
+                valueLabel: { "\(Self.whole($0, from: diskLower, through: diskUpper)) GB" },
                 onEditingChanged: { editing in
                     if editing {
                         draggingDisk = true
@@ -498,16 +462,18 @@ struct MachineSettings: View {
             )
             .disabled(locked || resizing)
             StorageScaleLayout(minimum: diskLower, maximum: diskUpper) {
-                if diskLower > 0 && diskLower < diskUpper {
+                if diskLower < diskUpper {
                     Text("\(diskLower) GB")
                 }
                 Text("\(diskUpper) GB")
             }
-            .frame(maxWidth: .infinity)
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
+            .font(.caption)
+            .foregroundStyle(.secondary)
             .monospacedDigit()
+            .frame(maxWidth: .infinity)
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
         .onChange(of: sizeField) { _, focused in
             if focused {
                 typedAtFocus = typedGB
@@ -530,47 +496,55 @@ struct MachineSettings: View {
     }
 
     private func row(
-        icon: String,
         title: String,
+        systemImage: String,
+        valueText: String,
+        minText: String,
+        maxText: String,
         value: Int,
         range: ClosedRange<Int>,
-        unit: String,
         set: @escaping (Int) -> Void,
         commit: @escaping () -> Void
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .frame(width: 18)
-                    .foregroundStyle(.secondary)
+                Image(systemName: systemImage)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .frame(width: 18, alignment: .center)
                 Text(title)
                 Spacer()
-                Text("\(value) \(unit)")
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.primary)
+                Text(valueText)
+                    .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-            Slider(
+            VMMGlassSlider(
                 value: Binding(
                     get: { min(max(Double(value), Double(range.lowerBound)), Double(range.upperBound)) },
                     set: { set(Int($0.rounded())) }
                 ),
-                in: Double(range.lowerBound)...Double(range.upperBound),
-                step: 1,
+                trackRange: Double(range.lowerBound)...Double(range.upperBound),
+                valueLabel: { raw in
+                    let n = Int(raw.rounded())
+                    return title == "CPU" ? Self.cores(n) : "\(n) GB"
+                },
                 onEditingChanged: { editing in
                     if !editing { commit() }
                 }
             )
+            .frame(maxWidth: .infinity)
             .disabled(locked)
             HStack {
-                Text("\(range.lowerBound) \(range.lowerBound == 1 && unit == "cores" ? "core" : unit)")
+                Text(minText)
                 Spacer()
-                Text("\(range.upperBound) \(unit)")
+                Text(maxText)
             }
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
+            .font(.caption)
+            .foregroundStyle(.secondary)
             .monospacedDigit()
         }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private func load(keepError: Bool = false) {
@@ -633,13 +607,22 @@ struct MachineSettings: View {
 
     private func commitTyped() {
         let digits = typedGB.trimmingCharacters(in: .whitespaces)
-        guard let gb = Int(digits), gb >= diskLower, gb <= diskUpper else {
+        guard let parsed = Int(digits) else {
             typedGB = "\(savedDiskGB)"
-            error = "Type a size from \(diskLower) to \(diskUpper) GB."
+            typedAtFocus = typedGB
+            NSSound.beep()
             return
+        }
+        let gb = min(max(parsed, diskLower), diskUpper)
+        if gb != parsed {
+            NSSound.beep()
         }
         error = nil
         typedGB = "\(gb)"
+        typedAtFocus = typedGB
+        let next = Double(gb)
+        ignoreSlider = next != sliderGB
+        sliderGB = next
         resize(gb)
     }
 
@@ -691,95 +674,7 @@ struct MachineSettings: View {
     }
 }
 
-/// Native macOS slider whose track spans `trackRange` while preventing the knob from moving outside `allowedRange`.
-private struct ClampedSlider: NSViewRepresentable {
-    @Binding var value: Double
-    let trackRange: ClosedRange<Double>
-    let allowedRange: ClosedRange<Double>
-    var onEditingChanged: (Bool) -> Void = { _ in }
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    func makeNSView(context: Context) -> TrackSlider {
-        let slider = TrackSlider(
-            value: clamped(value),
-            minValue: trackRange.lowerBound,
-            maxValue: max(trackRange.lowerBound, trackRange.upperBound),
-            target: context.coordinator,
-            action: #selector(Coordinator.changed(_:))
-        )
-        slider.coordinator = context.coordinator
-        slider.isContinuous = true
-        slider.isEnabled = context.environment.isEnabled
-        slider.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        slider.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return slider
-    }
-
-    func updateNSView(_ nsView: TrackSlider, context: Context) {
-        context.coordinator.parent = self
-        nsView.coordinator = context.coordinator
-        let maxTrack = max(trackRange.lowerBound, trackRange.upperBound)
-        if nsView.minValue != trackRange.lowerBound { nsView.minValue = trackRange.lowerBound }
-        if nsView.maxValue != maxTrack { nsView.maxValue = maxTrack }
-        let target = clamped(value)
-        if !context.coordinator.isDragging && nsView.doubleValue != target {
-            nsView.doubleValue = target
-        }
-        nsView.isEnabled = context.environment.isEnabled
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TrackSlider, context: Context) -> CGSize? {
-        let fitting = nsView.fittingSize
-        return CGSize(width: proposal.width ?? fitting.width, height: fitting.height)
-    }
-
-    fileprivate func clamped(_ raw: Double) -> Double {
-        min(max(raw, allowedRange.lowerBound), allowedRange.upperBound)
-    }
-
-    final class TrackSlider: NSSlider {
-        weak var coordinator: Coordinator?
-
-        override func mouseDown(with event: NSEvent) {
-            guard isEnabled else { return }
-            coordinator?.beginTracking()
-            super.mouseDown(with: event)
-            coordinator?.endTracking(self)
-        }
-    }
-
-    final class Coordinator: NSObject {
-        var parent: ClampedSlider
-        var isDragging = false
-
-        init(_ parent: ClampedSlider) {
-            self.parent = parent
-        }
-
-        func beginTracking() {
-            guard !isDragging else { return }
-            isDragging = true
-            parent.onEditingChanged(true)
-        }
-
-        func endTracking(_ sender: NSSlider) {
-            let target = parent.clamped(sender.doubleValue)
-            if sender.doubleValue != target { sender.doubleValue = target }
-            parent.value = target
-            if isDragging {
-                isDragging = false
-                parent.onEditingChanged(false)
-            }
-        }
-
-        @objc func changed(_ sender: NSSlider) {
-            let target = parent.clamped(sender.doubleValue)
-            if sender.doubleValue != target { sender.doubleValue = target }
-            parent.value = target
-        }
-    }
-}
+// ClampedSlider replaced by shared Liquid Glass VMMGlassSlider in SidePanel.swift.
 
 /// Places the storage slider's minimum and maximum numbers along a 0-based track width,
 /// positioning the minimum value at its proportional track location without clipping or overlapping the maximum.
@@ -1150,6 +1045,27 @@ final class GuestSession: ObservableObject {
     @Published private(set) var pausing = false
     /// Set immediately on Stop click until VM halt and pause cleanup finish, preventing premature Start.
     @Published private(set) var stopping = false
+    @Published private(set) var livePreview: NSImage?
+    /// Last rendered frame (saved pause preview or live cached screen pixels) for New Tab thumbnails.
+    var previewImage: NSImage? {
+        if let pausePreview { return pausePreview }
+        if !stopped {
+            if let live = currentPane?.screen.cachedPixels() ?? liveScreen?.cachedPixels(), visiblePixels(live) {
+                return live
+            }
+            if let livePreview { return livePreview }
+        }
+        return nil
+    }
+
+    func captureLivePreview(from screen: InstallScreen? = nil) {
+        guard !stopped, !paused else { return }
+        let target = screen ?? currentPane?.screen ?? liveScreen
+        if let shot = target?.cachedPixels(), visiblePixels(shot) {
+            livePreview = shot
+        }
+    }
+
     @Published var pausePreview: NSImage?
     /// Resolved guest IPv4 address, polled independently of SSH while the machine is running.
     @Published private(set) var ip: String?
@@ -1157,6 +1073,23 @@ final class GuestSession: ObservableObject {
     @Published private(set) var sshReady = false
 
     weak var activePane: GuestPane?
+    private var liveScreen: InstallScreen?
+    /// Persistent `VZVirtualMachineView` owned by this session so reparenting across tabs or windows
+    /// never destroys `_VZFramebufferView`'s display/pointer geometry (macOS Virtualization.framework
+    /// leaves `_VZFramebufferView` at `.zero` if a new `VZVirtualMachineView` attaches to an already-running VM).
+    var screen: InstallScreen {
+        if let existing = liveScreen { return existing }
+        let created = InstallScreen()
+        created.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        created.setContentHuggingPriority(.defaultLow, for: .vertical)
+        created.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        created.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        created.wantsLayer = true
+        created.isHidden = true
+        created.alphaValue = 0
+        liveScreen = created
+        return created
+    }
     var onStopOrPause: ((Bool) -> Void)?
     private let callbacks = MachineDelegate()
     private var generation = 0
@@ -1168,6 +1101,7 @@ final class GuestSession: ObservableObject {
     private var pauseCompletions: [() -> Void] = []
     private var ipTimer: Timer?
     private var ipTimerInterval: TimeInterval = 0
+    private var sshUnreadyPolls = 0
     private var ipProbeInFlight = false
     private var ipEpoch = 0
     private var restoredNetRetryPolls = 0
@@ -1204,8 +1138,8 @@ final class GuestSession: ObservableObject {
         let running = machine
         machine = nil
         running?.delegate = nil
-        if let pane = activePane, pane.boundSession === self, pane.screen.virtualMachine === running {
-            pane.screen.virtualMachine = nil
+        if let existing = liveScreen, existing.virtualMachine === running {
+            existing.virtualMachine = nil
         }
         running?.stop { _ in }
     }
@@ -1257,6 +1191,7 @@ final class GuestSession: ObservableObject {
         if pausing { pausing = false }
         if !stopped { stopped = true }
         if paused != isPaused { paused = isPaused }
+        if livePreview != nil { livePreview = nil }
         let wantPreview = isPaused ? previewPath : nil
         if loadedPreviewPath != wantPreview || (wantPreview == nil && pausePreview != nil) {
             loadedPreviewPath = wantPreview
@@ -1276,6 +1211,22 @@ final class GuestSession: ObservableObject {
         let target = URL(fileURLWithPath: path)
         let status = Worker.status(disk: target)
         syncIdleFromWorker(disk: path, paused: status.paused, previewPath: status.preview)
+    }
+
+    /// Non-blocking variant for tab switches: keeps cached state immediately and refreshes disk metadata off the main thread.
+    func holdCloneAsync(_ path: String) {
+        if started && (!stopped || pausing || starting || stopping) { return }
+        if paused, machine != nil, diskURL?.path == path { return }
+        let target = URL(fileURLWithPath: path)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let status = Worker.status(disk: target)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if self.started && (!self.stopped || self.pausing || self.starting || self.stopping) { return }
+                if self.paused, self.machine != nil, self.diskURL?.path == path { return }
+                self.syncIdleFromWorker(disk: path, paused: status.paused, previewPath: status.preview)
+            }
+        }
     }
 
     func bootDisk(_ path: String, pointer: Bool = true) {
@@ -1299,8 +1250,28 @@ final class GuestSession: ObservableObject {
         restoredNetRetryPolls = 0
         loadedPreviewPath = nil
         pausePreview = nil
+        livePreview = nil
         headline = "Starting Debian."
         boot { try Guest.boot(disk: target, pointer: pointer) }
+    }
+
+    /// Starts the VM if stopped, resumes it if paused, or queues start once an in-flight pause/stop completes.
+    func ensureRunning(_ path: String, pointer: Bool = true) {
+        if pausing {
+            pauseGuest { [weak self] in
+                self?.bootDisk(path, pointer: pointer)
+            }
+            return
+        }
+        if stopping {
+            let token = generation
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let self, token == self.generation else { return }
+                self.ensureRunning(path, pointer: pointer)
+            }
+            return
+        }
+        bootDisk(path, pointer: pointer)
     }
 
     func pauseGuest(completion: (() -> Void)? = nil) {
@@ -1318,14 +1289,16 @@ final class GuestSession: ObservableObject {
         onStopOrPause?(true)
         headline = "Pausing Debian."
         let token = generation
-        let earlier = currentPane?.screen.snapshot()
+        let earlier = currentPane?.screen.snapshot() ?? liveScreen?.snapshot() ?? livePreview
         let failed: (String) -> Void = { [weak self] message in
             DispatchQueue.main.async { self?.pauseFailed(token, message) }
         }
         let pausedVM: () -> Void = { [weak self] in
             DispatchQueue.main.async {
                 guard let self, token == self.generation else { return }
-                let shot = [earlier, self.currentPane?.screen.cachedPixels()].compactMap { $0 }.first(where: visiblePixels)
+                let shot = [earlier, self.currentPane?.screen.cachedPixels(), self.liveScreen?.cachedPixels(), self.livePreview]
+                    .compactMap { $0 }
+                    .first(where: visiblePixels)
                 if let shot {
                     self.pausePreview = shot
                     if let pane = self.currentPane {
@@ -1360,6 +1333,7 @@ final class GuestSession: ObservableObject {
         paused = false
         loadedPreviewPath = nil
         pausePreview = nil
+        livePreview = nil
         let group = DispatchGroup()
         var needsWait = false
         if let running {
@@ -1388,7 +1362,7 @@ final class GuestSession: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop(completion: (() -> Void)? = nil) {
         stopped = true
         starting = false
         pausing = false
@@ -1397,7 +1371,11 @@ final class GuestSession: ObservableObject {
         onStopOrPause?(false)
         let running = machine
         dropMachine()
-        running?.stop { _ in }
+        guard let running else {
+            completion?()
+            return
+        }
+        running.stop { _ in DispatchQueue.main.async { completion?() } }
     }
 
     fileprivate func stoppedFromDelegate(_ token: Int, message: String?) {
@@ -1407,6 +1385,7 @@ final class GuestSession: ObservableObject {
         paused = false
         loadedPreviewPath = nil
         pausePreview = nil
+        livePreview = nil
         stopIPMonitoring()
         onStopOrPause?(false)
         dropMachine()
@@ -1569,6 +1548,7 @@ final class GuestSession: ObservableObject {
         paused = false
         loadedPreviewPath = nil
         pausePreview = nil
+        livePreview = nil
         headline = "Saved state could not be restored. Starting Debian."
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             _ = Worker.clearPaused(disk: disk)
@@ -1621,6 +1601,9 @@ final class GuestSession: ObservableObject {
                 self.starting = false
                 self.paused = false
                 self.loadedPreviewPath = nil
+                if let previous = self.pausePreview {
+                    self.livePreview = previous
+                }
                 self.pausePreview = nil
                 self.stopped = false
                 self.headline = "Debian is running from the guest disk."
@@ -1702,7 +1685,9 @@ final class GuestSession: ObservableObject {
             finishPauseCompletions()
             return
         }
-        let shot = [frame, pausePreview, currentPane?.screen.cachedPixels()].compactMap { $0 }.first(where: visiblePixels)
+        let shot = [frame, pausePreview, currentPane?.screen.cachedPixels(), liveScreen?.cachedPixels(), livePreview]
+            .compactMap { $0 }
+            .first(where: visiblePixels)
         let previewData = shot.flatMap(pngData)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let previewURL = GuestPause.preview(beside: disk)
@@ -1768,9 +1753,17 @@ final class GuestSession: ObservableObject {
         callbacks.token = generation
         vm.delegate = callbacks
         machine = vm
+        if let path = diskURL?.path {
+            GuestVsockRegistry.register(disk: path, vm: vm)
+        }
+        let view = screen
+        view.capture = false
+        view.keyboard = false
+        if view.virtualMachine !== vm {
+            clearResidualFrame(view)
+            view.virtualMachine = vm
+        }
         if let pane = currentPane {
-            pane.screen.capture = false
-            pane.screen.keyboard = false
             pane.syncMachine()
         }
     }
@@ -1789,9 +1782,20 @@ final class GuestSession: ObservableObject {
         let running = machine
         machine = nil
         running?.delegate = nil
-        if let pane = currentPane, pane.screen.virtualMachine === running {
-            pane.screen.virtualMachine = nil
+        if let path = diskURL?.path {
+            GuestVsockRegistry.unregister(disk: path, vm: running)
         }
+        if let existing = liveScreen {
+            existing.capture = false
+            existing.keyboard = false
+            if existing.virtualMachine === running || existing.virtualMachine != nil {
+                existing.virtualMachine = nil
+            }
+            clearResidualFrame(existing)
+            existing.removeFromSuperview()
+            liveScreen = nil
+        }
+        currentPane?.syncMachine()
     }
 
     private func fail(_ message: String) {
@@ -1811,14 +1815,33 @@ final class GuestSession: ObservableObject {
         }
         if resolved.sshReady {
             restoredNetRetryPolls = 0
-        } else if restoredNetRetryPolls > 0 {
-            restoredNetRetryPolls -= 1
-            if restoredNetRetryPolls == 0 {
-                rebindNetworkAttachment(generation)
+            sshUnreadyPolls = 0
+        } else {
+            if nextIP != nil {
+                sshUnreadyPolls = min(sshUnreadyPolls + 1, 5)
+            } else {
+                sshUnreadyPolls = 0
+            }
+            if restoredNetRetryPolls > 0 {
+                restoredNetRetryPolls -= 1
+                if restoredNetRetryPolls == 0 {
+                    rebindNetworkAttachment(generation)
+                }
             }
         }
         if ipTimer != nil, !stopped, !paused, !pausing {
-            scheduleIPTimer(interval: resolved.sshReady ? 10.0 : 2.0)
+            // Back off when an IP is known but SSH isn't authenticating yet so repeated
+            // probes never trip or pin OpenSSH 9.8+ PerSourcePenalties on older VMs.
+            let nextInterval: TimeInterval
+            if resolved.sshReady {
+                nextInterval = 10.0
+            } else if nextIP == nil {
+                nextInterval = 2.0
+            } else {
+                let schedule: [TimeInterval] = [3.0, 6.0, 12.0, 20.0, 30.0]
+                nextInterval = schedule[min(max(sshUnreadyPolls - 1, 0), schedule.count - 1)]
+            }
+            scheduleIPTimer(interval: nextInterval)
         }
     }
 
@@ -1836,6 +1859,7 @@ final class GuestSession: ObservableObject {
     private func startIPMonitoring() {
         ipEpoch += 1
         ipProbeInFlight = false
+        sshUnreadyPolls = 0
         scheduleIPTimer(interval: 2.0)
         refreshIP()
     }
@@ -1843,6 +1867,7 @@ final class GuestSession: ObservableObject {
     private func stopIPMonitoring(clear: Bool = true) {
         ipEpoch += 1
         ipProbeInFlight = false
+        sshUnreadyPolls = 0
         ipTimer?.invalidate()
         ipTimer = nil
         ipTimerInterval = 0
@@ -1907,39 +1932,125 @@ struct GuestView: NSViewRepresentable {
 }
 
 final class GuestPane: NSView {
-    let screen = InstallScreen()
+    private let fallbackScreen = InstallScreen()
+    private weak var hostedScreen: InstallScreen?
+    var screen: InstallScreen { hostedScreen ?? fallbackScreen }
     let still = NSImageView()
     weak var boundSession: GuestSession?
+    private var desiredCapture = false
+    private var desiredKeyboard = false
+    private var windowObservers: [NSObjectProtocol] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        screen.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        screen.setContentHuggingPriority(.defaultLow, for: .vertical)
-        screen.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        screen.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
-        screen.wantsLayer = true
-        screen.isHidden = true
-        screen.alphaValue = 0
+        fallbackScreen.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        fallbackScreen.setContentHuggingPriority(.defaultLow, for: .vertical)
+        fallbackScreen.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        fallbackScreen.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        fallbackScreen.wantsLayer = true
+        fallbackScreen.isHidden = true
+        fallbackScreen.alphaValue = 0
+        fallbackScreen.translatesAutoresizingMaskIntoConstraints = true
+        fallbackScreen.autoresizingMask = [.width, .height]
         still.imageScaling = .scaleProportionallyUpOrDown
         still.wantsLayer = true
         still.layer?.backgroundColor = NSColor.black.cgColor
         still.layer?.zPosition = 10
         still.isHidden = true
-        addSubview(screen)
-        addSubview(still, positioned: .above, relativeTo: screen)
+        addSubview(fallbackScreen)
+        addSubview(still, positioned: .above, relativeTo: fallbackScreen)
     }
 
     required init?(coder: NSCoder) { nil }
 
-    /// Clears `virtualMachine` and wipes any cached `IOSurface`/`CGImage` contents left on `VZVirtualMachineView` sublayers.
-    func clearScreen() {
-        if screen.virtualMachine != nil {
-            screen.virtualMachine = nil
+    deinit {
+        removeWindowObservers()
+    }
+
+    private func removeWindowObservers() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
-        clearResidualFrame(screen)
+        windowObservers.removeAll()
+    }
+
+    private func mountSessionScreen(_ session: GuestSession) -> InstallScreen {
+        let target = session.screen
+        if hostedScreen !== target {
+            if let old = hostedScreen, old.superview === self {
+                old.capture = false
+                old.keyboard = false
+                old.removeFromSuperview()
+            }
+            hostedScreen = target
+        }
+        if target.superview !== self {
+            target.removeFromSuperview()
+            // VZVirtualMachineView opts out of autoresizing; without constraints Auto Layout falls back to
+            // `intrinsicContentSize` (the last drawn size), which shrinks the guest after an inspector/tab switch.
+            target.translatesAutoresizingMaskIntoConstraints = true
+            target.autoresizingMask = [.width, .height]
+            addSubview(target, positioned: .below, relativeTo: still)
+        }
+        if bounds.width > 1, bounds.height > 1, target.frame != bounds {
+            target.frame = bounds
+        }
+        return target
+    }
+
+    private func unmountHostedScreen() {
+        if let hosted = hostedScreen, hosted.superview === self {
+            hosted.capture = false
+            hosted.keyboard = false
+            hosted.isHidden = true
+            hosted.alphaValue = 0
+            hosted.removeFromSuperview()
+        }
+        hostedScreen = nil
+    }
+
+    /// Hides and unmounts the hosted `VZVirtualMachineView` from this pane WITHOUT clearing its `virtualMachine`,
+    /// preserving `_VZFramebufferView` geometry and pointer state for re-mounting in another tab or window.
+    func clearScreen() {
+        if let hosted = hostedScreen, hosted.virtualMachine == nil || boundSession?.machine == nil {
+            // No live VM behind this screen: drop any stale scanout so it can't flash on the next mount.
+            clearResidualFrame(hosted)
+        }
+        unmountHostedScreen()
+        clearResidualFrame(fallbackScreen)
+        fallbackScreen.isHidden = true
+        fallbackScreen.alphaValue = 0
         updateVisibility()
+    }
+
+    /// Releases `VZVirtualMachineView` ownership when another window/tab claims the same `GuestSession`,
+    /// while keeping `boundSession` so becoming key again can seamlessly re-claim display and mouse input.
+    func yieldScreen(for session: GuestSession) {
+        guard boundSession === session else { return }
+        session.captureLivePreview(from: hostedScreen)
+        if session.activePane === self {
+            session.activePane = nil
+        }
+        unmountHostedScreen()
+        updateVisibility()
+    }
+
+    private func reclaimIfNeeded() {
+        guard window != nil, let session = boundSession else { return }
+        if let existing = session.activePane, existing !== self {
+            if let existingWin = existing.window, existingWin.isKeyWindow, window?.isKeyWindow != true {
+                clearScreen()
+                return
+            }
+            existing.yieldScreen(for: session)
+        }
+        session.activePane = self
+        let target = mountSessionScreen(session)
+        target.capture = desiredCapture
+        target.keyboard = desiredKeyboard
+        syncMachine()
     }
 
     private func updateVisibility() {
@@ -1948,19 +2059,51 @@ final class GuestPane: NSView {
         still.alphaValue = hasPreview ? 1 : 0
         still.layer?.zPosition = 10
 
-        let showLive = !hasPreview && boundSession?.machine != nil && window != nil
-        screen.isHidden = !showLive
-        screen.alphaValue = showLive ? 1 : 0
-        screen.layer?.isHidden = !showLive
+        let isOwner = boundSession?.activePane === self
+        let showLive = !hasPreview && isOwner && boundSession?.machine != nil && window != nil
+        let activeScreen = screen
+        activeScreen.isHidden = !showLive
+        activeScreen.alphaValue = showLive ? 1 : 0
+        activeScreen.layer?.isHidden = !showLive
+        if activeScreen !== fallbackScreen {
+            fallbackScreen.isHidden = true
+            fallbackScreen.alphaValue = 0
+        }
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil else {
+        removeWindowObservers()
+        guard let win = window else {
+            if let current = boundSession, current.activePane === self {
+                current.activePane = nil
+            }
             clearScreen()
             return
         }
-        syncMachine()
+        windowObservers.append(
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self else { return }
+                if let current = self.boundSession, current.activePane === self {
+                    current.activePane = nil
+                }
+                self.clearScreen()
+            }
+        )
+        windowObservers.append(
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: win,
+                queue: .main
+            ) { [weak self] _ in
+                self?.reclaimIfNeeded()
+            }
+        )
+        reclaimIfNeeded()
         DispatchQueue.main.async { [weak self] in
             self?.syncMachine()
         }
@@ -1972,43 +2115,88 @@ final class GuestPane: NSView {
         capture: Bool,
         keyboard: Bool
     ) {
+        desiredCapture = capture
+        desiredKeyboard = keyboard
         if boundSession !== session {
-            if let previous = boundSession, previous.activePane === self {
-                previous.activePane = nil
+            if let previous = boundSession {
+                previous.captureLivePreview(from: hostedScreen)
+                if previous.activePane === self {
+                    previous.activePane = nil
+                }
             }
             boundSession = session
             clearScreen()
         }
+        if let existing = session.activePane, existing !== self {
+            if let existingWin = existing.window, existingWin.isKeyWindow, window?.isKeyWindow != true {
+                show(preview)
+                clearScreen()
+                return
+            }
+            existing.yieldScreen(for: session)
+        }
         session.activePane = self
-        screen.capture = capture
-        screen.keyboard = keyboard
+        let target = mountSessionScreen(session)
+        if !capture && !keyboard {
+            target.capture = false
+            target.keyboard = false
+        }
         show(preview)
+        target.capture = capture
+        target.keyboard = keyboard
         syncMachine()
     }
 
     func detach(from session: GuestSession? = nil) {
         guard session == nil || boundSession === session else { return }
-        if let current = boundSession, current.activePane === self {
-            current.activePane = nil
+        if let current = boundSession {
+            current.captureLivePreview(from: hostedScreen)
+            if current.activePane === self {
+                current.activePane = nil
+            }
         }
         boundSession = nil
-        screen.capture = false
-        screen.keyboard = false
+        desiredCapture = false
+        desiredKeyboard = false
         clearScreen()
         show(nil)
     }
 
     func syncMachine() {
         let frozen = still.image != nil && !still.isHidden
-        guard window != nil, !frozen, let vm = boundSession?.machine else {
-            clearScreen()
+        guard window != nil, !frozen, let session = boundSession, let vm = session.machine else {
+            if let hosted = hostedScreen, hosted.superview === self, frozen {
+                hosted.capture = false
+                hosted.keyboard = false
+            }
+            updateVisibility()
             return
         }
-        if screen.virtualMachine !== vm {
-            clearResidualFrame(screen)
-            screen.virtualMachine = vm
+        guard session.activePane === self else {
+            unmountHostedScreen()
+            updateVisibility()
+            return
+        }
+        let target = mountSessionScreen(session)
+        guard bounds.width > 1, bounds.height > 1 else {
+            updateVisibility()
+            return
+        }
+        if target.frame != bounds {
+            target.frame = bounds
         }
         updateVisibility()
+        if target.virtualMachine !== vm {
+            clearResidualFrame(target)
+            target.virtualMachine = vm
+        }
+        target.capture = desiredCapture
+        target.keyboard = desiredKeyboard
+        target.needsLayout = true
+        target.layoutSubtreeIfNeeded()
+        if target.capture || target.keyboard {
+            target.rearmCapture()
+        }
     }
 
     func show(_ image: NSImage?) {
@@ -2025,9 +2213,15 @@ final class GuestPane: NSView {
 
     override func layout() {
         super.layout()
-        screen.frame = bounds
+        let activeScreen = screen
+        let hadZeroFrame = activeScreen.frame.width <= 1 || activeScreen.frame.height <= 1
+        activeScreen.frame = bounds
+        fallbackScreen.frame = bounds
         still.frame = bounds
         updateVisibility()
+        if hadZeroFrame && bounds.width > 1 && bounds.height > 1 {
+            syncMachine()
+        }
     }
 
     override var isOpaque: Bool { true }
@@ -2043,7 +2237,6 @@ final class GuestPane: NSView {
 
 final class InstallScreen: VZVirtualMachineView {
     private var drawn = Guest.cloneGuest
-    private var leftWindow = false
 
     var capture = false {
         didSet {
@@ -2092,32 +2285,36 @@ final class InstallScreen: VZVirtualMachineView {
     }
 
     override var virtualMachine: VZVirtualMachine? {
-        didSet { if !capture { disarm() } }
+        didSet {
+            if virtualMachine != nil, capture || keyboard {
+                applyCapture()
+            } else if !capture {
+                disarm()
+            }
+        }
+    }
+
+    func rearmCapture() {
+        guard window != nil, !isHidden else { return }
+        applyCapture()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil {
-            leftWindow = true
-            return
-        }
+        guard window != nil else { return }
+        needsLayout = true
         applyCapture()
         DispatchQueue.main.async { [weak self] in
             guard let self, self.window != nil else { return }
+            self.needsLayout = true
             self.applyCapture()
-        }
-        guard leftWindow, let running = virtualMachine else { return }
-        leftWindow = false
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.window != nil else { return }
-            self.virtualMachine = nil
-            self.virtualMachine = running
         }
     }
 
     override func layout() {
         super.layout()
         if capture {
+            updateTrackingAreas()
             window?.invalidateCursorRects(for: self)
         } else {
             disarm()
@@ -2165,6 +2362,10 @@ final class InstallScreen: VZVirtualMachineView {
 
     override var acceptsFirstResponder: Bool { capture || keyboard }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        capture || keyboard
+    }
+
     override func becomeFirstResponder() -> Bool {
         (capture || keyboard) && super.becomeFirstResponder()
     }
@@ -2191,7 +2392,9 @@ final class InstallScreen: VZVirtualMachineView {
     override func flagsChanged(with event: NSEvent) { if capture || keyboard { super.flagsChanged(with: event) } }
 
     private func applyCapture() {
-        capturesSystemKeys = (capture || keyboard) && !(window?.firstResponder is TerminalCanvasView)
+        // Keep system/Command shortcuts (⌘T, ⌘W, ⌘1–⌘9, ⇧⌘], ⌥⌘→, ⌥⌘I, ⌘Tab) on the Mac host
+        // while forwarding normal typing, Ctrl, and Alt keys into the Linux guest.
+        capturesSystemKeys = false
         if capture {
             updateTrackingAreas()
             window?.acceptsMouseMovedEvents = true

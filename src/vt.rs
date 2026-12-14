@@ -166,7 +166,7 @@ impl Cell {
         }
     }
 
-    fn push_grapheme(&self, out: &mut String) {
+    pub(crate) fn push_grapheme(&self, out: &mut String) {
         out.push(self.ch);
         if let Some(extra) = &self.extra {
             out.push_str(extra);
@@ -322,11 +322,12 @@ impl Vt {
         } else {
             ((end_line, end_col), (start_line, start_col))
         };
-        if l1 < 0 || l0 > l1 {
+        if l1 < 0 {
             return String::new();
         }
         let lo_line = l0.max(0) as usize;
-        let hi_line = l1 as usize;
+        // Clamp so a huge caller-supplied end line cannot spin through billions of missing rows.
+        let hi_line = (l1 as usize).min(self.total_lines().saturating_sub(1));
         let mut pieces = Vec::new();
         for line_idx in lo_line..=hi_line {
             let Some(cells) = self.line(line_idx) else {
@@ -890,7 +891,8 @@ impl Vt {
         }
         self.csi_params
             .split(';')
-            .map(|part| part.split(':').next().and_then(|s| s.parse().ok()).unwrap_or(0))
+            // Clamp so `cursor + n` arithmetic on hostile params cannot overflow.
+            .map(|part| part.split(':').next().and_then(|s| s.parse().ok()).map_or(0, |n: usize| n.min(0xFFFF)))
             .collect()
     }
 
@@ -1400,5 +1402,14 @@ mod tests {
         assert_eq!(vt.encode_key(126, 0, "", ""), "\x1bOA");
         assert_eq!(vt.encode_key(0, MOD_CONTROL, "\x03", "c"), "\x03");
         assert_eq!(vt.format_paste("a\nb"), "\x1b[200~a\rb\x1b[201~");
+    }
+
+    #[test]
+    fn hostile_csi_params_and_selection_bounds_do_not_overflow_or_hang() {
+        let mut vt = Vt::new(20, 4);
+        vt.feed("\x1b[18446744073709551615B\x1b[18446744073709551615C\x1b[18446744073709551615X");
+        assert_eq!((vt.cursor_row(), vt.cursor_col()), (3, 19));
+        vt.feed("\x1b[1;1Hhi");
+        assert!(vt.text_range(0, 0, isize::MAX, isize::MAX).starts_with("hi\n"));
     }
 }

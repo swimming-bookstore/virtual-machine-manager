@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+<style>
+  /* ---------- macOS Tahoe simulation tokens (scoped, not :root) ---------- */
+  .mac {
+    --win: #f4f4f6; --win-2: #ffffff;
+    --label: rgba(0,0,0,.86); --label-2: rgba(0,0,0,.52); --label-3: rgba(0,0,0,.28);
+    --sep: rgba(0,0,0,.08); --fill: rgba(0,0,0,.038); --fill-hover: rgba(0,0,0,.06);
+    --accent: #0a7aff; --red: #ff3b30; --green: #28c840; --orange: #ff9f0a;
+    --glass-bg: rgba(255,255,255,.58); --glass-hi: rgba(255,255,255,.95);
+    --glass-edge: rgba(0,0,0,.07); --glass-shadow: rgba(0,0,0,.10);
+    --glass-hover: rgba(255,255,255,.78);
+    --sheet-bg: rgba(250,250,252,.80);
+    --field: #ffffff; --field-edge: rgba(0,0,0,.12);
+    --menu-bg: rgba(246,246,248,.78);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-size: 13px; color: var(--label); -webkit-font-smoothing: antialiased;
+  }
+  .mac.dark {
+    --win: #1d1d1f; --win-2: #262628;
+    --label: rgba(255,255,255,.90); --label-2: rgba(255,255,255,.55); --label-3: rgba(255,255,255,.26);
+    --sep: rgba(255,255,255,.08); --fill: rgba(255,255,255,.05); --fill-hover: rgba(255,255,255,.08);
+    --accent: #0a84ff; --red: #ff453a; --green: #32d74b; --orange: #ff9f0a;
+    --glass-bg: rgba(58,58,62,.50); --glass-hi: rgba(255,255,255,.20);
+    --glass-edge: rgba(255,255,255,.09); --glass-shadow: rgba(0,0,0,.45);
+    --glass-hover: rgba(80,80,86,.62);
+    --sheet-bg: rgba(40,40,44,.80);
+    --field: rgba(255,255,255,.06); --field-edge: rgba(255,255,255,.12);
+    --menu-bg: rgba(44,44,48,.78);
+  }
+  .mac svg.i { width: 15px; height: 15px; flex: none; }
+  .mac svg.i.sm { width: 12px; height: 12px; }
+  .mac svg.i.xs { width: 10px; height: 10px; }
+  .mac .mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+  .mac .num { font-variant-numeric: tabular-nums; }
+
+  /* Wallpaper */
+  .wall { background:
+      radial-gradient(1200px 600px at 10% 0%, #8ec5ff 0%, transparent 60%),
+      radial-gradient(900px 700px at 100% 30%, #f7a8c8 0%, transparent 55%),
+      radial-gradient(900px 700px at 40% 110%, #ffd29a 0%, transparent 60%),
+      linear-gradient(135deg, #6aa8ff, #c18cff); }
+  .mac.dark .wall, .wall.dark { background:
+      radial-gradient(1200px 600px at 10% 0%, #1f3d7a 0%, transparent 60%),
+      radial-gradient(900px 700px at 100% 30%, #5b2448 0%, transparent 55%),
+      radial-gradient(900px 700px at 40% 110%, #5a3a12 0%, transparent 60%),
+      linear-gradient(135deg, #0f1b33, #2a1840); }
+
+  /* Window */
+  .win { position: relative; background: var(--win); border-radius: 22px; overflow: hidden;
+    box-shadow: 0 0 0 .5px rgba(0,0,0,.25), 0 30px 80px rgba(0,0,0,.35); }
+  .lights { position: absolute; top: 18px; left: 18px; display: flex; gap: 8px; z-index: 5; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.15); }
+  .lights i:nth-child(1){background:#ff5f57}.lights i:nth-child(2){background:#febc2e}.lights i:nth-child(3){background:#28c840}
+
+  /* ---------- LIQUID GLASS (control layer only) ---------- */
+  .glass { background: var(--glass-bg); -webkit-backdrop-filter: blur(16px) saturate(180%); backdrop-filter: blur(16px) saturate(180%);
+    box-shadow: inset 0 .5px 0 var(--glass-hi), inset 0 0 0 .5px var(--glass-edge), 0 3px 12px var(--glass-shadow); }
+  .gbtn { height: 32px; min-width: 32px; padding: 0 9px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    color: var(--label); cursor: default; transition: background .15s, transform .1s; user-select: none; }
+  .gbtn.circle { width: 32px; padding: 0; }
+  .gbtn.small { height: 24px; min-width: 24px; padding: 0 10px; font-size: 12px; }
+  .gbtn.small.circle { width: 24px; padding: 0; }
+  .gbtn.mini { height: 20px; min-width: 20px; padding: 0 8px; font-size: 11px; }
+  .gbtn.large { height: 40px; padding: 0 20px; font-size: 14px; font-weight: 600; }
+  .gbtn:hover { background: var(--glass-hover); }
+  .gbtn:active { transform: scale(.96); }
+  .gbtn.disabled { color: var(--label-3); pointer-events: none; }
+  .gbtn.prominent { background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent)); color: #fff; font-weight: 500;
+    box-shadow: inset 0 .5px 0 rgba(255,255,255,.55), 0 3px 12px color-mix(in srgb, var(--accent) 35%, transparent); }
+  .gbtn.prominent.destructive { background: linear-gradient(180deg, color-mix(in srgb, var(--red) 88%, white), var(--red)); box-shadow: inset 0 .5px 0 rgba(255,255,255,.5), 0 3px 12px rgba(255,59,48,.3); }
+  .gbtn.prominent.disabled { opacity: .45; color: #fff; }
+  .ggroup { display: inline-flex; align-items: center; border-radius: 999px; height: 32px; padding: 0 2px; }
+  .ggroup .gbtn { background: transparent; box-shadow: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .ggroup .gbtn:hover { background: var(--fill-hover); }
+
+  /* ---------- CONTENT LAYER (quiet, minimal) ---------- */
+  .sec-h { font-size: 11px; font-weight: 600; color: var(--label-2); padding: 0 10px 6px; display: flex; align-items: center; justify-content: space-between; min-height: 24px; }
+  .sec { background: var(--fill); border-radius: 12px; overflow: hidden; }
+  .sec-f { font-size: 11px; color: var(--label-2); padding: 6px 10px 0; display: flex; gap: 5px; align-items: center; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 0 12px; min-height: 36px; position: relative; }
+  .row + .row::before { content: ""; position: absolute; top: 0; left: 40px; right: 12px; border-top: .5px solid var(--sep); }
+  .row.flush + .row.flush::before { left: 12px; }
+  .row.hoverable:hover { background: var(--fill-hover); }
+  .row .ic { width: 18px; display: flex; justify-content: center; color: var(--label); }
+  .row .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .d { color: var(--label-2); white-space: nowrap; }
+  .row .chev { color: var(--label-3); }
+  .row .hover-actions { display: flex; gap: 2px; }
+  .row:hover .hover-actions, .row.force-hover .hover-actions { opacity: 1; }
+  .ibtn { width: 22px; height: 22px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--label-2); }
+  .ibtn:hover { background: var(--fill-hover); color: var(--label); }
+  .ibtn.red:hover { color: var(--red); }
+
+  .field { height: 24px; border-radius: 7px; background: var(--field); box-shadow: inset 0 0 0 .5px var(--field-edge); padding: 0 8px; display: flex; align-items: center; color: var(--label); font-size: 13px; }
+  .field.focus { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 35%, transparent), inset 0 0 0 .5px var(--accent); }
+  .field .ph { color: var(--label-3); }
+  .popup { height: 22px; border-radius: 999px; padding: 0 6px 0 10px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 500; }
+
+  /* Slider (system — glass knob while dragging on Tahoe) */
+  .slider { position: relative; height: 18px; }
+  .slider .trk { position: absolute; left: 0; right: 0; top: 7px; height: 4px; border-radius: 4px; background: var(--fill-hover); }
+  .slider .fil { position: absolute; left: 0; top: 7px; height: 4px; border-radius: 4px; background: var(--accent); }
+  .slider .knob { position: absolute; top: 0; width: 26px; height: 18px; border-radius: 999px; transform: translateX(-50%); background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.25), inset 0 0 0 .5px rgba(0,0,0,.08); }
+  .slider.locked .fil { background: var(--label-3); }
+  .slider.locked .knob { opacity: .6; }
+  .bounds { display: flex; justify-content: space-between; font-size: 11px; color: var(--label-2); font-variant-numeric: tabular-nums; margin-top: 4px; }
+
+  /* Sheets / alerts / menus — glass */
+  .sheet { background: var(--sheet-bg); -webkit-backdrop-filter: blur(30px) saturate(180%); backdrop-filter: blur(30px) saturate(180%);
+    border-radius: 26px; box-shadow: inset 0 .5px 0 var(--glass-hi), inset 0 0 0 .5px var(--glass-edge), 0 24px 60px rgba(0,0,0,.30); }
+  .menu { background: var(--menu-bg); -webkit-backdrop-filter: blur(30px) saturate(180%); backdrop-filter: blur(30px) saturate(180%);
+    border-radius: 12px; padding: 5px; box-shadow: inset 0 0 0 .5px var(--glass-edge), 0 12px 32px rgba(0,0,0,.25); min-width: 230px; }
+  .mi { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 0 10px; border-radius: 7px; gap: 24px; }
+  .mi:hover { background: var(--accent); color: #fff; }
+  .mi:hover .k { color: rgba(255,255,255,.8); }
+  .mi .k { color: var(--label-2); font-size: 12.5px; }
+  .mi.dis { color: var(--label-3); pointer-events: none; }
+  .mi.red { color: var(--red); }
+  .msep { height: .5px; background: var(--sep); margin: 5px 10px; }
+
+  /* Tabs in inspector toolbar */
+  .tabs { display: inline-flex; align-items: center; gap: 2px; height: 32px; border-radius: 999px; padding: 0 3px; }
+  .tab { height: 26px; border-radius: 999px; display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; color: var(--label-2); }
+  .tab:hover { background: var(--fill-hover); color: var(--label); }
+  .tab.on { background: var(--fill-hover); color: var(--label); padding-right: 4px; }
+  .tab .x { width: 16px; height: 16px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; color: var(--label-2); }
+  .tab .x:hover { background: var(--fill-hover); color: var(--label); }
+
+  /* Sidebar (floating glass on Tahoe) */
+  .sidebar { position: absolute; top: 8px; left: 8px; bottom: 8px; width: 220px; border-radius: 18px; }
+  .sbrow { height: 28px; border-radius: 8px; display: flex; align-items: center; gap: 8px; padding: 0 10px; margin: 0 8px; }
+  .sbrow:hover { background: var(--fill-hover); }
+  .sbrow.sel { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+
+  /* Fake Debian desktop */
+  .guest { position: absolute; inset: 0; background: linear-gradient(160deg, #0d2b4a, #1d4f7a 55%, #3b2a5e); }
+  .guest .bar { height: 22px; background: rgba(0,0,0,.55); color: #ddd; font-size: 11px; display: flex; align-items: center; justify-content: space-between; padding: 0 10px; }
+  .guest .swirl { position: absolute; left: 50%; top: 50%; width: 120px; height: 120px; margin: -60px 0 0 -60px; border-radius: 50%; border: 10px solid rgba(215,7,81,.75); border-right-color: transparent; transform: rotate(30deg); opacity: .8; }
+
+  .term { background: var(--win-2); color: var(--label); font-family: "SF Mono", ui-monospace, Menlo, monospace; font-size: 11.5px; line-height: 1.55; padding: 12px 14px; }
+  .mac.dark .term { background: #161618; }
+
+  /* Annotations */
+  .anno { counter-reset: n; }
+  .pin { position: absolute; width: 18px; height: 18px; border-radius: 50%; background: #ff2d55; color: #fff; font: 600 10px -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; box-shadow: 0 0 0 2px #fff, 0 2px 6px rgba(0,0,0,.3); z-index: 50; pointer-events: none; }
+  .hide-pins .pin { display: none; }
+  .tag { font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px; }
+  /* Standalone fallbacks for the page chrome (outside Antigravity) */
+  body { --background:#fafafa; --foreground:#1d1d1f; --muted-foreground:#6e6e73; --border:#e5e5ea; --card:#ffffff; --accent:#e8e8ed; --primary:#1d1d1f; --primary-foreground:#fff; --link:#0a7aff; --success:#248a3d; --warning:#b25000; background:var(--background); color:var(--foreground); font-family:-apple-system,BlinkMacSystemFont,sans-serif; }
+</style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+<div class="flex flex-col md:flex-row min-h-[100vh]">
+  <!-- Nav -->
+  <aside class="md:w-60 shrink-0 border-b md:border-b-0 md:border-r border-[var(--border)] p-3 md:min-h-[100vh]">
+    <div class="text-sm font-semibold mb-0.5">VMM · Liquid Glass</div>
+    <div class="text-xs text-[var(--muted-foreground)] mb-3">Proposed component mockups (no code yet)</div>
+    <div class="flex gap-2 mb-3 text-xs">
+      <button id="themeBtn" class="px-2 py-1 rounded border border-[var(--border)]">◐ Dark</button>
+      <button id="pinBtn" class="px-2 py-1 rounded border border-[var(--border)]">● Pins on</button>
+    </div>
+    <nav id="nav" class="flex md:flex-col gap-1 overflow-x-auto md:overflow-visible whitespace-nowrap text-sm"></nav>
+  </aside>
+  <!-- Main -->
+  <main class="flex-1 min-w-0 p-3 md:p-5 space-y-4">
+    <div class="flex flex-wrap items-end justify-between gap-2">
+      <div>
+        <div id="cGroup" class="text-xs text-[var(--muted-foreground)]"></div>
+        <h1 id="cTitle" class="text-lg font-semibold"></h1>
+      </div>
+      <div id="states" class="flex flex-wrap gap-1 text-xs"></div>
+    </div>
+    <div id="stageWrap" class="rounded-xl overflow-hidden border border-[var(--border)]">
+      <div id="stage" class="mac wall relative" style="padding:28px;"></div>
+    </div>
+    <div id="notes" class="grid gap-3 md:grid-cols-2 text-sm"></div>
+  </main>
+</div>
+
+<script>
+/* Real app icon (Resources/AppIcon.icns → PNG) */
+const APPICON = "data:image/png;base64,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";
+const appIcon = (size, radius) => `<img src="${APPICON}" alt="App icon" style="width:${size}px;height:${size}px;display:block;filter:drop-shadow(0 4px 10px rgba(0,0,0,.18))">`;
+/* ------------------------------ Icons ------------------------------ */
+const P = {
+  play:'<path d="M8 5.5v13l11-6.5z" fill="currentColor" stroke="none"/>',
+  pause:'<rect x="6.5" y="5" width="3.6" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="13.9" y="5" width="3.6" height="14" rx="1" fill="currentColor" stroke="none"/>',
+  stop:'<rect x="6" y="6" width="12" height="12" rx="2.2" fill="currentColor" stroke="none"/>',
+  sideR:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M15 5v14"/>',
+  sideL:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M9 5v14"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  windows:'<rect x="8" y="8" width="13" height="10" rx="2"/><path d="M4 15V7a2 2 0 0 1 2-2h10"/>',
+  terminal:'<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M7 10l3 2-3 2M12.5 15h4.5"/>',
+  archive:'<rect x="3" y="5" width="18" height="4" rx="1.2"/><path d="M5 9v9a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/>',
+  updates:'<path d="M19.5 12a7.5 7.5 0 0 1-13.3 4.8M4.5 12a7.5 7.5 0 0 1 13.3-4.8"/><path d="M18 3.5V7.5h-4M6 20.5v-4h4"/>',
+  gear:'<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+  grid:'<rect x="4" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6"/>',
+  chevR:'<path d="M9.5 6l6 6-6 6"/>', chevL:'<path d="M14.5 6l-6 6 6 6"/>', chevD:'<path d="M6 9.5l6 6 6-6"/>',
+  updown:'<path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4"/>',
+  arrowUR:'<path d="M7 17L17 7M9 7h8v8"/>',
+  cpu:'<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3.5v3M14 3.5v3M10 17.5v3M14 17.5v3M3.5 10h3M3.5 14h3M17.5 10h3M17.5 14h3"/>',
+  memory:'<rect x="3" y="7" width="18" height="9" rx="2"/><path d="M7 16v3M11 16v3M15 16v3M7 10.5v2M11 10.5v2M15 10.5v2"/>',
+  drive:'<rect x="3" y="9" width="18" height="8" rx="2.5"/><path d="M5.5 9l2-3.5h9l2 3.5"/><circle cx="17" cy="13" r=".9" fill="currentColor"/>',
+  folder:'<path d="M3 7.5a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  doc:'<path d="M7 3h7l5 5v11a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5"/>',
+  trash:'<path d="M5 7h14M10 7V5h4v2M7 7l1 12.5h8L17 7"/>',
+  restore:'<path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3"/><path d="M4.5 4.5v4h4"/>',
+  x:'<path d="M7 7l10 10M17 7L7 17"/>',
+  copy:'<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/>',
+  lock:'<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
+  reload:'<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.5 4.5v4h-4"/>',
+  minus:'<path d="M5 12h14"/>',
+  db:'<ellipse cx="12" cy="6" rx="7" ry="2.8"/><path d="M5 6v12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8V6M5 12c0 1.5 3.1 2.8 7 2.8s7-1.3 7-2.8"/>',
+  check:'<path d="M6 12.5l4 4 8-9"/>',
+  search:'<circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/>',
+  ellipsis:'<circle cx="6" cy="12" r="1.3" fill="currentColor"/><circle cx="12" cy="12" r="1.3" fill="currentColor"/><circle cx="18" cy="12" r="1.3" fill="currentColor"/>',
+};
+const I = (n, c='') => `<svg class="i ${c}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${P[n]}</svg>`;
+const pin = (n, x, y) => `<div class="pin" style="left:${x}px;top:${y}px">${n}</div>`;
+
+/* --------------------------- Primitives --------------------------- */
+const gb = (inner, cls='', title='') => `<span class="glass gbtn ${cls}" title="${title}">${inner}</span>`;
+const gbp = (label, cls='') => `<span class="gbtn prominent ${cls}">${label}</span>`;
+const group = (items) => `<span class="glass ggroup">${items.map(([ic,t,dis]) => `<span class="gbtn circle ${dis?'disabled':''}" title="${t}">${I(ic)}</span>`).join('')}</span>`;
+const sec = (rows, {h='', hr='', f=''}={}) => `<div>${h||hr?`<div class="sec-h"><span>${h}</span><span class="flex items-center gap-1.5">${hr}</span></div>`:''}<div class="sec">${rows.join('')}</div>${f?`<div class="sec-f">${f}</div>`:''}</div>`;
+const row = ({ic='', t='', d='', tr='', cls='', mono=false}) => `<div class="row ${cls}">${ic?`<span class="ic">${I(ic)}</span>`:''}<span class="t ${mono?'mono':''}" style="${mono?'font-size:12px':''}">${t}</span>${d?`<span class="d num">${d}</span>`:''}${tr}</div>`;
+const navRow = (ic, t, d='', tr='chevR') => row({ic, t, d, cls:'hoverable', tr:`<span class="chev">${I(tr,'sm')}</span>`});
+const lights = () => `<div class="lights"><i></i><i></i><i></i></div>`;
+const desktop = (dim=false) => `<div class="guest" style="${dim?'filter:saturate(.4) brightness(.55)':''}"><div class="bar"><span>Activities</span><span>Thu 19:08</span><span>⏻</span></div><div class="swirl"></div></div>`;
+
+/* Inspector shell (content layer + glass toolbar items) */
+function segBar(active){
+  const tools = [['terminal','terminal','Terminal'],['backups','archive','Backups'],['updates','updates','Updates'],['settings','gear','Settings']];
+  return `<span class="glass tabs">${tools.map(([k,ic,t],i)=>`<span class="tab ${k===active?'on':''}" style="width:40px;justify-content:center;padding:0" title="${t}  \u2318${i+1}">${I(ic)}</span>`).join('')}</span>`;
+}
+function inspector({active='settings', body='', extra='', w=360, h=640, pins=''}) {
+  return `<div class="win" style="width:${w}px;height:${h}px;border-radius:0 22px 22px 0;">
+    <div style="position:absolute;inset:0;background:var(--win)"></div>
+    <div style="position:absolute;left:0;right:0;top:0;height:52px;display:flex;align-items:center;gap:6px;padding:0 10px;z-index:3">
+      ${segBar(active)}<span style="flex:1"></span>${extra}${gb(I('sideR'),'circle','Hide Inspector  \u2325\u2318I')}
+    </div>
+    <div style="position:absolute;left:0;right:0;top:52px;bottom:0;overflow:hidden;z-index:2">${body}</div>
+    ${pins}
+  </div>`;
+}
+
+/* ------------------------- Component pages ------------------------- */
+const C = [];
+
+/* 0. Design system */
+C.push({ id:'system', group:'Foundations', title:'Design system — two layers', states:['Overview'], w:900, h:560,
+render(){ return `<div class="win" style="width:900px;height:560px;padding:28px;display:grid;grid-template-columns:1fr 1fr;gap:26px;">
+  <div>
+    <div style="font-weight:600;margin-bottom:4px">Control layer — Liquid Glass</div>
+    <div style="color:var(--label-2);font-size:12px;margin-bottom:14px">Every interactive control floats above content. Never glass-on-glass.</div>
+    <div class="space-y-4">
+      <div class="flex items-center gap-3">${group([['windows','Open in Window'],['pause','Pause'],['stop','Stop']])}${gb(I('sideR'),'circle')}<span style="font-size:11px;color:var(--label-2)">Toolbar group + single</span></div>
+      <div class="flex items-center gap-3">${gb('Cancel')}${gbp('Create')}${gbp('Delete','destructive')}<span style="font-size:11px;color:var(--label-2)">.glass / .glassProminent</span></div>
+      <div class="flex items-center gap-3">${gb('Choose…','small')}${gbp('Back Up','small')}${gb(I('plus','sm'),'small circle')}${gb('Update','mini')}<span style="font-size:11px;color:var(--label-2)">small / mini</span></div>
+      <div class="flex items-center gap-3">${segBar('backups')}<span style="font-size:11px;color:var(--label-2)">Inspector segmented (icons only)</span></div>
+      <div class="flex items-center gap-3"><span class="glass popup">Source Directories ${I('updown','xs')}</span><span style="font-size:11px;color:var(--label-2)">Pop-up menu (Picker .menu)</span></div>
+      <div class="flex items-center gap-3">${gbp('Quick Start','large')}<span style="font-size:11px;color:var(--label-2)">Large, one per window max</span></div>
+    </div>
+  </div>
+  <div>
+    <div style="font-weight:600;margin-bottom:4px">Content layer — minimal</div>
+    <div style="color:var(--label-2);font-size:12px;margin-bottom:14px">Grouped Form sections: soft fill, no borders, no shadows, inset separators.</div>
+    ${sec([navRow('terminal','Terminal','Open'), navRow('archive','Backups'), navRow('gear','Settings')], {h:'Tools'})}
+    <div style="height:14px"></div>
+    ${sec([`<div class="row hoverable force-hover"><span class="t num" style="font-weight:500">Dec 11, 2026 at 18:02</span><span class="d num">1.4 GB</span><span class="hover-actions"><span class="ibtn">${I('restore','sm')}</span><span class="ibtn red">${I('trash','sm')}</span></span></div>`], {h:'Snapshots', hr: gbp('Back Up','small')})}
+    <div style="height:14px"></div>
+    <div style="font-size:12px;color:var(--label-2);line-height:1.6">
+      • Inline row actions = always-visible borderless secondary icons (+ context menu)<br>
+      • Text: 13pt body, 11pt section headers & captions, monospaced digits<br>
+      • Colors: semantic only (label, secondary, accent, red, green)<br>
+      • Radius: window 22 · section 12 · controls capsule (concentric)
+    </div>
+  </div></div>`; },
+notes:{ glass:['Toolbar buttons & groups','Inspector segmented control + Hide Inspector','All push buttons (.glass / .glassProminent)','Pop-up menus, context menus','Sheets & alerts','Floating sidebar (system)','Slider/toggle knobs while dragging (system)'],
+content:['Grouped sections (Form .grouped look)','List rows, separators, captions','Terminal canvas, update log','Guest framebuffer'],
+changes:['Unify the two card styles (SidePanelLauncherSection + BackupContentGroup + vmmGlassCard) into one quiet section style','Drop hand-tuned 0.75pt strokes / custom shadows / colorScheme opacity math on content','Remove glass from content cards (the Borg tool-version card is currently glass with glass buttons inside = glass-on-glass)'],
+api:['GlassEffectContainer for grouped controls','.buttonStyle(.glass / .glassProminent), .controlSize','Form { Section } .formStyle(.grouped) or one shared VMMSection view','.scrollEdgeEffectStyle(.soft) under toolbars'] }});
+
+/* 1. Library window */
+C.push({ id:'library', group:'Windows', title:'Library window', states:['Running','Paused','Stopped','In separate window','Inspector hidden'], w:1180, h:680,
+render(s){
+  const insp = s!=='Inspector hidden';
+  const W = 1180, H = 680, iw = insp ? 340 : 0;
+  const status = {Running:['var(--green)','Running, 192.168.64.3'], Paused:['var(--orange)','Paused'], Stopped:['var(--label-3)','Stopped'], 'In separate window':['var(--green)','Running in separate window'], 'Inspector hidden':['var(--green)','Running, 192.168.64.3']}[s];
+  let stage = '';
+  if (s==='Running' || s==='Inspector hidden') stage = desktop();
+  if (s==='Paused') stage = desktop(true) + `<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center"><span class="gbtn prominent circle" style="width:56px;height:56px">${I('play')}</span></div>`;
+  if (s==='Stopped') stage = `<div style="position:absolute;inset:0;background:#000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:rgba(255,255,255,.55)"><span class="gbtn prominent circle" style="width:56px;height:56px">${I('play')}</span><span style="font-size:12px">Debian Dev is stopped</span></div>`;
+  if (s==='In separate window') stage = desktop(true) + `<div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px"><span class="gbtn prominent">Show Window</span><span style="font-size:12px;color:rgba(255,255,255,.7)">Open in a separate window</span></div>`;
+  const playIcon = (s==='Running'||s==='Inspector hidden'||s==='In separate window') ? 'pause' : 'play';
+  const machines = [['Debian Dev','var(--green)',true],['Anki','var(--orange)'],['Obsidian','var(--label-3)'],['Vaultwarden','var(--label-3)']];
+  return `<div class="win" style="width:${W}px;height:${H}px;">
+    ${lights()}
+    <!-- Detail toolbar band + guest -->
+    <div style="position:absolute;left:236px;right:${iw}px;top:0;height:52px;display:flex;align-items:center;gap:10px;padding:0 12px 0 14px;">
+      <div style="line-height:1.15"><div style="font-weight:600;font-size:13px">Debian Dev</div><div style="font-size:11px;color:var(--label-2);display:flex;align-items:center;gap:5px"><span class="dot" style="background:${status[0]};width:6px;height:6px"></span>${status[1]}</div></div>
+      <span style="flex:1"></span>
+      ${group([['windows','Open in New Window  ⌘O', s==='In separate window'],[playIcon, playIcon==='pause'?'Pause':'Start'],['stop','Stop…', s==='Stopped']])}
+      ${!insp ? gb(I('sideR'),'circle','Show Inspector  ⌥⌘I') : ''}
+    </div>
+    <div style="position:absolute;left:236px;right:${iw}px;top:52px;bottom:0;overflow:hidden;border-radius:${insp?'0':'0 0 22px 0'}">${stage}</div>
+    <!-- Floating glass sidebar -->
+    <div class="sidebar glass" style="border-radius:18px;">
+      <div style="height:44px;display:flex;align-items:center;justify-content:flex-end;gap:6px;padding:0 8px">${gb(I('sideL'),'circle','Hide Sidebar  ⌃⌘S')}${gb(I('plus'),'circle','New Virtual Machine  ⌘N')}</div>
+      <div style="font-size:11px;font-weight:600;color:var(--label-2);padding:8px 18px 4px">Machines</div>
+      ${machines.map(([n,c,sel]) => `<div class="sbrow ${sel?'sel':''}"><span class="dot" style="background:${c}"></span><span>${n}</span></div>`).join('')}
+    </div>
+    ${insp ? `<div style="position:absolute;right:0;top:0;bottom:0;width:${iw}px;border-left:.5px solid var(--sep)">${inspector({active:'settings', tabs:['terminal','backups','settings'], w:iw, h:H, body: settingsBody(s!=='Stopped')}).replace('border-radius:0 22px 22px 0;','border-radius:0;box-shadow:none;')}</div>` : ''}
+    ${pin(1, 120, 54)}${pin(2, 236+ (W-236-iw) - 150, 8)}${pin(3, 236+120, 62)}${insp?pin(4, W-iw+120, 8):''}
+  </div>`; },
+notes:{ glass:['① Floating sidebar (system NavigationSplitView on Tahoe) with sidebar toggle + New VM (+) as glass circles','② One grouped glass capsule: Open in Window · Play/Pause · Stop','④ Inspector segmented control (4 tool icons) lives in the toolbar as glass','Paused/Stopped: one centered glass-prominent Play button over the canvas'],
+content:['③ Title + subtitle (status dot · IP) instead of generic "Virtual Machine Manager" title','Guest framebuffer is the content; no chrome over a running guest'],
+changes:['navigationTitle = machine name, navigationSubtitle = state/IP (was static app name)','Sidebar gets a small "Machines" header; rows unchanged (dot + name)','Paused/Stopped canvas gets a centered Play affordance (proposed addition — today it is a black/dim canvas with no in-content control)','Inspector toggle shows only when hidden (unchanged)'],
+api:['NavigationSplitView + .inspector (system glass sidebar)','.navigationSubtitle(...)','ToolbarItemGroup → auto-grouped glass; ToolbarSpacer(.fixed) to split groups','.buttonStyle(.glassProminent).buttonBorderShape(.circle)'] }});
+
+/* 2. Splash */
+C.push({ id:'splash', group:'Windows', title:'Welcome splash (first run)', states:['Default'], w:420, h:320,
+render(){ return `<div class="win" style="width:420px;height:320px;">${lights()}
+  <div style="position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:0 48px">
+    ${appIcon(84)}
+    <div style="font-size:20px;font-weight:600;margin-top:16px">Welcome</div>
+    <div style="color:var(--label-2);margin-top:4px">Download Debian 13 for this Mac.</div>
+    <div style="margin-top:22px;width:100%;display:flex">${gbp('Quick Start','large').replace('class="gbtn','style="flex:1" class="gbtn')}</div>
+  </div></div>`; },
+notes:{ glass:['Single large .glassProminent "Quick Start" (default action, ↩)'], content:['Real app icon (Resources/AppIcon.icns) at 84pt — it already ships with its own rounded tile, so no extra mask/background','Title, one-line subtitle'], changes:['Keep loading AppIcon.icns, but prefer NSApp.applicationIconImage so it always matches the Dock icon','Replace the blue gradient + desktopcomputer SF Symbol fallback with NSApp.applicationIconImage (never shows a different icon)','Title Case "Quick Start" to match the window title','Bind ↩ (.defaultAction) to Quick Start'], api:['.controlSize(.large).buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)'] }});
+
+/* 3. Quick Start */
+C.push({ id:'quickstart', group:'Windows', title:'Quick Start window', states:['Downloading','Installing','Failed','Cancelled'], w:520, h:620,
+render(s){
+  const steps = ['Download Debian 13','Verify download','Install Debian','Verify SSH login','Save snapshot'];
+  const cur = {Downloading:0, Installing:2, Failed:2, Cancelled:0}[s];
+  const spin = `<span style="width:14px;height:14px;border-radius:50%;border:2px solid var(--accent);border-top-color:transparent;display:inline-block"></span>`;
+  const icon = (i) => i<cur ? `<span style="color:var(--green)">${I('check')}</span>`
+    : i>cur ? `<span style="width:12px;height:12px;border-radius:50%;border:1.5px solid var(--label-3);display:inline-block"></span>`
+    : s==='Failed' ? `<span style="color:var(--red)">${I('x')}</span>`
+    : s==='Cancelled' ? `<span style="color:var(--label-2)">${I('minus')}</span>` : spin;
+  const detail = (i) => {
+    if (i!==cur) return '';
+    if (s==='Downloading') return `<div style="margin-top:7px"><div style="height:5px;border-radius:5px;background:var(--fill-hover);overflow:hidden"><div style="width:42%;height:100%;background:var(--accent);border-radius:5px"></div></div><div class="bounds"><span>412 MB of 980 MB</span><span>42%</span></div></div>`;
+    if (s==='Installing') return `<div style="margin-top:8px;width:232px;height:146px;border-radius:10px;overflow:hidden;position:relative">${desktop()}
+      <div style="position:absolute;inset:0;display:flex;align-items:flex-end;justify-content:flex-end;padding:8px">${gb('Open Preview','small')}</div></div>`;
+    if (s==='Failed') return `<div style="font-size:11.5px;color:var(--red);margin-top:2px">Installer failed.</div>`;
+    if (s==='Cancelled') return `<div style="font-size:11.5px;color:var(--label-2);margin-top:2px">Cancelled</div>`;
+  };
+  const rows = steps.map((t,i) => `<div class="row" style="align-items:flex-start;padding-top:9px;padding-bottom:9px">
+    <span class="ic" style="height:18px;align-items:center">${icon(i)}</span>
+    <div style="flex:1;min-width:0;line-height:18px"><div style="font-weight:${i===cur?600:400};color:${i>cur?'var(--label-2)':'var(--label)'}">${t}</div>${detail(i)}</div></div>`);
+  const footer = s==='Failed' || s==='Cancelled'
+    ? `<span style="flex:1"></span>${gb('Reset')}${gbp('Try Again')}`
+    : `<span style="flex:1"></span>${gb('Reset')}${s==='Downloading' ? gb('Cancel') : ''}`;
+  return `<div class="win" style="width:520px;height:620px;">${lights()}
+    <div style="position:absolute;top:13px;left:0;right:0;text-align:center;font-weight:600;color:var(--label-2)">Quick Start</div>
+    <div style="position:absolute;inset:56px 24px 76px 24px;display:flex;flex-direction:column;gap:16px">
+      <div><div style="font-size:20px;font-weight:600">Set Up Debian 13</div>
+        <div style="color:var(--label-2);margin-top:2px">About 10 minutes</div></div>
+      <div class="sec">${rows.join('')}</div>
+    </div>
+    <div style="position:absolute;left:24px;right:24px;bottom:20px;display:flex;gap:8px;align-items:center">${footer}</div>
+    ${pin(1,24,60)}${pin(2,24,150)}${pin(3,48,190)}${pin(4,470,560)}
+  </div>`; },
+notes:{ glass:['④ Footer: Reset (.glass) always · Cancel (.glass, esc) while downloading · Try Again (.glassProminent, ↩) after failure/cancel','Open Preview small glass button on the installer preview'],
+content:['① Title + "About 10 minutes"','② Icon pinned to the title line; only the active step shows a caption','③ Active step: progress bar + "412 MB of 980 MB · 42%", or installer preview; short error under the failed step'],
+changes:['Remove per-row "Done / Waiting / In progress" captions','Error moves into the failed step (short text)','Dynamic headline → fixed title + "About 10 minutes"','Reset stays visible (unchanged)','Installer thumbnail gets a visible "Open Preview" button','Cancelled step: neutral ⊖ icon, not red'],
+api:['ProgressView(value:total:) linear','HStack(alignment: .firstTextBaseline) + alignmentGuide to centre icon on line 1','.keyboardShortcut(.cancelAction) on Cancel, (.defaultAction) on Try Again'] }});
+
+/* 4. Dedicated machine window */
+C.push({ id:'machinewin', group:'Windows', title:'Dedicated machine window', states:['Running','Paused'], w:900, h:580,
+render(s){ return `<div class="win" style="width:900px;height:580px;">${lights()}
+  <div style="position:absolute;left:90px;right:12px;top:0;height:52px;display:flex;align-items:center;gap:10px">
+    <div style="line-height:1.15"><div style="font-weight:600">Debian Dev</div><div style="font-size:11px;color:var(--label-2)">${s==='Running'?'Running, 192.168.64.3':'Paused'}</div></div>
+    <span style="flex:1"></span>${group([[s==='Running'?'pause':'play', s==='Running'?'Pause':'Resume'],['stop','Stop…']])}
+  </div>
+  <div style="position:absolute;left:0;right:0;top:52px;bottom:0;overflow:hidden;border-radius:0 0 22px 22px">${desktop(s==='Paused')}${s==='Paused'?`<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center"><span class="gbtn prominent circle" style="width:56px;height:56px">${I('play')}</span></div>`:''}</div>
+  </div>`; },
+notes:{ glass:['Play/Pause + Stop as one glass group','Centered Play over paused preview'], content:['Guest framebuffer edge-to-edge under a compact toolbar'], changes:['Add subtitle with state/IP (matches library window)','Toolbar still auto-hides in full screen (unchanged)'], api:['Same toolbar builder as library'] }});
+
+/* Inspector bodies */
+function settingsBody(locked){
+  const sl = (ic, t, v, pct, lo, hi, field=false) => `<div style="padding:10px 12px 10px">
+    <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px"><span class="ic" style="width:18px;display:flex;justify-content:center">${I(ic)}</span><span>${t}</span>
+    ${field ? `<span style="flex:1"></span><span class="field num" style="width:56px;justify-content:flex-end;${locked?'opacity:.5':''}">${v}</span><span style="color:var(--label-2)">GB</span>`
+            : `<span style="flex:1"></span><span class="num" style="color:var(--label-2)">${v}</span>`}</div>
+    <div class="slider ${locked?'locked':''}"><div class="trk"></div><div class="fil" style="width:${pct}%"></div><div class="knob" style="left:${pct}%"></div></div>
+    <div class="bounds"><span>${lo}</span><span>${hi}</span></div></div>`;
+  const div = `<div style="height:.5px;background:var(--sep);margin:0 12px"></div>`;
+  return `<div style="padding:12px 16px">
+    <div class="sec">${sl('cpu','CPU','4 cores',6,'1 core','64 cores')}${div}${sl('memory','Memory','8 GB',22,'1 GB','32 GB')}${div}${sl('drive','Storage','64',12,'8 GB','510 GB',true)}</div>
+    <div style="display:flex;align-items:center;gap:8px;padding:8px 4px 0"><span style="flex:1"></span>${gb("Show in Finder","small")}</div>
+  </div>`;
+}
+
+C.push({ id:'tabbar', group:'Inspector', title:'Inspector tab bar (B · icon segmented)', states:['Terminal','Backups','Updates','Settings'], w:360, h:300,
+render(s){
+  const k = s.toLowerCase();
+  const tip = {terminal:['Terminal','\u23181',22],backups:['Backups','\u23182',62],updates:['Updates','\u23183',102],settings:['Settings','\u23184',142]}[k];
+  return inspector({active:k, h:300, body:`<div style="padding:16px;color:var(--label-2);font-size:12px">\u2190 ${s} body</div>`,
+    pins: `<div class="menu" style="position:absolute;left:${tip[2]}px;top:46px;min-width:0;padding:3px 8px;font-size:11.5px;z-index:9">${tip[0]} <span style="color:var(--label-2)">${tip[1]}</span></div>` + pin(1,8,8)+pin(2,300,8)}); },
+notes:{ glass:['\u2460 One glass segmented control: 4 fixed icons (terminal, archivebox, arrow.triangle.2.circlepath, gearshape); selected segment filled','\u2461 Hide Inspector glass circle; per-tool actions sit between them (e.g. Reconnect, Open in Terminal.app)'],
+content:['Tooltip shows name + shortcut; View menu lists Terminal \u23181 \u2026 Settings \u23184'],
+changes:['Remove browser-style tabs, close buttons, + button, the New Tab page and MachineSideTool.newTab','Inspector always has a selected tool (remembers last one per machine) \u2014 no empty state, no "last tab closed" case','Close Terminal Tab? alert now only applies to closing terminal sub-tabs','Open in Terminal.app moves to a toolbar button in the Terminal tool'],
+api:['Picker(selection: $tool) { ForEach(tools) { Label($0.title, systemImage: $0.icon).tag($0) } }.pickerStyle(.segmented).labelStyle(.iconOnly) inside ToolbarItem','.help("Terminal  \u23181") per segment; CommandGroup for \u23181\u20134'] }});
+
+C.push({ id:'terminal', group:'Inspector', title:'Inspector · Terminal', states:['Connected','Disconnected'], w:360, h:640,
+render(s){
+  const out = s==='Connected'
+   ? `<span style="color:var(--green)">debian@debian-dev</span>:<span style="color:var(--accent)">~</span>$ uname -a<br>Linux debian-dev 6.12.0-arm64 #1 SMP Debian aarch64 GNU/Linux<br><span style="color:var(--green)">debian@debian-dev</span>:<span style="color:var(--accent)">~</span>$ ▍`
+   : `Connection to 192.168.64.3 closed.<br><span style="color:var(--label-2)">[Process exited]</span>`;
+  const sub = `<div style="position:absolute;top:8px;left:10px;z-index:4;display:flex;gap:6px"><span class="glass tabs" style="height:28px"><span class="tab on" style="height:22px">${'<span style="font-size:11.5px;font-weight:500">zsh 1</span>'}<span class="x">${I('x','xs')}</span></span><span class="tab" style="height:22px;font-size:11.5px">zsh 2</span></span>${gb(I('plus','sm'),'small circle')}</div>`;
+  return inspector({active:'terminal', extra: (s==='Disconnected'? gb(I('reload','sm'),'circle','Reconnect') : '') + gb(I('arrowUR','sm'),'circle','Open in Terminal.app'),
+    body: `<div class="term" style="position:absolute;inset:0;padding-top:46px">${out}</div>${sub}`, pins: pin(1,8,60)+pin(2,250,8)}); },
+notes:{ glass:['① Terminal sub-tabs float over the terminal as a small glass capsule + glass "+" (the only place with closable tabs)','② Toolbar: Open in Terminal.app (↗) always; Reconnect (↻) only when disconnected'], content:['Terminal canvas fills the pane edge-to-edge (no divider, no extra tinted bar)'], changes:['Remove the tinted sub-tab bar + Divider; sub-tabs float with soft scroll edge','Open in Terminal.app moves here from the old New Tab page','Closing the last sub-tab leaves one fresh session (Terminal tool never empty)'], api:['.safeAreaInset(edge: .top) for floating sub-tabs','.scrollEdgeEffectStyle(.soft)'] }});
+
+C.push({ id:'backups3', group:'Inspector', title:"Inspector · Backups", states:['Default','Patterns mode','Adding directory','Adding pattern','No backups yet','Tools missing'], w:360, h:800,
+render(s){
+  const hov = (b) => `<span class="hover-actions">${b}</span>`;
+  const rm = `<span class="ibtn red" title="Remove">${I('minus','sm')}</span>`;
+  const none = s==='No backups yet' || s==='Tools missing';
+  const sub = (t) => `<span style="color:var(--label-2)">${t}</span>`;
+  const plus = (tip) => gb(I('plus','sm'),'small circle'+(s==='Tools missing'?' disabled':''), tip);
+
+  // Status + Back Up Now
+  const status = s==='Tools missing'
+    ? `<div style="display:flex;align-items:center;gap:12px"><div style="flex:1"><div style="font-weight:600">Backup tools aren’t installed</div></div>${gbp('Install','small')}</div>`
+    : `<div style="display:flex;align-items:center;gap:12px"><div style="flex:1"><div style="font-weight:600">${none?'No backups yet':'Last backup'}</div>${none?'':`<div class="num" style="font-size:12px;color:var(--label-2)">Today at 18:02</div>`}</div>${gbp('Back Up Now','small'+(none?' disabled':''))}</div>`;
+
+  const history = none ? '' : sec([['Today, 18:02','1.4 GB'],['Yesterday, 18:00','1.3 GB'],['Dec 9, 18:01','1.3 GB']].map(([d,z],i)=>`<div class="row flush hoverable ${i===0?'force-hover':''}"><span class="t num">${d}</span><span class="d num">${z}</span>${hov(`<span class="ibtn" title="Restore…">${I('restore','sm')}</span><span class="ibtn red" title="Delete…">${I('trash','sm')}</span>`)}</div>`).concat([`<div class="row flush hoverable"><span class="t" style="color:var(--accent)">Show All (12)</span></div>`]), {h:'History'});
+
+  // config.yaml sections — same order and names as borgmatic
+  const patterns = s==='Patterns mode' || s==='Adding pattern';
+  const srcRows = none ? [row({t:sub('None')})] : patterns
+    ? ['R /home/debian','- /home/debian/.cache','+ /home/debian/Documents'].map(p=>row({t:p, mono:true, cls:'flush hoverable', tr:hov(rm)}))
+    : [row({ic:'folder', t:'/home/debian/Documents', cls:'hoverable', tr:hov(rm)}), row({ic:'folder', t:'/etc', cls:'hoverable', tr:hov(rm)}), row({ic:'doc', t:'/var/lib/app/config.toml', cls:'hoverable', tr:hov(rm)})];
+  if (s==='Adding directory') srcRows.push(`<div class="row" style="padding-top:8px;padding-bottom:8px;gap:6px"><span class="field focus" style="flex:1"><span class="ph">Path</span></span>${gb('Choose…','small')}${gbp('Add','small disabled')}</div>`);
+  if (s==='Adding pattern') srcRows.push(`<div class="row" style="padding-top:8px;padding-bottom:8px;gap:6px"><span class="glass popup mono" title="R root · + include · - exclude · ! no-recurse">R ${I('updown','xs')}</span><span class="field focus mono" style="flex:1;font-size:12px"><span class="ph">Pattern</span></span>${gb('Choose…','small')}${gbp('Add','small disabled')}</div>`);
+  const srcHeader = `<span class="glass popup" style="margin-left:-10px;color:var(--label)" title="source_directories / patterns">${patterns?'Patterns':'Source Directories'} ${I('updown','xs')}</span>`;
+  const sources = sec(srcRows, {h:srcHeader, hr:plus(patterns?'Add Pattern':'Add Directory')});
+  const excludes = sec(none ? [row({t:sub('None')})] : ['*.cache','/home/*/.local/share/Trash'].map(p=>row({t:p, mono:true, cls:'flush hoverable', tr:hov(rm)})), {h:'Exclude Patterns', hr:plus('Add Exclude Pattern')});
+  const sqlite = sec(none ? [row({t:sub('None')})] : [`<div class="row hoverable" style="padding-top:6px;padding-bottom:6px"><div class="t"><div>anki</div><div style="font-size:11px;color:var(--label-2)">~/.local/share/Anki2/collection.anki2</div></div>${hov(rm)}</div>`], {h:'SQLite Databases', hr:plus('Add Database')});
+
+  const tools = s==='Tools missing' ? '' : sec([row({t:"Borg", d:"1.4.1", cls:"flush"}), row({t:"Borgmatic", d:"1.9.12", cls:"flush"})], {h:"Tools", hr:gb("Update","small"), f:"Borg 1.4.2 is available."});
+
+  const body = `<div style="padding:14px 16px;display:flex;flex-direction:column;gap:16px">
+    <div style="padding:2px 4px">${status}</div>${history}
+    ${s==='Tools missing' ? '' : `${sources}${excludes}${sqlite}${tools}`}</div>`;
+  const pins = pin(1,8,60) + (none?'':pin(2,8,120)) + (s!=='Tools missing'?pin(3,8,none?118:300)+pin(4,8,none?440:700):'');
+  return inspector({active:'backups', h:800, body, pins}); },
+notes:{ glass:['① Back Up Now (.glassProminent small) inline with the status — or Install when Borg is missing','③ Source Directories ⇄ Patterns pop-up (mutually exclusive, like the YAML); + on each section header','Pattern composer: R / + / - / ! prefix pop-up + path + folder chooser'],
+content:['① One status line: Last backup · time · size','② History (hidden until the first backup)','③ Config sections in borgmatic order and names: Source Directories / Patterns · Exclude Patterns · SQLite Databases','Adding: path field + "Choose…" (standard macOS label for a button that opens a file chooser) + Add','SQLite Databases stays an explicit section (name + path, no auto-detect)','④ Tools section last: Borg / Borgmatic rows with versions right-aligned; one Update button in the section header (updates both), shown only when a newer version exists, plus a one-line footer: Borg 1.4.2 is available. Missing tools take over the top status (Install)'],
+changes:['Keeps the YAML structure but tidier','Tool-versions card moves from the top to a normal "Tools" section at the bottom — top of the page is now status + Back Up Now','No config.yaml path / Edit link','Snapshots → History, last 3 + Show All; hidden when empty','Empty sections say "None" (one word)',"Row actions always visible (small secondary icons) + context menu","Status has no leading icon; SQLite rows have no icon (only Source Directories keep folder/file icons, which carry information)","Composer placeholders are short nouns: Path, Pattern, Name"],
+api:['Picker(.menu) for Source Directories / Patterns (unchanged)','Inline composers kept (unchanged behaviour)'] }});
+
+C.push({ id:'updates', group:'Inspector', title:'Inspector · Updates', states:['Up to date','Updating','Updated','Log shown'], w:360, h:640,
+render(s){
+  const running = s==='Updating';
+  const spin = `<span style="width:12px;height:12px;border-radius:50%;border:2px solid var(--label-3);border-top-color:var(--label);display:inline-block;flex:none"></span>`;
+  const title = {'Up to date':'Up to date', Updating:'Updating…', Updated:'3 packages updated', 'Log shown':'3 packages updated'}[s];
+  const subtitle = running ? 'Unpacking 3 of 7' : 'Today at 18:02';
+  const status = `<div style="display:flex;align-items:center;gap:12px"><div style="flex:1"><div style="font-weight:600">${title}</div><div class="num" style="font-size:12px;color:var(--label-2)">${subtitle}</div></div>${running ? gb('Stop','small') : gbp('Update','small')}</div>
+    ${running ? `<div style="margin-top:10px;height:5px;border-radius:5px;background:var(--fill-hover);overflow:hidden"><div style="width:43%;height:100%;background:var(--accent);border-radius:5px"></div></div>` : ''}`;
+  const updated = (s==='Updated'||s==='Log shown') ? sec([row({t:'openssl', d:'3.5.1', cls:'flush'}), row({t:'libssl3t64', d:'3.5.1', cls:'flush'}), row({t:'tzdata', d:'2025c', cls:'flush'})], {h:'Updated'}) : '';
+  const logOpen = s==='Log shown' || running;
+  const lines = running
+    ? ['Hit:1 http://deb.debian.org/debian trixie InRelease','Get:2 http://security.debian.org trixie-security InRelease [43.4 kB]','Reading package lists...','Calculating upgrade...','Unpacking openssl (3.5.1-1) over (3.5.0-3) ...']
+    : ['Setting up openssl (3.5.1-1) ...','Setting up libssl3t64:arm64 (3.5.1-1) ...','Processing triggers for libc-bin (2.41-12) ...','Done. 3 packages upgraded.'];
+  const log = s==='Up to date' ? '' : `<div><div class="sec-h"><span style="display:flex;align-items:center;gap:4px">Log <span style="transform:rotate(${logOpen?90:0}deg);display:inline-flex">${I('chevR','xs')}</span></span>${logOpen?gb(I('copy','sm'),'small circle','Copy Log'):''}</div>
+     ${logOpen ? `<div class="sec mono" style="padding:10px 12px;font-size:11px;line-height:1.6;color:var(--label-2);height:${running?300:170}px;overflow:hidden">${lines.join('<br>')}</div>` : ''}</div>`;
+  return inspector({active:'updates', body:`<div style="padding:14px 16px;display:flex;flex-direction:column;gap:18px"><div style="padding:2px 4px">${status}</div>${updated}${log}</div>`,
+    pins: pin(1,8,62)+pin(2,290,62)+((s==='Updated'||s==='Log shown')?pin(3,8,128):'')}); },
+notes:{ glass:['\u2461 Update (.glassProminent small) / Stop (.glass) next to the status \u2014 same pattern as Back Up Now','Copy Log glass circle in the Log header (only when the log is open)'],
+content:['\u2460 One status block: Up to date / Updating\u2026 / 3 packages updated, with time or progress underneath','\u2462 Updated: package name + new version only','Log: collapsed by default, opens automatically while updating'],
+changes:['No second page: Software Update overview row + back button removed; everything is on the Updates tab','Package rows show only the new version (like macOS Software Update) instead of old \u2192 new','Log becomes a disclosure section instead of always taking half the pane'],
+api:['DisclosureGroup for the log','ScrollViewReader autoscroll unchanged'] }});
+
+C.push({ id:'settings', group:'Inspector', title:'Inspector · Settings', states:['Stopped (editable)','Running (locked)'], w:360, h:640,
+render(s){ return inspector({active:'settings', body: settingsBody(s!=='Stopped (editable)'), pins: pin(1,20,62)+pin(2,250,262)}); },
+notes:{ glass:['Slider knobs become glass while dragging (system behavior on Tahoe \u2014 no custom work)'], content:['\u2460 One group, no section headers: CPU, Memory, Storage share the same rhythm (icon, label, value, slider, bounds), all values with units',"\u2461 Show in Finder: small glass push button below the group, trailing edge (System Settings style)",'When running: sliders and the Storage field are disabled, no extra caption'],
+changes:['CPU shows units: "4 cores", bounds "1 core" / "64 cores"',"\"Open Disk in Finder\" section removed \u2192 trailing \"Show in Finder\" button under the group (standard macOS wording)",'No "Hardware" / "Disk" headers','Remove the tick-mark dots on CPU/Memory sliders (matches Storage)','Clamp + beep behaviour unchanged'], api:['Button { NSWorkspace.shared.activateFileViewerSelecting([diskURL]) } label: { Text("Show in Finder") }.buttonStyle(.glass).controlSize(.small)','.monospacedDigit() on all values/bounds'] }});
+
+/* Sheets & alerts */
+function overlayOnWindow(inner, w=640, h=420){
+  return `<div class="win" style="width:${w}px;height:${h}px;">${lights()}<div style="position:absolute;inset:52px 0 0 0;opacity:.6">${desktop(true)}</div>
+  <div style="position:absolute;inset:0;display:flex;align-items:flex-start;justify-content:center;padding-top:70px">${inner}</div></div>`;
+}
+C.push({ id:'name', group:'Sheets & Alerts', title:'Sheet · Name / Rename machine', states:['Create','Rename','Invalid name'], w:640, h:420,
+render(s){
+  const err = s==='Invalid name';
+  return overlayOnWindow(`<div class="sheet" style="width:340px;padding:22px">
+    <div style="font-weight:600;font-size:14px">${s==='Rename'?'Rename Virtual Machine':'New Virtual Machine'}</div>
+    <div style="color:var(--label-2);font-size:12px;margin:3px 0 14px">${s==='Rename'?'Choose a new name for “Debian Dev”.':'A copy of the Debian 13 snapshot is created with this name.'}</div>
+    <span class="field focus" style="height:28px">${s==='Create'?'<span class="ph">Name</span>':(err?'Debian/Dev':'Debian Dev')}</span>
+    ${err?`<div style="color:var(--red);font-size:12px;margin-top:6px">Names can’t contain “/”.</div>`:''}
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:20px">${gb('Cancel')}${gbp(s==='Rename'?'Rename':'Create', (s==='Create'||err)?'disabled':'')}</div></div>`); },
+notes:{ glass:['Sheet itself is a glass surface (system on Tahoe, 26pt radius)','Cancel .glass (esc) · Create/Rename .glassProminent (↩)'], content:['Title + one-line explanation + rounded text field + inline red validation'],
+changes:['Title Case titles "New Virtual Machine" / "Rename Virtual Machine" + short description line','Slightly larger field (28pt) to fit the bigger sheet radius','Inline red error kept (spec)'], api:['.sheet + .presentationSizing(.fitted)','.keyboardShortcut(.cancelAction / .defaultAction)'] }});
+
+const alertBox = (title, msg, buttons) => `<div class="sheet" style="width:280px;padding:20px;text-align:left">
+  <div style="margin-bottom:12px">${appIcon(52)}</div>
+  <div style="font-weight:600;font-size:13.5px">${title}</div><div style="color:var(--label-2);font-size:12px;margin-top:4px;line-height:1.45">${msg}</div>
+  <div style="display:flex;gap:8px;margin-top:18px">${buttons.map(b=>b.replace('class="','style="flex:1" class="')).join('')}</div></div>`;
+
+C.push({ id:'alerts', group:'Sheets & Alerts', title:'Alerts (destructive & error)', states:['Delete machine','Stop machine','Restore backup','Delete backup','Operation failed'], w:640, h:420,
+render(s){
+  const A = {
+    'Delete machine': alertBox('Delete “Debian Dev”?','The virtual machine and its disk will be removed. This can’t be undone.',[gb('Cancel'), gbp('Delete','destructive')]),
+    'Stop machine': alertBox('Stop “Debian Dev”?','The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.',[gb('Cancel'), gbp('Stop','destructive')]),
+    'Restore backup': alertBox('Restore Backup?','Restore files from Dec 11, 2026 at 18:02 into this VM? A safety backup is saved first.',[gb('Cancel'), gbp('Restore')]),
+    'Delete backup': alertBox('Delete Backup?','Delete the backup from Dec 11, 2026 at 18:02?',[gb('Cancel'), gbp('Delete','destructive')]),
+    'Operation failed': alertBox('Couldn’t Update Settings','The disk could not be resized: not enough free space on this Mac.',[gbp('OK')]),
+  };
+  return overlayOnWindow(A[s]); },
+notes:{ glass:['All alerts = native .alert (system glass on Tahoe)','Destructive buttons tinted red; Cancel is the escape action'], content:['App icon, bold title as a question, one-sentence consequence'],
+changes:['Delete machine: replace the custom DeleteMachine sheet with a native .alert (your Design Constitution forbids hand-rolled confirmation sheets) — deletion errors still surface as an "OK" error alert','Use typographic quotes around machine names','Error alerts keep a single OK'], api:['.alert(title, isPresented:, presenting:) with Button(role: .destructive / .cancel)'] }});
+
+/* Menus */
+C.push({ id:'menus', group:'Menus', title:'Menu bar & context menus', states:['File menu','Machine menu','View menu','Sidebar context menu','Snapshot context menu'], w:640, h:420,
+render(s){
+  const M = {
+    'File menu': [['New Virtual Machine','⌘N'],['Open in New Window','⌘O'],'-',['Rebuild Golden Image…',''],'-',['Close Window','⌘W']],
+    'Machine menu': [['Start','⌘R'],['Pause','⌥⌘P'],['Stop…','⌥⌘.'],'-',['Rename…',''],['Delete…','⌘⌫','red'],'-',['Open in Terminal.app','⇧⌘T']],
+    'View menu': [['Show Sidebar','⌃⌘S'],['Hide Inspector','⌥⌘I'],'-',['Terminal','⌘1'],['Backups','⌘2'],['Updates','⌘3'],['Settings','⌘4'],'-',['Enter Full Screen','⌃⌘F']],
+    'Sidebar context menu': [['Open in New Window',''],['Rename…',''],'-',['Delete…','','red']],
+    'Snapshot context menu': [['Restore…',''],'-',['Delete…','','red']],
+  }[s];
+  const bar = s.endsWith('menu') && !s.includes('context');
+  const title = s.split(' ')[0];
+  return `<div class="win" style="width:640px;height:420px;background:transparent;box-shadow:none">
+    ${bar?`<div class="glass" style="height:26px;border-radius:0;display:flex;align-items:center;gap:18px;padding:0 14px;font-size:13px"><b></b><b>Virtual Machine Manager</b>${['File','Edit','Machine','View','Window','Help'].map(m=>`<span style="${m===title?'background:var(--fill-hover);border-radius:6px;padding:2px 8px;margin:0 -8px':''}">${m}</span>`).join('')}</div>`:''}
+    <div class="menu" style="position:absolute;left:${bar?({File:205,Machine:300,View:378}[title]):200}px;top:${bar?30:120}px">
+      ${M.map(m => m==='-' ? '<div class="msep"></div>' : `<div class="mi ${m[2]||''}"><span>${m[0]}</span><span class="k">${m[1]}</span></div>`).join('')}
+    </div></div>`; },
+notes:{ glass:['Menus are system glass — nothing custom'], content:[],
+changes:['Proposed addition: every toolbar/inspector action also reachable from the menu bar with shortcuts (HIG “Designing for macOS”: menus + keyboard for all commands)','New "Machine" menu (Start/Pause/Stop/Rename/Delete) and View items ⌘1–4 for inspector tools','Shortcuts shown are suggestions — tell me any you want different'],
+api:['.commands { CommandMenu("Machine") { … } CommandGroup(after: .sidebar) { … } }','@FocusedValue to target the selected machine'] }});
+
+/* ------------------------------ Shell ------------------------------ */
+let cur = 0, st = {}, dark = false, pins = true;
+const $ = (id) => document.getElementById(id);
+function renderNav(){
+  let g = '';
+  $('nav').innerHTML = C.map((c,i) => {
+    const head = c.group!==g ? `<div class="hidden md:block text-[11px] uppercase tracking-wide text-[var(--muted-foreground)] mt-3 mb-1">${(g=c.group)}</div>` : '';
+    return head + `<button data-i="${i}" class="text-left px-2 py-1 rounded ${i===cur?'bg-[var(--accent)] font-medium':''} hover:bg-[var(--accent)]">${c.title}</button>`;
+  }).join('');
+  $('nav').querySelectorAll('button').forEach(b => b.onclick = () => { cur = +b.dataset.i; draw(); });
+}
+function fit(){
+  const c = C[cur], wrap = $('stageWrap'), stage = $('stage'), inner = stage.firstElementChild;
+  if (!inner) return;
+  const avail = wrap.clientWidth - 56;
+  const scale = Math.min(1, avail / c.w);
+  inner.style.transform = `scale(${scale})`; inner.style.transformOrigin = 'top left';
+  stage.style.height = (c.h * scale + 56) + 'px';
+}
+function draw(){
+  const c = C[cur]; const s = st[c.id] || c.states[0];
+  renderNav();
+  $('cGroup').textContent = c.group; $('cTitle').textContent = c.title;
+  $('states').innerHTML = c.states.length>1 ? c.states.map(x => `<button class="px-2 py-1 rounded-full border border-[var(--border)] ${x===s?'bg-[var(--primary)] text-[var(--primary-foreground)]':''}">${x}</button>`).join('') : '';
+  $('states').querySelectorAll('button').forEach(b => b.onclick = () => { st[c.id] = b.textContent; draw(); });
+  $('stage').innerHTML = `<div style="width:${c.w}px">${c.render(s)}</div>`;
+  $('stage').classList.toggle('dark', dark); $('stage').classList.toggle('hide-pins', !pins);
+  const card = (t, items, color) => items.length ? `<div class="bg-[var(--card)] border border-[var(--border)] rounded-lg p-3"><div class="font-semibold text-xs mb-1.5" style="color:${color}">${t}</div><ul class="list-disc pl-4 space-y-1 text-[13px]">${items.map(x=>`<li>${x}</li>`).join('')}</ul></div>` : '';
+  $('notes').innerHTML = card('Liquid Glass (control layer)', c.notes.glass, 'var(--link)') + card('Minimal content layer', c.notes.content, 'var(--success)') + card('Changes vs. current build', c.notes.changes, 'var(--warning)') + card('SwiftUI APIs (for implementation later)', c.notes.api, 'var(--muted-foreground)');
+  requestAnimationFrame(fit);
+}
+$('themeBtn').onclick = () => { dark = !dark; $('themeBtn').textContent = dark ? '◑ Light' : '◐ Dark'; draw(); };
+$('pinBtn').onclick = () => { pins = !pins; $('pinBtn').textContent = pins ? '● Pins on' : '○ Pins off'; draw(); };
+new ResizeObserver(fit).observe($('stageWrap'));
+draw();
+</script>
+</body>
+</html>

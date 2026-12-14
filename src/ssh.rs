@@ -140,8 +140,16 @@ pub(crate) fn isolated_ssh_command(private: &Path, port: u16, connect_timeout_se
     cmd
 }
 
-fn shell_quote(raw: &str) -> String {
+pub fn shell_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+pub fn target_user_host(ip: &str) -> String {
+    if ip.contains(':') {
+        format!("{USER}@[{ip}]")
+    } else {
+        format!("{USER}@{ip}")
+    }
 }
 
 /// Ready-to-run external terminal `ssh` command line, isolated from `~/.ssh/config` and agents.
@@ -160,10 +168,7 @@ pub fn client_command(disk: &Path, raw_ip: &str) -> Result<String> {
     } else {
         format!(" -p {port}")
     };
-    let target = match ip {
-        IpAddr::V4(v4) => format!("{USER}@{v4}"),
-        IpAddr::V6(v6) => format!("{USER}@[{v6}]"),
-    };
+    let target = target_user_host(&ip.to_string());
     Ok(format!(
         "ssh -F /dev/null -i {quoted_key}{port_arg} -o IdentityAgent=none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -- {target}"
     ))
@@ -247,6 +252,113 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
         clear_beside(disk);
         return None;
     }
+    let out = resolve_guest_ssh(disk, false).ok()?;
+    out.ip.map(|ip| GuestAddress {
+        ip,
+        ready: out.verified,
+    })
+}
+
+fn probe_host(
+    disk: &Path,
+    host: &str,
+    port: u16,
+    want_mac: &str,
+    sync_install: bool,
+    strict_mac: bool,
+) -> CandidateState {
+    let stream = match check_port_stream(host, port, Duration::from_millis(250)) {
+        PortConnection::Refused => {
+            clear_ssh_ready_for_host(disk, host);
+            return CandidateState::Refused;
+        }
+        PortConnection::Unreachable => {
+            clear_ssh_ready_for_host(disk, host);
+            return CandidateState::Unreachable;
+        }
+        PortConnection::Open(stream) => stream,
+    };
+
+    if !sync_install && !strict_mac && ssh_ready_cached(disk, host) {
+        let banner_ok = std::env::var_os("VMM_SSH_PORT").is_some()
+            || ssh_banner_ok_stream(stream, Duration::from_millis(350));
+        if banner_ok {
+            return CandidateState::Ready;
+        }
+        clear_ssh_ready_for_host(disk, host);
+        return CandidateState::OpenNotReady;
+    }
+    // Close the bare probe socket before `ssh` runs so sshd has no idle pre-auth connection.
+    drop(stream);
+
+    let Some(private) = private_key(disk) else {
+        clear_ssh_ready_for_host(disk, host);
+        return CandidateState::OpenNotReady;
+    };
+
+    let verify = if sync_install {
+        verify_ssh_and_sync(&private, host, port, want_mac, ssh_timeout(Duration::from_secs(10)))
+    } else {
+        let timeout = Duration::from_secs(if strict_mac { 3 } else { 4 });
+        verify_ssh_guest(&private, host, port, want_mac, ssh_timeout(timeout))
+    };
+
+    match verify {
+        GuestSshVerify::MatchedMac => CandidateState::Ready,
+        GuestSshVerify::AuthenticatedNoMac if !strict_mac => CandidateState::Ready,
+        GuestSshVerify::WrongGuest => {
+            clear_ssh_ready_for_host(disk, host);
+            CandidateState::WrongGuest
+        }
+        GuestSshVerify::AuthenticatedNoMac | GuestSshVerify::Failed => {
+            clear_ssh_ready_for_host(disk, host);
+            CandidateState::OpenNotReady
+        }
+    }
+}
+
+fn sync_guest_clock_async(disk: &Path, host: &str) {
+    if std::env::var_os("VMM_SSH_PORT").is_some() {
+        return;
+    }
+    let Some(key) = private_key(disk) else {
+        return;
+    };
+    let host = host.to_string();
+    let port = ssh_port();
+    // Bounded by `run_ssh_command`'s timeout so a wedged guest cannot leak the thread and `ssh`.
+    let _ = thread::Builder::new()
+        .name("vmm-clock-sync".into())
+        .spawn(move || {
+            let cmd = crate::apt::clock_sync_command(now_unix_secs());
+            let _ = run_ssh_command(&key, &host, port, &cmd, Duration::from_secs(15));
+        });
+}
+
+fn mark_host_ready(disk: &Path, host: &str, sync_install: bool) -> Result<ProbeOutcome> {
+    let newly_ready = !ssh_ready_cached(disk, host);
+    save_ip_beside(disk, host);
+    save_ssh_ready_beside(disk, host);
+    if newly_ready && !sync_install {
+        sync_guest_clock_async(disk, host);
+    }
+    if sync_install {
+        if let (Some(guest), Some(support)) = (disk.parent(), support_dir_for_disk(disk)) {
+            record_verified(
+                &guest.join(PROOF),
+                &support.join("ssh").join(PROOF),
+                host,
+            )?;
+        }
+    }
+    Ok(ProbeOutcome {
+        verified: true,
+        port_open: true,
+        ip: Some(host.to_string()),
+    })
+}
+
+fn resolve_guest_ssh(disk: &Path, sync_install: bool) -> Result<ProbeOutcome> {
     let mac = normalize_mac(&mac_string(disk));
     let port = ssh_port();
     let arp_entries = read_arp_entries();
@@ -257,27 +369,23 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
         .collect();
 
     let mut tried = HashSet::new();
-    // Hosts that already went through a full `probe_candidate_ssh` this call.
     let mut probed = HashSet::new();
     let mut wrong_guests = HashSet::new();
-    let mut open_unready = None;
-    let mut refused = None;
-    let mut first_valid = None;
+    let mut open_unready: Option<String> = None;
+    let mut refused: Option<String> = None;
+    let mut first_valid: Option<String> = None;
 
     let direct_limit = exact_hosts.len().min(3);
-    for host in &exact_hosts[..direct_limit] {
+    let (direct, extra) = exact_hosts.split_at(direct_limit);
+    let historic = open_ssh_hosts(extra, port, Duration::from_millis(150));
+
+    for host in direct.iter().chain(historic.iter()) {
         if !tried.insert(host.clone()) {
             continue;
         }
         probed.insert(host.clone());
-        match probe_candidate_ssh(disk, host, port, &mac) {
-            CandidateState::Ready => {
-                save_ip_beside(disk, host);
-                return Some(GuestAddress {
-                    ip: host.clone(),
-                    ready: true,
-                });
-            }
+        match probe_host(disk, host, port, &mac, sync_install, false) {
+            CandidateState::Ready => return mark_host_ready(disk, host, sync_install),
             CandidateState::OpenNotReady => {
                 first_valid.get_or_insert_with(|| host.clone());
                 open_unready.get_or_insert_with(|| host.clone());
@@ -294,49 +402,29 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
             }
         }
     }
-
-    if exact_hosts.len() > direct_limit {
-        let historic: Vec<String> = exact_hosts[direct_limit..]
-            .iter()
-            .filter(|h| tried.insert((*h).clone()))
-            .cloned()
-            .collect();
-        for host in open_ssh_hosts(&historic, port, Duration::from_millis(150)) {
-            probed.insert(host.clone());
-            match probe_candidate_ssh(disk, &host, port, &mac) {
-                CandidateState::Ready => {
-                    save_ip_beside(disk, &host);
-                    return Some(GuestAddress {
-                        ip: host,
-                        ready: true,
-                    });
-                }
-                CandidateState::OpenNotReady => {
-                    first_valid.get_or_insert_with(|| host.clone());
-                    open_unready.get_or_insert_with(|| host.clone());
-                }
-                CandidateState::Refused => {
-                    first_valid.get_or_insert_with(|| host.clone());
-                    refused.get_or_insert_with(|| host.clone());
-                }
-                CandidateState::Unreachable => {}
-                CandidateState::WrongGuest => {
-                    wrong_guests.insert(host);
-                }
-            }
-        }
+    for h in extra {
+        tried.insert(h.clone());
     }
 
     let fresh_arp = read_arp_entries();
     conflict_ips.extend(collect_arp_conflicts(&fresh_arp, &mac));
-    let open_unready = open_unready.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
+    let mut open_unready = open_unready.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
     let refused = refused.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
-    if let Some(ip) = open_unready.or(refused) {
-        save_ip_beside(disk, &ip);
-        return Some(GuestAddress { ip, ready: false });
+    let first_valid = first_valid.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
+
+    if let Some(ip) = open_unready.clone().or(refused) {
+        if !sync_install {
+            save_ip_beside(disk, &ip);
+        }
+        return Ok(ProbeOutcome {
+            verified: false,
+            port_open: open_unready.is_some(),
+            ip: Some(ip),
+        });
     }
 
-    let allow_fallback = std::env::var_os("VMM_DHCP_LEASES").is_none()
+    let allow_fallback = sync_install
+        || std::env::var_os("VMM_DHCP_LEASES").is_none()
         || std::env::var_os("VMM_ARP_FILE").is_some()
         || std::env::var_os("VMM_FALLBACK_HOSTS").is_some();
 
@@ -344,47 +432,36 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
         if let Some(saved_ip) = saved_ip_beside(disk) {
             if !conflict_ips.contains(&saved_ip) && tried.insert(saved_ip.clone()) {
                 probed.insert(saved_ip.clone());
-                match probe_candidate_ssh(disk, &saved_ip, port, &mac) {
-                    CandidateState::Ready => {
-                        save_ip_beside(disk, &saved_ip);
-                        return Some(GuestAddress {
-                            ip: saved_ip,
-                            ready: true,
-                        });
-                    }
-                    CandidateState::OpenNotReady | CandidateState::Refused => {
-                        if !arp_has_conflict(&read_arp_entries(), &saved_ip, &mac) {
-                            save_ip_beside(disk, &saved_ip);
-                            return Some(GuestAddress {
-                                ip: saved_ip,
-                                ready: false,
-                            });
-                        }
-                    }
-                    CandidateState::Unreachable => {
-                        if arp_ips_for_mac_entries(&read_arp_entries(), &mac)
-                            .iter()
-                            .any(|ip| ip == &saved_ip)
-                        {
-                            save_ip_beside(disk, &saved_ip);
-                            return Some(GuestAddress {
-                                ip: saved_ip,
-                                ready: false,
-                            });
-                        }
-                    }
+                match probe_host(disk, &saved_ip, port, &mac, sync_install, sync_install) {
+                    CandidateState::Ready => return mark_host_ready(disk, &saved_ip, sync_install),
                     CandidateState::WrongGuest => {
                         wrong_guests.insert(saved_ip);
                     }
+                    state if !sync_install => {
+                        let arp_now = read_arp_entries();
+                        let keep = match state {
+                            CandidateState::OpenNotReady | CandidateState::Refused => {
+                                !arp_has_conflict(&arp_now, &saved_ip, &mac)
+                            }
+                            CandidateState::Unreachable => arp_ips_for_mac_entries(&arp_now, &mac)
+                                .iter()
+                                .any(|ip| ip == &saved_ip),
+                            _ => false,
+                        };
+                        if keep {
+                            save_ip_beside(disk, &saved_ip);
+                            return Ok(ProbeOutcome {
+                                verified: false,
+                                port_open: state == CandidateState::OpenNotReady,
+                                ip: Some(saved_ip),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
-        let host_key = private_key(disk);
-
-        // Resumed VMs may hold a valid IP on `bridge*` with no recent DHCP packet and an empty
-        // host ARP entry. A parallel TCP sweep across `bridge*` `/24` subnets populates macOS ARP
-        // and locates open SSH ports belonging to `mac`.
         let sweep_candidates: Vec<String> = read_fallback_hosts()
             .into_iter()
             .filter(|h| !conflict_ips.contains(h) && tried.insert(h.clone()))
@@ -394,120 +471,66 @@ pub fn discover_ip(disk: &Path) -> Option<GuestAddress> {
         let mut arp_checked = HashSet::new();
         for arp_ip in arp_ips_for_mac_entries(&read_arp_entries(), &mac) {
             if wrong_guests.contains(&arp_ip) {
+                arp_checked.insert(arp_ip);
                 continue;
             }
             arp_checked.insert(arp_ip.clone());
-            // Already probed this call and not ready (a ready host returned above): ARP now maps
-            // it to this MAC, so report it without paying for a second `ssh` round-trip.
             if probed.contains(&arp_ip) {
-                save_ip_beside(disk, &arp_ip);
-                return Some(GuestAddress {
-                    ip: arp_ip,
-                    ready: false,
-                });
-            }
-            match probe_candidate_ssh(disk, &arp_ip, port, &mac) {
-                CandidateState::Ready => {
+                if !sync_install {
                     save_ip_beside(disk, &arp_ip);
-                    return Some(GuestAddress {
-                        ip: arp_ip,
-                        ready: true,
+                    return Ok(ProbeOutcome {
+                        verified: false,
+                        port_open: false,
+                        ip: Some(arp_ip),
                     });
                 }
-                CandidateState::WrongGuest => {}
-                CandidateState::OpenNotReady
-                | CandidateState::Refused
-                | CandidateState::Unreachable => {
-                    save_ip_beside(disk, &arp_ip);
-                    return Some(GuestAddress {
-                        ip: arp_ip,
-                        ready: false,
-                    });
+                continue;
+            }
+            match probe_host(disk, &arp_ip, port, &mac, sync_install, false) {
+                CandidateState::Ready => return mark_host_ready(disk, &arp_ip, sync_install),
+                CandidateState::WrongGuest => {
+                    wrong_guests.insert(arp_ip);
+                }
+                state => {
+                    if !sync_install {
+                        save_ip_beside(disk, &arp_ip);
+                        return Ok(ProbeOutcome {
+                            verified: false,
+                            port_open: state == CandidateState::OpenNotReady,
+                            ip: Some(arp_ip),
+                        });
+                    }
+                    if state == CandidateState::OpenNotReady {
+                        open_unready.get_or_insert_with(|| arp_ip.clone());
+                    }
                 }
             }
         }
 
-        if let Some(private) = &host_key {
+        if private_key(disk).is_some() {
             for host in open_hosts {
                 if arp_checked.contains(&host) {
                     continue;
                 }
-                if verify_ssh_guest(
-                    private,
-                    &host,
-                    port,
-                    &mac,
-                    ssh_timeout(Duration::from_secs(3)),
-                ) == GuestSshVerify::MatchedMac
+                if probe_host(disk, &host, port, &mac, sync_install, true) == CandidateState::Ready
                 {
-                    save_ssh_ready_beside(disk, &host);
-                    save_ip_beside(disk, &host);
-                    return Some(GuestAddress {
-                        ip: host,
-                        ready: true,
-                    });
+                    return mark_host_ready(disk, &host, sync_install);
                 }
             }
         }
     }
 
-    if let Some(ip) = first_valid.filter(|ip| !arp_has_conflict(&read_arp_entries(), ip, &mac)) {
-        save_ip_beside(disk, &ip);
-        return Some(GuestAddress { ip, ready: false });
-    }
-
-    None
-}
-
-fn probe_candidate_ssh(disk: &Path, host: &str, port: u16, want_mac: &str) -> CandidateState {
-    let stream = match check_port_stream(host, port, Duration::from_millis(250)) {
-        PortConnection::Refused => {
-            clear_ssh_ready_for_host(disk, host);
-            return CandidateState::Refused;
-        }
-        PortConnection::Unreachable => {
-            clear_ssh_ready_for_host(disk, host);
-            return CandidateState::Unreachable;
-        }
-        PortConnection::Open(stream) => stream,
-    };
-
-    if ssh_ready_cached(disk, host) {
-        let banner_ok = std::env::var_os("VMM_SSH_PORT").is_some()
-            || ssh_banner_ok_stream(stream, Duration::from_millis(350));
-        if banner_ok {
-            return CandidateState::Ready;
-        }
-        clear_ssh_ready_for_host(disk, host);
-        return CandidateState::OpenNotReady;
-    }
-    drop(stream);
-
-    let Some(private) = private_key(disk) else {
-        clear_ssh_ready_for_host(disk, host);
-        return CandidateState::OpenNotReady;
-    };
-
-    match verify_ssh_guest(
-        &private,
-        host,
-        port,
-        want_mac,
-        ssh_timeout(Duration::from_secs(4)),
-    ) {
-        GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
-            save_ssh_ready_beside(disk, host);
-            CandidateState::Ready
-        }
-        GuestSshVerify::WrongGuest => {
-            clear_ssh_ready_for_host(disk, host);
-            CandidateState::WrongGuest
-        }
-        GuestSshVerify::Failed => {
-            clear_ssh_ready_for_host(disk, host);
-            CandidateState::OpenNotReady
+    let fallback_ip = open_unready.as_ref().or(first_valid.as_ref()).cloned();
+    if !sync_install {
+        if let Some(ip) = &fallback_ip {
+            save_ip_beside(disk, ip);
         }
     }
+    Ok(ProbeOutcome {
+        verified: false,
+        port_open: open_unready.is_some(),
+        ip: fallback_ip,
+    })
 }
 
 fn now_unix_secs() -> u64 {
@@ -888,205 +911,11 @@ pub fn probe_disk_status(disk: &Path) -> Result<ProbeOutcome> {
     {
         return Ok(ProbeOutcome::default());
     }
-    let Some(guest) = disk.parent() else {
-        return Ok(ProbeOutcome::default());
-    };
-    let Some(support) = support_dir_for_disk(disk) else {
-        return Ok(ProbeOutcome::default());
-    };
-    let Some(private) = private_key(disk) else {
-        return Ok(ProbeOutcome::default());
-    };
-    let dir = support.join("ssh");
-    let port = ssh_port();
-    let mac = normalize_mac(&mac_string(disk));
-    let arp_entries = read_arp_entries();
-    let mut conflict_ips = collect_arp_conflicts(&arp_entries, &mac);
-
-    let exact_hosts: Vec<String> = priority_exact_hosts(&mac, &arp_entries)
-        .into_iter()
-        .filter(|ip| !conflict_ips.contains(ip))
-        .collect();
-
-    let mut tried = HashSet::new();
-    let mut wrong_guests = HashSet::new();
-    let mut exact_busy_hosts = Vec::new();
-    let mut verified_hosts = HashSet::new();
-    let mut saw_open_ip: Option<String> = None;
-    let mut first_exact_ip: Option<String> = None;
-    let verify_sync_timeout = ssh_timeout(Duration::from_secs(10));
-
-    let direct_limit = exact_hosts.len().min(3);
-    for host in &exact_hosts[..direct_limit] {
-        if !tried.insert(host.clone()) {
-            continue;
-        }
-        match check_port_stream(host, port, Duration::from_millis(250)) {
-            PortConnection::Open(stream) => {
-                // Close the bare probe socket before `ssh` runs; a `_` pattern would keep the
-                // match temporary (and an idle pre-auth sshd connection) alive for the whole verify.
-                drop(stream);
-                verified_hosts.insert(host.clone());
-                match verify_ssh_and_sync(&private, host, port, &mac, verify_sync_timeout) {
-                    GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
-                        save_ip_beside(disk, host);
-                        save_ssh_ready_beside(disk, host);
-                        record_verified(&guest.join(PROOF), &dir.join(PROOF), host)?;
-                        return Ok(ProbeOutcome {
-                            verified: true,
-                            port_open: true,
-                            ip: Some(host.clone()),
-                        });
-                    }
-                    GuestSshVerify::WrongGuest => {
-                        wrong_guests.insert(host.clone());
-                    }
-                    GuestSshVerify::Failed => {
-                        saw_open_ip.get_or_insert_with(|| host.clone());
-                        first_exact_ip.get_or_insert_with(|| host.clone());
-                        exact_busy_hosts.push(host.clone());
-                    }
-                }
-            }
-            PortConnection::Refused => {
-                first_exact_ip.get_or_insert_with(|| host.clone());
-                exact_busy_hosts.push(host.clone());
-            }
-            PortConnection::Unreachable => {
-                first_exact_ip.get_or_insert_with(|| host.clone());
-            }
-        }
-    }
-
-    if exact_hosts.len() > direct_limit {
-        let historic: Vec<String> = exact_hosts[direct_limit..]
-            .iter()
-            .filter(|h| tried.insert((*h).clone()))
-            .cloned()
-            .collect();
-        for host in open_ssh_hosts(&historic, port, Duration::from_millis(150)) {
-            verified_hosts.insert(host.clone());
-            match verify_ssh_and_sync(&private, &host, port, &mac, verify_sync_timeout) {
-                GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
-                    save_ip_beside(disk, &host);
-                    save_ssh_ready_beside(disk, &host);
-                    record_verified(&guest.join(PROOF), &dir.join(PROOF), &host)?;
-                    return Ok(ProbeOutcome {
-                        verified: true,
-                        port_open: true,
-                        ip: Some(host),
-                    });
-                }
-                GuestSshVerify::WrongGuest => {
-                    wrong_guests.insert(host);
-                }
-                GuestSshVerify::Failed => {
-                    saw_open_ip.get_or_insert_with(|| host.clone());
-                    first_exact_ip.get_or_insert_with(|| host.clone());
-                    exact_busy_hosts.push(host);
-                }
-            }
-        }
-    }
-
-    let fresh_arp = read_arp_entries();
-    conflict_ips.extend(collect_arp_conflicts(&fresh_arp, &mac));
-    let saw_open_ip = saw_open_ip.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
-    let first_exact_ip = first_exact_ip.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
-    if exact_busy_hosts
-        .iter()
-        .any(|host| !arp_has_conflict(&fresh_arp, host, &mac))
+    if disk.parent().is_none() || support_dir_for_disk(disk).is_none() || private_key(disk).is_none()
     {
-        return Ok(ProbeOutcome {
-            verified: false,
-            port_open: saw_open_ip.is_some(),
-            ip: saw_open_ip.or(first_exact_ip),
-        });
+        return Ok(ProbeOutcome::default());
     }
-    let mut saw_open_ip = saw_open_ip;
-
-    if let Some(saved_ip) = saved_ip_beside(disk) {
-        if !conflict_ips.contains(&saved_ip)
-            && tried.insert(saved_ip.clone())
-            && port_open(&saved_ip, port, Duration::from_millis(200))
-        {
-            verified_hosts.insert(saved_ip.clone());
-            match verify_ssh_and_sync(&private, &saved_ip, port, &mac, verify_sync_timeout) {
-                GuestSshVerify::MatchedMac => {
-                    save_ip_beside(disk, &saved_ip);
-                    save_ssh_ready_beside(disk, &saved_ip);
-                    record_verified(&guest.join(PROOF), &dir.join(PROOF), &saved_ip)?;
-                    return Ok(ProbeOutcome {
-                        verified: true,
-                        port_open: true,
-                        ip: Some(saved_ip),
-                    });
-                }
-                GuestSshVerify::WrongGuest => {
-                    wrong_guests.insert(saved_ip);
-                }
-                GuestSshVerify::AuthenticatedNoMac | GuestSshVerify::Failed => {}
-            }
-        }
-    }
-
-    let candidates: Vec<String> = read_fallback_hosts()
-        .into_iter()
-        .filter(|h| !conflict_ips.contains(h) && tried.insert(h.clone()))
-        .collect();
-    let open_hosts = open_ssh_hosts(&candidates, port, Duration::from_millis(160));
-
-    let mut arp_checked = HashSet::new();
-    for arp_ip in arp_ips_for_mac_entries(&read_arp_entries(), &mac) {
-        if wrong_guests.contains(&arp_ip) || verified_hosts.contains(&arp_ip) {
-            arp_checked.insert(arp_ip);
-            continue;
-        }
-        arp_checked.insert(arp_ip.clone());
-        if port_open(&arp_ip, port, Duration::from_millis(250)) {
-            match verify_ssh_and_sync(&private, &arp_ip, port, &mac, verify_sync_timeout) {
-                GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
-                    save_ip_beside(disk, &arp_ip);
-                    save_ssh_ready_beside(disk, &arp_ip);
-                    record_verified(&guest.join(PROOF), &dir.join(PROOF), &arp_ip)?;
-                    return Ok(ProbeOutcome {
-                        verified: true,
-                        port_open: true,
-                        ip: Some(arp_ip),
-                    });
-                }
-                GuestSshVerify::WrongGuest => {
-                    wrong_guests.insert(arp_ip);
-                }
-                GuestSshVerify::Failed => {
-                    saw_open_ip.get_or_insert_with(|| arp_ip.clone());
-                }
-            }
-        }
-    }
-
-    for host in open_hosts {
-        if arp_checked.contains(&host) {
-            continue;
-        }
-        if verify_ssh_and_sync(&private, &host, port, &mac, verify_sync_timeout)
-            == GuestSshVerify::MatchedMac
-        {
-            save_ip_beside(disk, &host);
-            save_ssh_ready_beside(disk, &host);
-            record_verified(&guest.join(PROOF), &dir.join(PROOF), &host)?;
-            return Ok(ProbeOutcome {
-                verified: true,
-                port_open: true,
-                ip: Some(host),
-            });
-        }
-    }
-    Ok(ProbeOutcome {
-        verified: false,
-        port_open: saw_open_ip.is_some(),
-        ip: saw_open_ip.or(first_exact_ip),
-    })
+    resolve_guest_ssh(disk, true)
 }
 
 fn record_verified(beside: &Path, shared: &Path, host: &str) -> Result<bool> {
