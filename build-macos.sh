@@ -15,18 +15,33 @@ APP="virtual-machine-manager.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
-if [ ! -f Resources/AppIcon.icns ] || [ ! -f Resources/AppIcon.png ] || [ scripts/generate_icon.swift -nt Resources/AppIcon.icns ]; then
-  mkdir -p target/swift-module-cache
-  swiftc -parse-as-library -O -disable-sandbox \
-    -module-cache-path target/swift-module-cache \
-    -target "$(uname -m)-apple-macosx14.0" \
-    -framework SwiftUI \
-    -framework AppKit \
-    -framework CoreGraphics \
-    -o "$APP/Contents/MacOS/generate-icon" \
-    scripts/generate_icon.swift
-  "$APP/Contents/MacOS/generate-icon" Resources/AppIcon.icns
-  rm -f "$APP/Contents/MacOS/generate-icon"
+ICTOOL="/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool"
+if [ -x "$ICTOOL" ] && [ -d Resources/AppIcon.icon ] && { [ ! -f Resources/AppIcon.icns ] || [ ! -f Resources/AppIcon.png ] || [ Resources/AppIcon.icon/icon.json -nt Resources/AppIcon.icns ] || [ scripts/generate_icon.swift -nt Resources/AppIcon.icns ]; }; then
+  ICTOOL_TMP="${TMPDIR:-/tmp}/vmm-ictool-$$.png"
+  if "$ICTOOL" Resources/AppIcon.icon --export-image \
+    --output-file "$ICTOOL_TMP" \
+    --platform macOS --rendition Default --width 512 --height 512 --scale 2 >/dev/null 2>&1; then
+    mkdir -p target/swift-module-cache
+    swiftc -parse-as-library -O -warnings-as-errors -disable-sandbox \
+      -module-cache-path target/swift-module-cache \
+      -target "$(uname -m)-apple-macosx14.0" \
+      -framework AppKit \
+      -framework CoreGraphics \
+      -o "$APP/Contents/MacOS/generate-icon" \
+      scripts/generate_icon.swift
+    "$APP/Contents/MacOS/generate-icon" Resources/AppIcon.icns "$ICTOOL_TMP"
+    rm -f "$APP/Contents/MacOS/generate-icon"
+  fi
+  rm -f "$ICTOOL_TMP"
+fi
+if [ -d Resources/AppIcon.icon ] && xcrun --find actool >/dev/null 2>&1; then
+  xcrun actool \
+    --compile "$APP/Contents/Resources" \
+    --platform macosx \
+    --minimum-deployment-target 14.0 \
+    --app-icon AppIcon \
+    --output-partial-info-plist /dev/null \
+    Resources/AppIcon.icon >/dev/null 2>&1 || true
 fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 WORKER=""
