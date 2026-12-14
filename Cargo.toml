@@ -2,7 +2,9 @@
 name = "virtual-machine-worker"
 version = "0.1.0"
 edition = "2021"
-description = "Disk worker for Virtual Machine Manager. Downloads the Debian installer and checks its signature."
+license = "MIT"
+repository = "https://github.com/swimming-bookstore/virtual-machine-manager"
+description = "Disk and MCP worker for Virtual Machine Manager on macOS."
 
 [lib]
 name = "virtual_machine_worker"
