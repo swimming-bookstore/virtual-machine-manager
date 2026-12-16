@@ -1,11 +1,13 @@
 import SwiftUI
 import AppKit
 
-/// The four fixed tools in the right-side inspector, shown as an icon-only segmented control (⌘1–⌘4).
+/// The tools in the right-side inspector, shown as an icon-only segmented control (⌥⌘1–⌥⌘5).
+/// `.memory` appears dynamically whenever `vmm-memory` is enabled for the active virtual machine.
 enum MachineSideTool: String, CaseIterable, Identifiable, Hashable {
     case shell
     case backups
     case updates
+    case memory
     case settings
 
     var id: String { rawValue }
@@ -18,6 +20,8 @@ enum MachineSideTool: String, CaseIterable, Identifiable, Hashable {
             return "Backups"
         case .updates:
             return "Updates"
+        case .memory:
+            return "Memory"
         case .settings:
             return "Settings"
         }
@@ -31,19 +35,26 @@ enum MachineSideTool: String, CaseIterable, Identifiable, Hashable {
             return "archivebox"
         case .updates:
             return "arrow.triangle.2.circlepath"
+        case .memory:
+            return "brain"
         case .settings:
             return "gearshape"
         }
     }
 
-    /// Menu and keyboard shortcut digit (⌘1–⌘4) in segment order.
+    /// Menu and keyboard shortcut digit (⌥⌘1–⌥⌘4 fixed, ⌥⌘5 for Memory).
     var shortcutDigit: Character {
         switch self {
         case .shell: return "1"
         case .backups: return "2"
         case .updates: return "3"
         case .settings: return "4"
+        case .memory: return "5"
         }
+    }
+
+    static func visibleCases(memoryEnabled: Bool) -> [MachineSideTool] {
+        memoryEnabled ? [.shell, .backups, .updates, .memory, .settings] : [.shell, .backups, .updates, .settings]
     }
 }
 
@@ -250,6 +261,17 @@ private struct MachineSidePanelContent: View {
     @ObservedObject var tabs: MachineSideTabs
     @Binding var panel: MachineSidePanelState
     var onStartMachine: (() -> Void)?
+    @State private var memoryEnabled = false
+
+    private func refreshPluginState() {
+        let on = VMMPluginsBridge.isMemoryInstalledGlobally()
+        if memoryEnabled != on {
+            memoryEnabled = on
+        }
+        if !on && tabs.selectedTool == .memory {
+            tabs.selectTool(.settings)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -261,9 +283,16 @@ private struct MachineSidePanelContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.background)
         .onAppear {
+            refreshPluginState()
             if panel.isPresented && tabs.selectedTool == .shell {
                 tabs.ensureTerminalSession()
             }
+        }
+        .onChange(of: disk) { _, _ in
+            refreshPluginState()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vmmPluginsChanged)) { _ in
+            refreshPluginState()
         }
         .onChange(of: panel.isPresented) { _, presented in
             if presented && tabs.selectedTool == .shell {
@@ -309,7 +338,7 @@ private struct MachineSidePanelContent: View {
     }
 
     private var toolPicker: some View {
-        SidePanelToolPillBar(tabs: tabs)
+        SidePanelToolPillBar(tabs: tabs, memoryEnabled: memoryEnabled)
             .fixedSize()
             .help("\(tabs.selectedTool.title)  ⌥⌘\(String(tabs.selectedTool.shortcutDigit))")
             .accessibilityLabel("Inspector Tool")
@@ -389,6 +418,8 @@ private struct MachineSidePanelContent: View {
                 slot: tabs.aptSlot,
                 onStartMachine: onStartMachine
             )
+        case .memory:
+            MachineMemoryView(disk: disk)
         case .settings:
             MachineSettings(
                 disk: disk,
@@ -400,16 +431,17 @@ private struct MachineSidePanelContent: View {
     }
 }
 
-/// Divider-free Liquid Glass pill bar for the four inspector tools (Terminal, Backups, Updates, Settings).
+/// Divider-free Liquid Glass pill bar for the inspector tools (Terminal, Backups, Updates, optional Memory, Settings).
 private struct SidePanelToolPillBar: View {
     @ObservedObject var tabs: MachineSideTabs
+    var memoryEnabled: Bool = false
     @Namespace private var toolNamespace
     @State private var hoveredTool: MachineSideTool? = nil
 
     var body: some View {
         VMMGlassContainer(spacing: 4) {
             HStack(spacing: 2) {
-                ForEach(MachineSideTool.allCases) { tool in
+                ForEach(MachineSideTool.visibleCases(memoryEnabled: memoryEnabled)) { tool in
                     let isSelected = tabs.selectedTool == tool
                     let isHovered = hoveredTool == tool
                     Button {
@@ -1748,5 +1780,794 @@ struct WindowWidthObserver: NSViewRepresentable {
                 self?.onWidth?(width)
             }
         }
+    }
+}
+
+
+// MARK: - Plugins & Memory (Rust-Backed via vmm_call)
+
+struct VMMPluginItem: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let version: String
+    let description: String
+    let enabled: Bool
+    let globalEnabled: Bool
+    let machineEnabled: Bool
+    let source: String
+    let dir: String
+    let dataDir: String
+
+    init?(dict: [String: Any]) {
+        guard let id = dict["id"] as? String, !id.isEmpty else { return nil }
+        self.id = id
+        self.name = (dict["name"] as? String) ?? id
+        self.version = (dict["version"] as? String) ?? "0.1.0"
+        self.description = (dict["description"] as? String) ?? ""
+        self.enabled = (dict["enabled"] as? Bool) ?? false
+        self.globalEnabled = (dict["globalEnabled"] as? Bool) ?? self.enabled
+        self.machineEnabled = (dict["machineEnabled"] as? Bool) ?? true
+        self.source = (dict["source"] as? String) ?? "user"
+        self.dir = (dict["dir"] as? String) ?? ""
+        self.dataDir = (dict["dataDir"] as? String) ?? ""
+    }
+}
+
+struct VMMPluginError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+enum VMMPluginsBridge {
+    private static func parseReply(_ code: Int32, _ text: String) throws -> [String: Any] {
+        guard let obj = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else {
+            throw VMMPluginError(message: text.isEmpty ? "Plugin operation failed." : text)
+        }
+        if code != 0 || (obj["event"] as? String) == "error" {
+            let detail = (obj["detail"] as? String) ?? "Plugin operation failed."
+            throw VMMPluginError(message: detail)
+        }
+        return obj
+    }
+
+    private static func decodePlugins(_ obj: [String: Any]) -> [VMMPluginItem] {
+        guard let raw = obj["plugins"] as? [[String: Any]] else { return [] }
+        return raw.compactMap(VMMPluginItem.init(dict:))
+    }
+
+    static func list(disk: String? = nil) -> [VMMPluginItem] {
+        var req: [String: Any] = ["cmd": "plugins", "op": "list"]
+        if let disk, !disk.isEmpty {
+            req["disk"] = disk
+        }
+        let (code, text) = RustBridge.call(req)
+        guard let obj = try? parseReply(code, text) else { return [] }
+        return decodePlugins(obj)
+    }
+
+    static func isMemoryInstalledGlobally() -> Bool {
+        list().contains { $0.id == "vmm-memory" && $0.globalEnabled }
+    }
+
+    static func isMemoryEnabled(for disk: String) -> Bool {
+        guard !disk.isEmpty else { return false }
+        return list(disk: disk).contains { $0.id == "vmm-memory" && $0.enabled }
+    }
+
+    @discardableResult
+    static func setEnabled(id: String, enabled: Bool, disk: String? = nil) throws -> [VMMPluginItem] {
+        var req: [String: Any] = [
+            "cmd": "plugins",
+            "op": "toggle",
+            "id": id,
+            "enabled": enabled
+        ]
+        if let disk, !disk.isEmpty {
+            req["disk"] = disk
+        }
+        let (code, text) = RustBridge.call(req)
+        let obj = try parseReply(code, text)
+        let items = decodePlugins(obj)
+        NotificationCenter.default.post(name: .vmmPluginsChanged, object: nil)
+        return items
+    }
+
+    @discardableResult
+    static func install(from url: URL) throws -> [VMMPluginItem] {
+        let req: [String: Any] = [
+            "cmd": "plugins",
+            "op": "install",
+            "path": url.path
+        ]
+        let (code, text) = RustBridge.call(req)
+        let obj = try parseReply(code, text)
+        let items = decodePlugins(obj)
+        NotificationCenter.default.post(name: .vmmPluginsChanged, object: nil)
+        return items
+    }
+
+    @discardableResult
+    static func uninstall(id: String) throws -> [VMMPluginItem] {
+        let req: [String: Any] = [
+            "cmd": "plugins",
+            "op": "uninstall",
+            "id": id
+        ]
+        let (code, text) = RustBridge.call(req)
+        let obj = try parseReply(code, text)
+        let items = decodePlugins(obj)
+        NotificationCenter.default.post(name: .vmmPluginsChanged, object: nil)
+        return items
+    }
+
+    static func invoke(
+        id: String,
+        disk: String? = nil,
+        args: [String],
+        stdin: String? = nil
+    ) throws -> [String: Any] {
+        var req: [String: Any] = [
+            "cmd": "plugins",
+            "op": "invoke",
+            "id": id,
+            "args": args
+        ]
+        if let disk, !disk.isEmpty {
+            req["disk"] = disk
+        }
+        if let stdin {
+            req["stdin"] = stdin
+        }
+        let (code, text) = RustBridge.call(req)
+        let obj = try parseReply(code, text)
+        return (obj["data"] as? [String: Any]) ?? [:]
+    }
+}
+
+/// Clean monospaced Markdown editor box with placeholder and `Revert` / `Save` controls when modified.
+private struct VMMMarkdownEditorBox: View {
+    @Binding var draft: String
+    let saved: String
+    let placeholder: String
+    var readOnly: Bool = false
+    let onSave: () -> Void
+
+    private var isDirty: Bool { !readOnly && draft != saved }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            ZStack(alignment: .topLeading) {
+                if draft.isEmpty {
+                    Text(placeholder)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 16)
+                        .allowsHitTesting(false)
+                }
+                TextEditor(text: readOnly ? .constant(draft) : $draft)
+                    .font(.system(size: 12, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .padding(8)
+                    .frame(minHeight: 140, maxHeight: 240)
+            }
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .textBackgroundColor).opacity(0.55))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.75)
+            )
+
+            if isDirty {
+                HStack(spacing: 8) {
+                    Button("Revert") {
+                        draft = saved
+                    }
+                    .controlSize(.small)
+                    .vmmGlassButtonStyle()
+
+                    Button("Save") {
+                        onSave()
+                    }
+                    .controlSize(.small)
+                    .vmmGlassProminentButtonStyle()
+                }
+            }
+        }
+        .padding(10)
+    }
+}
+
+/// Minimal App-wide Plugins window (`Virtual Machine Manager ▸ Settings…`, `⌘,`).
+struct PluginsSettingsView: View {
+    @State private var plugins: [VMMPluginItem] = []
+    @State private var pendingUninstall: VMMPluginItem? = nil
+    @State private var errorMessage: String? = nil
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                VMMSection(
+                    "Plugins",
+                    footer: "Toggle per virtual machine in Inspector ▸ Memory (⌥⌘5).",
+                    trailing: {
+                        VMMHeaderAddButton(help: "Install Plugin…") {
+                            choosePluginFolder()
+                        }
+                    }
+                ) {
+                    if plugins.isEmpty {
+                        VMMRow(title: "None")
+                    } else {
+                        ForEach(Array(plugins.enumerated()), id: \.element.id) { idx, item in
+                            if idx > 0 { VMMRowDivider() }
+                            pluginRow(item)
+                        }
+                    }
+                }
+            }
+            .padding(18)
+        }
+        .vmmSoftScrollEdge()
+        .frame(minWidth: 420, idealWidth: 440, minHeight: 200, idealHeight: 240)
+        .onAppear { plugins = VMMPluginsBridge.list() }
+        .onReceive(NotificationCenter.default.publisher(for: .vmmPluginsChanged)) { _ in
+            plugins = VMMPluginsBridge.list()
+        }
+        .alert(
+            pendingUninstall.map { "Uninstall “\($0.name)”?" } ?? "Uninstall Plugin?",
+            isPresented: Binding(
+                get: { pendingUninstall != nil },
+                set: { if !$0 { pendingUninstall = nil } }
+            ),
+            presenting: pendingUninstall
+        ) { target in
+            Button("Cancel", role: .cancel) { pendingUninstall = nil }
+            Button("Uninstall", role: .destructive) {
+                pendingUninstall = nil
+                do {
+                    plugins = try VMMPluginsBridge.uninstall(id: target.id)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
+            }
+        } message: { _ in
+            Text("The plugin will be removed from Virtual Machine Manager.")
+        }
+        .alert(
+            "Plugin Error",
+            isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            ),
+            presenting: errorMessage
+        ) { _ in
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: { msg in
+            Text(msg)
+        }
+    }
+
+    @ViewBuilder
+    private func pluginRow(_ item: VMMPluginItem) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.name)
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                    Text(item.version)
+                        .font(.system(size: 11, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                if !item.description.isEmpty {
+                    Text(item.description)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 8)
+            if !item.dir.isEmpty {
+                VMMRowIconButton(systemImage: "folder", help: "Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.dir)])
+                }
+            }
+            if item.source != "bundled" {
+                VMMRowIconButton(systemImage: "trash", help: "Uninstall", destructive: true) {
+                    pendingUninstall = item
+                }
+            }
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { item.globalEnabled },
+                    set: { on in
+                        do {
+                            plugins = try VMMPluginsBridge.setEnabled(id: item.id, enabled: on)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
+                )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func choosePluginFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Install Plugin"
+        panel.prompt = "Choose"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            plugins = try VMMPluginsBridge.install(from: url)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+private enum MemoryFileTab: String, CaseIterable, Identifiable {
+    case memory = "MEMORY.md"
+    case soul = "SOUL.md"
+    case skills = "skills/"
+    case daily = "daily/"
+
+    var id: String { rawValue }
+}
+
+/// Per-VM maintenance Memory inspector tab (`⌥⌘5`): 2 quiet cards (`Memory` hero status + `MEMORY.md` / `SOUL.md` / `skills/` / `daily/`).
+struct MachineMemoryView: View {
+    let disk: String
+
+    @State private var vmEnabled: Bool = true
+    @State private var selectedTab: MemoryFileTab = .memory
+    @State private var hoveredTab: MemoryFileTab? = nil
+    @Namespace private var tabNamespace
+
+    @State private var draftText: String = ""
+    @State private var savedText: String = ""
+
+    @State private var skillFiles: [String] = []
+    @State private var selectedSkill: String = ""
+    @State private var addingSkill: Bool = false
+    @State private var newSkillName: String = ""
+    @FocusState private var skillNameFocused: Bool
+
+    @State private var dailyFiles: [String] = []
+    @State private var selectedDaily: String = ""
+
+    @State private var envDirPath: String = ""
+    @State private var pendingDeleteSkill: String? = nil
+    @State private var errorMessage: String? = nil
+
+    private var resolvedMemoryDir: String {
+        if !envDirPath.isEmpty { return envDirPath }
+        guard !disk.isEmpty else { return "" }
+        return URL(fileURLWithPath: disk)
+            .deletingLastPathComponent()
+            .appendingPathComponent("memory")
+            .path
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if !vmEnabled {
+                    VMMHeroStatusCard(
+                        tone: .neutral,
+                        title: "Memory Off",
+                        subtitle: "Agents won’t read or save maintenance notes for this VM"
+                    ) {
+                        Button("Turn On") {
+                            toggleVM(true)
+                        }
+                        .vmmGlassProminentButtonStyle()
+                    }
+                } else {
+                    VMMHeroStatusCard(
+                        tone: .success,
+                        title: "Memory",
+                        subtitle: "Helps AI agents maintain this virtual machine"
+                    ) {
+                        HStack(spacing: 8) {
+                            Button("Show in Finder") {
+                                revealMemoryDir()
+                            }
+                            .controlSize(.small)
+                            .vmmGlassButtonStyle()
+                            .disabled(resolvedMemoryDir.isEmpty)
+
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { vmEnabled },
+                                    set: { toggleVM($0) }
+                                )
+                            )
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .help("Use Memory for this virtual machine")
+                        }
+                    }
+
+                    fileSection
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+        }
+        .vmmSoftScrollEdge()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { reloadAll() }
+        .onChange(of: disk) { _, _ in reloadAll() }
+        .onChange(of: selectedTab) { _, _ in
+            addingSkill = false
+            loadActiveContent()
+        }
+        .onChange(of: selectedSkill) { _, _ in
+            if selectedTab == .skills { loadActiveContent() }
+        }
+        .onChange(of: selectedDaily) { _, _ in
+            if selectedTab == .daily { loadActiveContent() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vmmPluginsChanged)) { _ in
+            let nowOn = VMMPluginsBridge.isMemoryEnabled(for: disk)
+            if nowOn != vmEnabled {
+                vmEnabled = nowOn
+                if nowOn { reloadAll() }
+            }
+        }
+        .alert(
+            pendingDeleteSkill.map { "Delete “\($0)”?" } ?? "Delete Skill?",
+            isPresented: Binding(
+                get: { pendingDeleteSkill != nil },
+                set: { if !$0 { pendingDeleteSkill = nil } }
+            ),
+            presenting: pendingDeleteSkill
+        ) { file in
+            Button("Cancel", role: .cancel) { pendingDeleteSkill = nil }
+            Button("Delete", role: .destructive) {
+                pendingDeleteSkill = nil
+                deleteSkillFile(file)
+            }
+        } message: { _ in
+            Text("The skill file will be deleted from this virtual machine’s memory.")
+        }
+        .alert(
+            "Memory Error",
+            isPresented: Binding(
+                get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } }
+            ),
+            presenting: errorMessage
+        ) { _ in
+            Button("OK", role: .cancel) { errorMessage = nil }
+        } message: { msg in
+            Text(msg)
+        }
+    }
+
+    @ViewBuilder
+    private var fileSection: some View {
+        VMMSection(footer: "Stored with this virtual machine and cloned automatically on fork.") {
+            VMMSectionHeader {
+                fileTabPicker
+            } trailing: {
+                if selectedTab == .skills {
+                    VMMHeaderAddButton(help: "New Skill", active: addingSkill) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            addingSkill.toggle()
+                            newSkillName = ""
+                        }
+                        if addingSkill {
+                            DispatchQueue.main.async { skillNameFocused = true }
+                        }
+                    }
+                }
+            }
+        } content: {
+            switch selectedTab {
+            case .memory:
+                VMMMarkdownEditorBox(
+                    draft: $draftText,
+                    saved: savedText,
+                    placeholder: "# VM Maintenance Notes\n\n- Installed packages, services, ports, and data paths..."
+                ) {
+                    saveCurrentFile()
+                }
+            case .soul:
+                VMMMarkdownEditorBox(
+                    draft: $draftText,
+                    saved: savedText,
+                    placeholder: "# Maintenance Rules\n\n- Create a backup before upgrading packages or databases..."
+                ) {
+                    saveCurrentFile()
+                }
+            case .skills:
+                if addingSkill {
+                    HStack(spacing: 8) {
+                        TextField("Name", text: $newSkillName)
+                            .vmmGlassInput(cornerRadius: 10, height: 28, focused: skillNameFocused)
+                            .focused($skillNameFocused)
+                            .onSubmit { createSkill() }
+                        Button("Add") {
+                            createSkill()
+                        }
+                        .controlSize(.small)
+                        .vmmGlassProminentButtonStyle()
+                        .disabled(newSkillName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding(10)
+                    VMMRowDivider()
+                }
+                if skillFiles.isEmpty {
+                    VMMRow(title: "None")
+                } else {
+                    ForEach(Array(skillFiles.enumerated()), id: \.element) { idx, file in
+                        if idx > 0 { VMMRowDivider() }
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 12))
+                                .foregroundStyle(selectedSkill == file ? Color.accentColor : Color.secondary)
+                                .frame(width: 18)
+                            Text("skills/\(file)")
+                                .font(.system(size: 12, weight: selectedSkill == file ? .semibold : .regular, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            VMMRowIconButton(systemImage: "trash", help: "Delete", destructive: true) {
+                                pendingDeleteSkill = file
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .background(selectedSkill == file ? Color.accentColor.opacity(0.11) : Color.clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { selectedSkill = file }
+                    }
+                    if !selectedSkill.isEmpty {
+                        VMMRowDivider()
+                        VMMMarkdownEditorBox(
+                            draft: $draftText,
+                            saved: savedText,
+                            placeholder: "# Skill\n\n1. Step one..."
+                        ) {
+                            saveCurrentFile()
+                        }
+                    }
+                }
+            case .daily:
+                if dailyFiles.isEmpty {
+                    VMMRow(title: "None")
+                } else {
+                    ForEach(Array(dailyFiles.enumerated()), id: \.element) { idx, file in
+                        if idx > 0 { VMMRowDivider() }
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.text")
+                                .font(.system(size: 12))
+                                .foregroundStyle(selectedDaily == file ? Color.accentColor : Color.secondary)
+                                .frame(width: 18)
+                            Text("daily/\(file)")
+                                .font(.system(size: 12, weight: selectedDaily == file ? .semibold : .regular, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 36)
+                        .background(selectedDaily == file ? Color.accentColor.opacity(0.11) : Color.clear)
+                        .contentShape(Rectangle())
+                        .onTapGesture { selectedDaily = file }
+                    }
+                    if !selectedDaily.isEmpty {
+                        VMMRowDivider()
+                        VMMMarkdownEditorBox(
+                            draft: $draftText,
+                            saved: savedText,
+                            placeholder: "",
+                            readOnly: true
+                        ) {}
+                    }
+                }
+            }
+        }
+    }
+
+    private var fileTabPicker: some View {
+        VMMGlassContainer(spacing: 2) {
+            HStack(spacing: 2) {
+                ForEach(MemoryFileTab.allCases) { tab in
+                    let active = selectedTab == tab
+                    let hovered = hoveredTab == tab
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                            selectedTab = tab
+                        }
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.system(size: 11, weight: active ? .semibold : .medium, design: .monospaced))
+                            .foregroundStyle(active ? .primary : .secondary)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .contentShape(Capsule())
+                            .vmmGlassTabSurface(
+                                active: active,
+                                hovered: hovered,
+                                id: "vm-memory-file-tab",
+                                namespace: tabNamespace
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        hoveredTab = inside ? tab : (hoveredTab == tab ? nil : hoveredTab)
+                    }
+                }
+            }
+            .padding(2)
+            .background { VMMGlassTabRailBackground() }
+        }
+    }
+
+    private func toggleVM(_ on: Bool) {
+        do {
+            _ = try VMMPluginsBridge.setEnabled(id: "vmm-memory", enabled: on, disk: disk)
+            vmEnabled = on
+            if on { reloadAll() }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func reloadAll() {
+        guard !disk.isEmpty else { return }
+        vmEnabled = VMMPluginsBridge.isMemoryEnabled(for: disk)
+        guard vmEnabled else { return }
+        loadFileIndex()
+        loadActiveContent()
+    }
+
+    private func loadFileIndex() {
+        guard let info = try? VMMPluginsBridge.invoke(
+            id: "vmm-memory",
+            disk: disk,
+            args: ["files", "--vm", disk]
+        ) else {
+            skillFiles = []
+            dailyFiles = []
+            return
+        }
+        if let dir = info["dir"] as? String {
+            envDirPath = dir
+        }
+        skillFiles = (info["skills"] as? [String]) ?? []
+        if !skillFiles.contains(selectedSkill) {
+            selectedSkill = skillFiles.first ?? ""
+        }
+        dailyFiles = (info["daily"] as? [String]) ?? []
+        if !dailyFiles.contains(selectedDaily) {
+            selectedDaily = dailyFiles.first ?? ""
+        }
+    }
+
+    private func activeRelPath() -> String? {
+        switch selectedTab {
+        case .memory: return "MEMORY.md"
+        case .soul: return "SOUL.md"
+        case .skills: return selectedSkill.isEmpty ? nil : "skills/\(selectedSkill)"
+        case .daily: return selectedDaily.isEmpty ? nil : "daily/\(selectedDaily)"
+        }
+    }
+
+    private func loadActiveContent() {
+        guard vmEnabled, !disk.isEmpty, let rel = activeRelPath() else {
+            draftText = ""
+            savedText = ""
+            return
+        }
+        if let res = try? VMMPluginsBridge.invoke(
+            id: "vmm-memory",
+            disk: disk,
+            args: ["get", "--vm", disk, "--path", rel]
+        ), let content = res["content"] as? String {
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            savedText = trimmed
+            draftText = trimmed
+        } else {
+            savedText = ""
+            draftText = ""
+        }
+    }
+
+    private func saveCurrentFile() {
+        do {
+            switch selectedTab {
+            case .memory:
+                _ = try VMMPluginsBridge.invoke(
+                    id: "vmm-memory",
+                    disk: disk,
+                    args: ["write", "--vm", disk, "--target", "memory", "--mode", "replace"],
+                    stdin: draftText
+                )
+            case .soul:
+                _ = try VMMPluginsBridge.invoke(
+                    id: "vmm-memory",
+                    disk: disk,
+                    args: ["write", "--vm", disk, "--target", "soul", "--mode", "replace"],
+                    stdin: draftText
+                )
+            case .skills:
+                let slug = selectedSkill.replacingOccurrences(of: ".md", with: "")
+                guard !slug.isEmpty else { return }
+                _ = try VMMPluginsBridge.invoke(
+                    id: "vmm-memory",
+                    disk: disk,
+                    args: ["write", "--vm", disk, "--target", "skill", "--name", slug, "--mode", "replace"],
+                    stdin: draftText
+                )
+            case .daily:
+                return
+            }
+            savedText = draftText
+            loadFileIndex()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func createSkill() {
+        let clean = newSkillName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: ".md", with: "")
+        guard !clean.isEmpty else { return }
+        do {
+            let res = try VMMPluginsBridge.invoke(
+                id: "vmm-memory",
+                disk: disk,
+                args: ["write", "--vm", disk, "--target", "skill", "--name", clean, "--mode", "replace"],
+                stdin: "# \(clean)\n"
+            )
+            newSkillName = ""
+            addingSkill = false
+            loadFileIndex()
+            if let rel = res["path"] as? String {
+                selectedSkill = URL(fileURLWithPath: rel).lastPathComponent
+            }
+            loadActiveContent()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteSkillFile(_ file: String) {
+        do {
+            _ = try VMMPluginsBridge.invoke(
+                id: "vmm-memory",
+                disk: disk,
+                args: ["forget", "--vm", disk, "--path", "skills/\(file)"]
+            )
+            loadFileIndex()
+            loadActiveContent()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func revealMemoryDir() {
+        let dir = resolvedMemoryDir
+        guard !dir.isEmpty else { return }
+        let url = URL(fileURLWithPath: dir)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 }

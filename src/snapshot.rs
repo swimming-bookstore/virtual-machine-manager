@@ -49,7 +49,7 @@ pub struct LiveMachineState {
 
 /// Canonical JSON description of a virtual machine shared by MCP (`mcp.rs`) and `ControlServer`.
 pub fn describe_machine(
-    _support: &Path,
+    support: &Path,
     m: &MachineEntry,
     live: Option<&LiveMachineState>,
 ) -> serde_json::Value {
@@ -101,6 +101,9 @@ pub fn describe_machine(
         }
         obj["backup"] = b;
     }
+    if let Some(mem) = read_vm_memory_summary(support, disk_path) {
+        obj["memory"] = mem;
+    }
     if state == "running" {
         let ip = live
             .and_then(|l| l.ip.clone())
@@ -117,6 +120,86 @@ pub fn describe_machine(
         obj["error"] = serde_json::json!(err);
     }
     obj
+}
+
+fn vm_memory_skills(memory_dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(memory_dir.join("skills")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".md").map(str::to_string)
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn read_trimmed_capped(path: &Path, max_chars: usize) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Summary attached to `describe_machine` when a VM has maintenance memory files or a per-VM override.
+pub fn read_vm_memory_summary(support: &Path, disk_path: &Path) -> Option<serde_json::Value> {
+    let vm_dir = disk_path.parent()?;
+    let memory_dir = vm_dir.join("memory");
+    let has_memory = !read_trimmed_capped(&memory_dir.join("MEMORY.md"), 16).is_empty();
+    let has_soul = !read_trimmed_capped(&memory_dir.join("SOUL.md"), 16).is_empty();
+    let skills = vm_memory_skills(&memory_dir);
+    let overridden = crate::plugin::has_machine_override(disk_path, "vmm-memory");
+    if !has_memory && !has_soul && skills.is_empty() && !overridden {
+        return None;
+    }
+    let enabled = crate::plugin::is_enabled_or_default(support, disk_path, "vmm-memory");
+    Some(serde_json::json!({
+        "enabled": enabled,
+        "hasMemory": has_memory,
+        "hasSoul": has_soul,
+        "skills": skills,
+    }))
+}
+
+/// Compact maintenance memory snapshot auto-injected once per VM session by `McpServer`.
+pub fn read_vm_memory_bootstrap(support: &Path, disk_path: &Path) -> Option<serde_json::Value> {
+    if !crate::plugin::is_enabled_or_default(support, disk_path, "vmm-memory") {
+        return None;
+    }
+    let memory_dir = disk_path.parent()?.join("memory");
+    let soul = read_trimmed_capped(&memory_dir.join("SOUL.md"), 4_096);
+    let memory = read_trimmed_capped(&memory_dir.join("MEMORY.md"), 4_096);
+    let skills = vm_memory_skills(&memory_dir);
+    if soul.is_empty() && memory.is_empty() && skills.is_empty() {
+        return None;
+    }
+    let mut out = serde_json::json!({
+        "note": "Per-VM maintenance memory loaded automatically for this session (use virtual_machine_memory to read skills/logs or record updates).",
+    });
+    if !soul.is_empty() {
+        out["soul"] = serde_json::json!(soul);
+    }
+    if !memory.is_empty() {
+        out["memory"] = serde_json::json!(memory);
+    }
+    if !skills.is_empty() {
+        out["skills"] = serde_json::json!(skills);
+    }
+    Some(out)
 }
 
 /// Apply offline CPU, memory, disk size, and VirtioFS share updates and refresh `cidata.img`.
@@ -178,9 +261,15 @@ pub fn clone_machine_from(
     name: Option<&str>,
     from: Option<&str>,
 ) -> Result<Saved> {
+    let mut from_meta: Option<(String, String, PathBuf)> = None;
     let src = match from.map(str::trim).filter(|s| !s.is_empty()) {
         Some(query) => {
             let entry = resolve_machine(support, query)?;
+            from_meta = Some((
+                entry.key.clone(),
+                entry.name.clone(),
+                PathBuf::from(&entry.disk),
+            ));
             Path::new(&entry.disk)
                 .parent()
                 .ok_or_else(|| anyhow!("source virtual machine has no directory"))?
@@ -223,6 +312,7 @@ pub fn clone_machine_from(
             NVRAM,
             crate::hardware::FILE,
             crate::share::FILE,
+            crate::plugin::MACHINE_FILE,
             crate::backup::PASSPHRASE_FILE,
             crate::backup::SNAPSHOTS_CACHE_FILE,
         ],
@@ -240,6 +330,20 @@ pub fn clone_machine_from(
         let _ = fs::remove_dir_all(&stage);
         return Err(err);
     }
+    let (from_key, from_name, src_disk) = match from_meta {
+        Some((k, n, d)) => (Some(k), Some(n), Some(d)),
+        None => (None, None, None),
+    };
+    crate::plugin::notify_for_machine(
+        support,
+        src_disk.as_deref(),
+        &crate::plugin::LifecycleEvent::Clone {
+            from_key,
+            from_name,
+            to_key: key,
+            to_name: name,
+        },
+    );
     Ok(saved(&dest))
 }
 
@@ -270,6 +374,11 @@ pub fn rename_machine(support: &Path, disk: &Path, name: &str) -> Result<Saved> 
     let name = folder_name(name)?;
     let machines = support.join("machines");
     let src = machine_dir(support, disk)?;
+    let from_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
     let dest = machines.join(&name);
     if src == dest {
         return Ok(saved(&src));
@@ -284,20 +393,42 @@ pub fn rename_machine(support: &Path, disk: &Path, name: &str) -> Result<Saved> 
             dest.display()
         )
     })?;
+    let key = ensure_machine_key(&dest);
     if !pause::is_paused(&dest.join(DISK)) {
         let _ = ssh::ensure_for_support(support);
-        let key = ensure_machine_key(&dest);
         let instance_id = seed_instance_id(support, &dest, &key, &name);
         let _ = crate::seed::write(support, &dest, &instance_id, &name);
     }
+    crate::plugin::notify_for_machine(
+        support,
+        Some(&dest.join(DISK)),
+        &crate::plugin::LifecycleEvent::Rename {
+            key,
+            from_name,
+            to_name: name,
+        },
+    );
     Ok(saved(&dest))
 }
 
 /// Delete a clone. The folder under machines/ goes away. The snapshot is not a clone.
 pub fn delete_machine(support: &Path, disk: &Path) -> Result<Saved> {
     let src = machine_dir(support, disk)?;
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string();
+    let src_disk = src.join(DISK);
+    let key = machine_key_for_disk(&src_disk).unwrap_or_else(|| name.clone());
+    let enabled_plugins = crate::plugin::enabled_ids_for_machine(support, &src_disk);
     let saved = saved(&src);
     fs::remove_dir_all(&src).map_err(|err| anyhow!("cannot delete {}: {err}", src.display()))?;
+    crate::plugin::notify_selected(
+        support,
+        &enabled_plugins,
+        &crate::plugin::LifecycleEvent::Delete { key, name },
+    );
     Ok(saved)
 }
 

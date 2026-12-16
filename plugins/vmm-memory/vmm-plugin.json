@@ -1,0 +1,9 @@
+{
+  "id": "vmm-memory",
+  "name": "Memory",
+  "version": "0.1.0",
+  "description": "Per-VM maintenance memory via MCP",
+  "binary": "vmm-memory",
+  "mcp": true,
+  "events": ["clone"]
+}

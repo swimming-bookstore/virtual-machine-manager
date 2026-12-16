@@ -1609,8 +1609,10 @@ func testSidePanelStateAndSharedShellSlot() throws {
     let detailTabs = lib.sideTabs(for: disk)
     let windowTabs = lib.windowSideTabsSlot(for: "machine-key-1", disk: disk)
     try check(detailTabs === windowTabs.session, "Dedicated machine window shares the same MachineSideTabs")
-    try checkEqual(MachineSideTool.allCases, [.shell, .backups, .updates, .settings], "Inspector has exactly four fixed tools in segment order")
-    try checkEqual(MachineSideTool.allCases.map(\.shortcutDigit), ["1", "2", "3", "4"], "Tools map to ⌘1–⌘4")
+    try checkEqual(MachineSideTool.visibleCases(memoryEnabled: false), [.shell, .backups, .updates, .settings], "Inspector shows four core tools when Memory plugin is disabled")
+    try checkEqual(MachineSideTool.visibleCases(memoryEnabled: false).map(\.shortcutDigit), ["1", "2", "3", "4"], "Core tools map to ⌥⌘1–⌥⌘4")
+    try checkEqual(MachineSideTool.visibleCases(memoryEnabled: true), [.shell, .backups, .updates, .memory, .settings], "Inspector includes Memory tool when enabled for VM")
+    try checkEqual(MachineSideTool.visibleCases(memoryEnabled: true).map(\.shortcutDigit), ["1", "2", "3", "5", "4"], "Memory maps to ⌥⌘5 while keeping Settings on ⌥⌘4")
     try checkEqual(detailTabs.selectedTool, .shell, "New machine defaults the right panel to Terminal")
     try check(detailTabs.shellSessions.isEmpty, "Opening a new machine does not auto-create a shell session")
 

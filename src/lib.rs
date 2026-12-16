@@ -15,6 +15,7 @@ pub mod hardware;
 pub mod mcp;
 pub mod offline_fs;
 pub mod pause;
+pub mod plugin;
 pub mod preseed;
 pub mod remote;
 pub mod seed;
@@ -816,6 +817,16 @@ pub enum Action {
         disk: Option<PathBuf>,
         prepare: bool,
     },
+    Plugins {
+        dir: Option<PathBuf>,
+        op: String,
+        disk: Option<PathBuf>,
+        id: Option<String>,
+        enabled: Option<bool>,
+        path: Option<PathBuf>,
+        args: Vec<String>,
+        stdin: Option<String>,
+    },
 }
 
 fn ok_json(event: Event) -> (i32, String) {
@@ -1111,6 +1122,40 @@ pub fn exec_action(action: Action) -> (i32, String) {
                 event.machines = Some(snapshot::list_machines(&support));
             }
             ok_json(event)
+        }
+        Action::Plugins {
+            dir,
+            op,
+            disk,
+            id,
+            enabled,
+            path,
+            args,
+            stdin,
+        } => {
+            let support = dir
+                .or_else(|| {
+                    disk.as_deref()
+                        .filter(|d| !d.as_os_str().is_empty())
+                        .and_then(ssh::support_dir_for_disk)
+                })
+                .unwrap_or_else(support_dir);
+            match plugin::handle_ui_op(
+                &support,
+                &op,
+                disk.as_deref(),
+                id.as_deref(),
+                enabled,
+                path.as_deref(),
+                &args,
+                stdin.as_deref(),
+            ) {
+                Ok(val) => (
+                    0,
+                    serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string()),
+                ),
+                Err(err) => err_json(err),
+            }
         }
     }
 }
