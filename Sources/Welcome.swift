@@ -17,6 +17,8 @@ extension Notification.Name {
     static let vmmSelectNextTab = Notification.Name("VMMSelectNextTab")
     static let vmmSelectPreviousTab = Notification.Name("VMMSelectPreviousTab")
     static let vmmSelectTabIndex = Notification.Name("VMMSelectTabIndex")
+    /// Broadcast when global or per-VM plugin enablement or installation changes.
+    static let vmmPluginsChanged = Notification.Name("VMMPluginsChanged")
 }
 
 struct Machine: Identifiable, Hashable {

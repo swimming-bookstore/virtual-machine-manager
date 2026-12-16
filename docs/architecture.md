@@ -33,7 +33,8 @@ flowchart LR
 | Directory / File | Responsibility |
 | :--- | :--- |
 | [`Sources/`](../Sources/) | Native macOS SwiftUI/AppKit application (`Welcome`, `QuickStart`, `Install`, `Guest`, `SidePanel`, `Shell`, `Backups`, `Updates`, `ControlServer`) and Objective-C FFI header (`Bridge.h`). |
-| [`src/`](../src/) | Rust engine handling OpenPGP verification (`verify.rs`), preseed/cloud-init (`preseed.rs`, `seed.rs`), APFS snapshots (`snapshot.rs`), SSH & terminal emulation (`ssh.rs`, `shell.rs`, `vt.rs`), Borg backups (`backup.rs`), AT-SPI2 GUI automation (`gui.rs`), VirtIO console (`console.rs`), and the MCP stdio server (`mcp.rs`). |
+| [`src/`](../src/) | Rust engine handling OpenPGP verification (`verify.rs`), preseed/cloud-init (`preseed.rs`, `seed.rs`), APFS snapshots (`snapshot.rs`), SSH & terminal emulation (`ssh.rs`, `shell.rs`, `vt.rs`), Borg backups (`backup.rs`), AT-SPI2 GUI automation (`gui.rs`), VirtIO console (`console.rs`), plugin hosting (`plugin.rs`), and the MCP stdio server (`mcp.rs`). |
+| [`plugins/`](../plugins/) | Official bundled plugins (starting with `plugins/vmm-memory/`, a native Rust per-VM maintenance memory engine storing `MEMORY.md`, `SOUL.md`, `skills/*.md`, `daily/*.md`, and SQLite FTS5 beside `disk.img` at `machines/<VM>/memory/`). |
 | [`build-macos.sh`](../build-macos.sh) | Builds the release Rust staticlib + worker binary, compiles Swift with `-warnings-as-errors`, generates `AppIcon.icns`, and signs `virtual-machine-manager.app` with virtualization entitlements. |
 | [`tests/`](../tests/) | Swift integration suite (`app_test.swift`), isolated UI visual snapshot tests (`ui_snapshots.swift` + `__Snapshots__/`), and Rust end-to-end tests (`e2e.rs`). |
 | [`docs/ui-spec.md`](ui-spec.md) | Authoritative Apple HIG & Liquid Glass UI specification and storyboard. |

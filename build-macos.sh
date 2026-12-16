@@ -45,13 +45,14 @@ if [ -d Resources/AppIcon.icon ] && xcrun --find actool >/dev/null 2>&1; then
 fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 WORKER=""
+MEM_PLUGIN_BIN=""
 STATICLIB=""
 if command -v cargo >/dev/null 2>&1; then
   NEED_CARGO=0
-  if [ ! -x target/release/virtual-machine-worker ] || [ ! -f target/release/libvirtual_machine_worker.a ]; then
+  if [ ! -x target/release/virtual-machine-worker ] || [ ! -x target/release/vmm-memory ] || [ ! -f target/release/libvirtual_machine_worker.a ]; then
     NEED_CARGO=1
   else
-    for src in Cargo.toml Cargo.lock debian.cfg src/*.rs; do
+    for src in Cargo.toml Cargo.lock debian.cfg src/*.rs plugins/*/src/*.rs; do
       if [ -f "$src" ] && [ "$src" -nt target/release/libvirtual_machine_worker.a ]; then
         NEED_CARGO=1
         break
@@ -67,6 +68,9 @@ for profile in release debug; do
     STATICLIB="target/$profile/libvirtual_machine_worker.a"
     if [ -x "target/$profile/virtual-machine-worker" ]; then
       WORKER="target/$profile/virtual-machine-worker"
+    fi
+    if [ -x "target/$profile/vmm-memory" ]; then
+      MEM_PLUGIN_BIN="target/$profile/vmm-memory"
     fi
     break
   fi
@@ -94,6 +98,25 @@ if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then
   chmod +x "$APP/Contents/MacOS/virtual-machine-worker"
 else
   echo "No virtual-machine-worker binary. Quick start cannot download until: cargo build --release" >&2
+fi
+if [ -n "$MEM_PLUGIN_BIN" ] && [ -x "$MEM_PLUGIN_BIN" ]; then
+  cp "$MEM_PLUGIN_BIN" "$APP/Contents/MacOS/vmm-memory"
+  chmod +x "$APP/Contents/MacOS/vmm-memory"
+fi
+if [ -d plugins ]; then
+  mkdir -p "$APP/Contents/Resources/plugins"
+  for pdir in plugins/*; do
+    if [ -d "$pdir" ] && [ -f "$pdir/vmm-plugin.json" ]; then
+      pname="$(basename "$pdir")"
+      mkdir -p "$APP/Contents/Resources/plugins/$pname"
+      for item in "$pdir"/* "$pdir"/.[!.]*; do
+        [ -e "$item" ] || continue
+        iname="$(basename "$item")"
+        [ "$iname" = "src" ] && continue
+        cp -R "$item" "$APP/Contents/Resources/plugins/$pname/$iname"
+      done
+    fi
+  done
 fi
 codesign --force --deep --sign - --entitlements virtual-machine-manager.entitlements "$APP"
 echo "Built $APP. Open it with: open $APP"

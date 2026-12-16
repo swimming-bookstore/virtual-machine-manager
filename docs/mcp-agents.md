@@ -37,12 +37,12 @@ Before an agent creates its first VM, check `virtual_machine_list`:
 ## 3. Tool Reference (`virtual_machine_*`)
 
 ### Lifecycle & Cloning
-- **`virtual_machine_list`** — Returns `snapshotReady` and all registered VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`).
+- **`virtual_machine_list`** — Returns `snapshotReady` and all registered VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`, and per-VM `memory` status when present).
 - **`virtual_machine_create`** — Creates a VM in ~10ms from the golden Debian snapshot, or forks an existing stopped/paused VM via `cloneFrom`. Supports `cpu`, `memoryGB`, `diskGB` (auto-expands LVM root on boot), and `start: true`.
 - **`virtual_machine_control`** — Lifecycle and hardware management: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU, RAM, disk size, VirtioFS shares while stopped), and `delete`.
 
 ### Execution, Files & Networking
-- **`virtual_machine_exec`** — Executes non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true` returning a `pid`).
+- **`virtual_machine_exec`** — Executes non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true` returning a `pid`). Automatically attaches `"vmMemory"` (`SOUL.md`, `MEMORY.md`, `skills`) on the first command of a session if maintenance memory is enabled and not yet bootstrapped.
 - **`virtual_machine_process`** — Manages background commands started via `virtual_machine_exec`: check `status`, tail `logs`, or `kill` by `pid`.
 - **`virtual_machine_files`** — Transfers data cleanly between macOS and Debian (`read`, `write`, `upload`, `download`).
 - **`virtual_machine_port_forward`** — Manages `127.0.0.1:<hostPort>` TCP tunnels to guest services (`open`, `list`, `close`).
@@ -58,3 +58,21 @@ Instead of fragile pixel-coordinate guessing, `virtual_machine_gui` exposes Linu
 
 ### Encrypted App Backups (`virtual_machine_backup`)
 - **`virtual_machine_backup`** — `configure`, `create`, `restore`, `list`, `delete`, or `validate` SQLite-safe **Borg + borgmatic** archives inside the VM. See [`docs/backups.md`](backups.md) for best practices.
+
+
+---
+
+## 4. Plugin Architecture & Official `vmm-memory` Plugin
+
+Virtual Machine Manager includes a lightweight plugin host (`src/plugin.rs`) that discovers bundled plugins (`Contents/Resources/plugins/*` or `<repo>/plugins/*`) and user plugins (`<VMM_DIR>/plugins/*`). Each plugin declares a `vmm-plugin.json` manifest and an executable binary that can:
+
+1. Expose standard **MCP tools over stdio** (`<binary> mcp`), aggregated automatically by `virtual-machine-worker mcp`.
+2. Subscribe to **VM lifecycle events** (`clone`, `rename`, `delete`) via `<binary> vmm-event` on stdin.
+3. Be managed globally or per-VM (`--vm <name>`) via `virtual-machine-worker plugin <list|enable|disable|install|uninstall|run>`.
+
+### Official Plugin: Per-VM Maintenance Memory (`plugins/vmm-memory`)
+Bundled out of the box, **`vmm-memory`** adds **`virtual_machine_memory`** so any connected MCP agent remembers how each virtual machine is set up and maintained:
+
+- **Stored with the VM (`machines/<VM>/memory/`):** Human-editable `MEMORY.md` (~4 KB budget), `SOUL.md` (maintenance rules), `skills/*.md` (verified upgrade/maintenance runbooks), and `daily/YYYY-MM-DD.md` change logs indexed locally with SQLite WAL + FTS5 BM25 (`memory.sqlite`).
+- **Automatic MCP discovery & session bootstrap:** `virtual_machine_list` surfaces each VM's `memory` summary, and `virtual_machine_exec` auto-injects `SOUL.md` + `MEMORY.md` once on first interaction if the agent did not call `virtual_machine_memory(action: "bootstrap")` first.
+- **Per-VM toggle & fork sync:** Toggle per VM in **Inspector ▸ Memory (`⌥⌘5`)**; forking a VM checkpoints SQLite WAL and copies `memory/` into the clone. See [`plugins/vmm-memory/README.md`](../plugins/vmm-memory/README.md).

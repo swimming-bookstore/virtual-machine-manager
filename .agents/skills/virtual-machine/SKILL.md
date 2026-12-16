@@ -18,7 +18,7 @@ Virtual Machine Manager runs OpenPGP-verified **Debian 13 (Trixie)** virtual mac
 
 ## Tool Overview
 
-- `virtual_machine_list`: Check `snapshotReady` and inspect VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`).
+- `virtual_machine_list`: Check `snapshotReady` and inspect VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`, and per-VM `memory` status).
 - `virtual_machine_create`: Clone a VM in ~10ms from the golden Debian snapshot (or fork an existing stopped/paused VM via `cloneFrom`), optionally booting quietly in the background (`start: true`).
 - `virtual_machine_control`: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk/shares while stopped), or `delete`.
 - `virtual_machine_exec`: Run non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true`).
@@ -28,6 +28,7 @@ Virtual Machine Manager runs OpenPGP-verified **Debian 13 (Trixie)** virtual mac
 - `virtual_machine_port_forward`: `open`, `list`, or `close` `127.0.0.1:<hostPort>` tunnels to a guest port.
 - `virtual_machine_backup`: `configure`, `create`, `restore`, `list`, `delete`, or `validate` encrypted **Borg + borgmatic** backups (`repokey`) stored inside the Linux VM (`/var/backups/vmm/borg` or a custom guest `destination`).
 - `virtual_machine_gui`: Browser-tool-style semantic GUI control for **any** website or Linux desktop app inside the VM: `snapshot` (live PNG screenshot + AT-SPI2 interactive elements + open windows), `click_element` (find any button/link/input by `name`/`role`, auto-scroll it into view via AT-SPI2, and click), `wait_for` (wait for a window `title`, element `name`, or finished `download: true` in `~/Downloads`), plus `elements`, `screenshot`, `click`, `double_click`, `move`, `scroll`, `type`, `key`, `windows`, `focus`, `close`, and `open_url`. Always prefer `snapshot` → `click_element` → `wait_for` over hardcoded pixel coordinates or blind sleeps.
+- `virtual_machine_memory` *(via bundled official `vmm-memory` plugin)*: Per-VM maintenance memory stored beside `disk.img` at `machines/<VM>/memory/` (`MEMORY.md`, `SOUL.md`, `skills/*.md`, `daily/YYYY-MM-DD.md`, and SQLite WAL + FTS5 BM25 search; actions: `bootstrap`, `search`, `get`, `write`, `log`, `forget`, `consolidate`, `list`). Before modifying an existing VM with `memory.enabled: true`, call `bootstrap` (or read auto-attached `vmMemory` on first `virtual_machine_exec`), and record installed apps, paths, backup setup, or fixes with `write` / `log`. Forking a VM via `cloneFrom` automatically forks its `memory/` directory.
 
 ---
 

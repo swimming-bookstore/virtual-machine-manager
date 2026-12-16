@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use virtual_machine_worker::{
-    emit, ev, exec_action, mcp, run_download, shell, support_dir, Action, Order,
+    emit, ev, exec_action, mcp, plugin, run_download, shell, support_dir, Action, Order,
 };
 
 #[derive(Parser)]
@@ -131,6 +131,44 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
+    /// Discover, manage, and invoke Virtual Machine Manager plugins.
+    Plugin {
+        #[arg(long, value_name = "PATH", global = true)]
+        dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: PluginCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// List discovered bundled and user plugins as JSON (globally or for `--vm`).
+    List {
+        #[arg(long, value_name = "VM")]
+        vm: Option<String>,
+    },
+    /// Enable a discovered plugin (globally or for `--vm`).
+    Enable {
+        id: String,
+        #[arg(long, value_name = "VM")]
+        vm: Option<String>,
+    },
+    /// Disable a discovered plugin (globally or for `--vm`).
+    Disable {
+        id: String,
+        #[arg(long, value_name = "VM")]
+        vm: Option<String>,
+    },
+    /// Install a plugin directory into `<VMM_DIR>/plugins/`.
+    Install { path: PathBuf },
+    /// Uninstall a user-installed plugin from `<VMM_DIR>/plugins/`.
+    Uninstall { id: String },
+    /// Run a plugin's binary with `VMM_DIR`, `VMM_PLUGIN_DATA`, and `VMM_PLUGIN_ROOT`.
+    Run {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 fn die(err: anyhow::Error, step: Option<&str>) -> ! {
@@ -199,6 +237,67 @@ fn main() {
                 let _ = writeln!(io::stderr().lock(), "{err}");
                 std::process::exit(1);
             }
+        }
+        Command::Plugin { dir, action } => {
+            let support = dir.unwrap_or_else(support_dir);
+            if let Err(err) = run_plugin_cmd(&support, action) {
+                let _ = writeln!(io::stderr().lock(), "error: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn resolve_vm_disk(support: &std::path::Path, vm: Option<&str>) -> anyhow::Result<Option<PathBuf>> {
+    match vm.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(q) => {
+            let entry = virtual_machine_worker::snapshot::resolve_machine(support, q)?;
+            Ok(Some(PathBuf::from(entry.disk)))
+        }
+        None => Ok(None),
+    }
+}
+
+fn run_plugin_cmd(support: &std::path::Path, action: PluginCommand) -> anyhow::Result<()> {
+    match action {
+        PluginCommand::List { vm } => {
+            let disk = resolve_vm_disk(support, vm.as_deref())?;
+            let list = plugin::discover_for(support, disk.as_deref());
+            println!("{}", serde_json::to_string_pretty(&list)?);
+            Ok(())
+        }
+        PluginCommand::Enable { id, vm } => {
+            let info = match resolve_vm_disk(support, vm.as_deref())? {
+                Some(disk) => plugin::set_machine_enabled(support, &disk, &id, true)?,
+                None => plugin::set_enabled(support, &id, true)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        PluginCommand::Disable { id, vm } => {
+            let info = match resolve_vm_disk(support, vm.as_deref())? {
+                Some(disk) => plugin::set_machine_enabled(support, &disk, &id, false)?,
+                None => plugin::set_enabled(support, &id, false)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        PluginCommand::Install { path } => {
+            let info = plugin::install(support, &path)?;
+            println!("{}", serde_json::to_string_pretty(&info)?);
+            Ok(())
+        }
+        PluginCommand::Uninstall { id } => {
+            plugin::uninstall(support, &id)?;
+            println!(r#"{{"uninstalled": "{id}"}}"#);
+            Ok(())
+        }
+        PluginCommand::Run { id, args } => {
+            let code = plugin::run_cli(support, &id, &args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
     }
 }

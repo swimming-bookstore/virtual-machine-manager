@@ -277,6 +277,25 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                     apply_live,
                     ip,
                 },
+                FfiRequest::Plugins {
+                    dir,
+                    op,
+                    disk,
+                    id,
+                    enabled,
+                    path,
+                    args,
+                    stdin,
+                } => Action::Plugins {
+                    dir: dir.map(PathBuf::from),
+                    op,
+                    disk: disk.filter(|s| !s.is_empty()).map(PathBuf::from),
+                    id,
+                    enabled,
+                    path: path.filter(|s| !s.is_empty()).map(PathBuf::from),
+                    args,
+                    stdin,
+                },
             };
             exec_action(action)
         }
@@ -1460,6 +1479,17 @@ enum FfiRequest {
         #[serde(default, rename = "applyLive")]
         apply_live: bool,
         ip: Option<String>,
+    },
+    Plugins {
+        dir: Option<String>,
+        op: String,
+        disk: Option<String>,
+        id: Option<String>,
+        enabled: Option<bool>,
+        path: Option<String>,
+        #[serde(default)]
+        args: Vec<String>,
+        stdin: Option<String>,
     },
 }
 

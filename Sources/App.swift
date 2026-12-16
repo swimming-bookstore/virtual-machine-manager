@@ -118,7 +118,10 @@ struct VirtualMachinesApp: App {
                         NotificationCenter.default.post(name: .vmmSelectInspectorTool, object: tool.rawValue)
                     }
                     .keyboardShortcut(KeyEquivalent(tool.shortcutDigit), modifiers: [.command, .option])
-                    .disabled(library.selected == nil)
+                    .disabled(
+                        library.selected == nil
+                            || (tool == .memory && !VMMPluginsBridge.isMemoryInstalledGlobally())
+                    )
                 }
                 Divider()
             }
@@ -175,5 +178,8 @@ struct VirtualMachinesApp: App {
         }
         .windowResizability(.automatic)
         .defaultSize(width: Guest.scanoutSize.width, height: Guest.scanoutSize.height)
+        Settings {
+            PluginsSettingsView()
+        }
     }
 }

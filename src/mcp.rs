@@ -3,7 +3,7 @@
 //! `VZVirtualMachine` lifecycle operations, auto-launching the `.app` in background when needed,
 //! and executes SSH commands, file transfers, and port forwards directly in Rust.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -17,6 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::plugin::PluginHost;
 use crate::remote::{self, TunnelManager};
 use crate::{
     backup, base64_encode, console, gui, json_opt_str as opt_str, json_opt_u32 as opt_u32,
@@ -43,6 +44,8 @@ enum Framing {
 pub struct McpServer {
     support: PathBuf,
     tunnels: TunnelManager,
+    plugins: PluginHost,
+    bootstrapped_vms: BTreeSet<String>,
 }
 
 impl McpServer {
@@ -50,6 +53,8 @@ impl McpServer {
         Self {
             support,
             tunnels: TunnelManager::default(),
+            plugins: PluginHost::default(),
+            bootstrapped_vms: BTreeSet::new(),
         }
     }
 
@@ -85,7 +90,15 @@ impl McpServer {
                 ))
             }
             "ping" => Some(ok_rpc(id, json!({}))),
-            "tools/list" => Some(ok_rpc(id, json!({ "tools": tool_definitions() }))),
+            "tools/list" => {
+                let mut tools = tool_definitions();
+                let reserved: BTreeSet<String> = tools
+                    .iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                tools.extend(self.plugins.list_tools(&self.support, &reserved));
+                Some(ok_rpc(id, json!({ "tools": tools })))
+            }
             "tools/call" => {
                 let Some(name) = params.get("name").and_then(Value::as_str) else {
                     return Some(err_rpc(id, -32602, "Missing tool name"));
@@ -121,6 +134,23 @@ impl McpServer {
                 }));
             }
             return Ok(content);
+        }
+        let reserved = builtin_tool_names();
+        if !reserved.contains(name) {
+            if let Some(plugin_res) = self.plugins.call_tool(&self.support, &reserved, name, args) {
+                if plugin_res.is_ok()
+                    && name == "virtual_machine_memory"
+                    && opt_str(args, "action")
+                        .is_some_and(|a| a.eq_ignore_ascii_case("bootstrap"))
+                {
+                    if let Some(vm) = opt_str(args, "vm") {
+                        if let Ok(entry) = snapshot::resolve_machine(&self.support, &vm) {
+                            self.bootstrapped_vms.insert(entry.key);
+                        }
+                    }
+                }
+                return plugin_res;
+            }
         }
         let val = self.call_tool(name, args)?;
         let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
@@ -354,7 +384,9 @@ impl McpServer {
             timeout_ms,
             background,
         )?;
-        Ok(serde_json::to_value(out)?)
+        let mut val = serde_json::to_value(out)?;
+        self.auto_attach_vm_memory(&entry, &mut val);
+        Ok(val)
     }
 
     fn tool_console(&mut self, args: &Value) -> Result<Value> {
@@ -376,7 +408,8 @@ impl McpServer {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let entry = if input.as_deref().is_some_and(|s| !s.is_empty()) {
+        let has_input = input.as_deref().is_some_and(|s| !s.is_empty());
+        let entry = if has_input {
             self.ensure_running_disk(&vm)?
         } else {
             snapshot::resolve_machine(&self.support, &vm)?
@@ -390,7 +423,21 @@ impl McpServer {
             max_bytes,
             strip_ansi,
         )?;
-        Ok(serde_json::to_value(out)?)
+        let mut val = serde_json::to_value(out)?;
+        if has_input {
+            self.auto_attach_vm_memory(&entry, &mut val);
+        }
+        Ok(val)
+    }
+
+    fn auto_attach_vm_memory(&mut self, entry: &snapshot::MachineEntry, payload: &mut Value) {
+        if !self.bootstrapped_vms.insert(entry.key.clone()) {
+            return;
+        }
+        if let Some(mem) = snapshot::read_vm_memory_bootstrap(&self.support, Path::new(&entry.disk))
+        {
+            payload["vmMemory"] = mem;
+        }
     }
 
     fn tool_process(&mut self, args: &Value) -> Result<Value> {
@@ -1029,6 +1076,13 @@ pub fn run(dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+fn builtin_tool_names() -> BTreeSet<String> {
+    tool_definitions()
+        .into_iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str).map(str::to_string))
+        .collect()
+}
+
 fn tool_definitions() -> Vec<Value> {
     let share_schema = json!({
         "type": "array",
@@ -1047,7 +1101,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "virtual_machine_list",
-            "description": "List Debian golden snapshot readiness and all virtual machines with state, IP address, CPU, memory, disk size, and shared folders.",
+            "description": "List Debian golden snapshot readiness and all virtual machines with state, IP address, CPU, memory, disk size, shared folders, backups, and per-VM maintenance memory status. When a VM has enabled maintenance memory, call virtual_machine_memory (action: 'bootstrap') before modifying it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1094,7 +1148,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_exec",
-            "description": "Execute a shell command inside a running Debian virtual machine over SSH (passwordless sudo is available for the 'debian' user).",
+            "description": "Execute a shell command inside a running Debian virtual machine over SSH (passwordless sudo is available for the 'debian' user). On the first command of a session, automatically includes the VM's maintenance memory (SOUL.md / MEMORY.md) if enabled and not yet bootstrapped via virtual_machine_memory.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1406,6 +1460,77 @@ mod tests {
         assert!(payload["output"].as_str().unwrap().contains("Linux\ndebian@y4se:~$ "));
         let _keep_open = bg.join().unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mcp_lists_and_auto_injects_vm_maintenance_memory_once_per_session() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vmm-mcp-mem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vm_dir = dir.join("machines/My Debian Anki");
+        fs::create_dir_all(vm_dir.join("memory/skills"))?;
+        let disk = vm_dir.join("disk.img");
+        fs::write(&disk, b"disk")?;
+        fs::write(vm_dir.join("id"), "k-anki\n")?;
+        fs::write(
+            vm_dir.join("memory/SOUL.md"),
+            "- Always run Borg backup before upgrading packages.\n",
+        )?;
+        fs::write(
+            vm_dir.join("memory/MEMORY.md"),
+            "- Official Anki arm64 installed at /usr/local/share/anki.\n",
+        )?;
+        fs::write(
+            vm_dir.join("memory/skills/upgrade-anki.md"),
+            "1. virtual_machine_backup create\n2. sudo ./install.sh\n",
+        )?;
+        snapshot::prepare_boot(&disk);
+
+        let mut server = McpServer::new(dir.clone());
+        let listed = server.call_tool("virtual_machine_list", &json!({}))?;
+        let m = &listed["machines"][0];
+        assert_eq!(m["memory"]["enabled"], true);
+        assert_eq!(m["memory"]["hasMemory"], true);
+        assert_eq!(m["memory"]["hasSoul"], true);
+        assert_eq!(m["memory"]["skills"], json!(["upgrade-anki"]));
+
+        let (in_fd, out_fd) = console::open_attachment_fds(&disk).expect("serial fds");
+        // SAFETY: `in_fd` and `out_fd` were freshly opened by `open_attachment_fds`.
+        let mut guest_rx: fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(in_fd) };
+        let mut guest_tx: fs::File = unsafe { std::os::fd::FromRawFd::from_raw_fd(out_fd) };
+        let bg = thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            for _ in 0..2 {
+                let _ = std::io::Read::read(&mut guest_rx, &mut buf).unwrap();
+                guest_tx.write_all(b"ok\r\n$ ").unwrap();
+                guest_tx.flush().unwrap();
+            }
+            (guest_rx, guest_tx)
+        });
+
+        let first = server.call_tool(
+            "virtual_machine_console",
+            &json!({ "vm": "My Debian Anki", "input": "echo 1\n", "until": "$ ", "waitMs": 2000 }),
+        )?;
+        assert!(first["vmMemory"]["soul"]
+            .as_str()
+            .unwrap()
+            .contains("Borg backup"));
+        assert!(first["vmMemory"]["memory"]
+            .as_str()
+            .unwrap()
+            .contains("/usr/local/share/anki"));
+        assert_eq!(first["vmMemory"]["skills"], json!(["upgrade-anki"]));
+
+        // Second interaction in the same MCP session does not repeat `vmMemory`.
+        let second = server.call_tool(
+            "virtual_machine_console",
+            &json!({ "vm": "My Debian Anki", "input": "echo 2\n", "until": "$ ", "waitMs": 2000 }),
+        )?;
+        assert!(second.get("vmMemory").is_none());
+
+        let _keep_open = bg.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

@@ -88,10 +88,12 @@ flowchart TD
 
     Detail -->|Stop| StopAlert["Alert: Stop “name”?"]
 
-    Inspector --> Terminal["⌘1 Terminal<br/>(Sources/Shell.swift)"]
-    Inspector --> Backups["⌘2 Backups<br/>(Sources/Backups.swift)"]
-    Inspector --> Updates["⌘3 Updates<br/>(Sources/Updates.swift)"]
-    Inspector --> Settings["⌘4 Settings<br/>(Sources/Install.swift)"]
+    Inspector --> Terminal["⌥⌘1 Terminal<br/>(Sources/Shell.swift)"]
+    Inspector --> Backups["⌥⌘2 Backups<br/>(Sources/Backups.swift)"]
+    Inspector --> Updates["⌥⌘3 Updates<br/>(Sources/Updates.swift)"]
+    Inspector --> Memory["⌥⌘5 Memory<br/>(Sources/SidePanel.swift)"]
+    Inspector --> Settings["⌥⌘4 Settings<br/>(Sources/Install.swift)"]
+    BrowserWin --> AppPlugins["⌘, Plugins Window<br/>(Sources/SidePanel.swift)"]
 
     Backups -->|Restore| RestoreAlert["Alert: Restore Backup?"]
     Backups -->|Delete| DeleteBackupAlert["Alert: Delete Backup?"]
@@ -135,6 +137,7 @@ Removed in this redesign:
   - **Floating Liquid Glass command row** (`40pt` uniform height, centered above the content):
     - Liquid Glass `Search` capsule (live **fuzzy subsequence matching** with accent-highlighted matched characters, `↑`/`↓` selection, `↩` to open or create when no match, `Esc` to clear).
     - Liquid Glass 2-segment icon toggle switching between **Grid** (default, `maxWidth: 820pt`) and **List** (`maxWidth: 640pt`), remembered via `@AppStorage`.
+    - Circular Liquid Glass `Plugins` (`puzzlepiece.extension`, `⌘,`) button opening the Plugins settings window.
     - `.glassProminent` `+ New` capsule button (changes to `+ Create` while typing).
   - **Unified alphabetical order (no `Active` / `Stopped` sections):** machines stay in a stable position when started or paused.
   - **Grid view (default):** 3-column responsive grid of quiet sculpted cards (`18pt` outer radius, soft fill + `0.5pt` top specular hairline, no glass-on-glass):
@@ -197,7 +200,7 @@ Removed in this redesign:
 
 ### 3.5 Inspector Shell (`MachineSidePanel` in `Sources/SidePanel.swift`)
 - **Toolbar:**
-  - One **divider-free icon-only Liquid Glass pill bar** (no `|` separators between icons), in fixed order: Terminal (`terminal`, ⌥⌘1), Backups (`archivebox`, ⌥⌘2), Updates (`arrow.triangle.2.circlepath`, ⌥⌘3), Settings (`gearshape`, ⌥⌘4).
+  - One **divider-free icon-only Liquid Glass pill bar** (no `|` separators between icons), in fixed order: Terminal (`terminal`, ⌥⌘1), Backups (`archivebox`, ⌥⌘2), Updates (`arrow.triangle.2.circlepath`, ⌥⌘3), optional Memory (`brain`, ⌥⌘5 — visible while `vmm-memory` is enabled globally), and Settings (`gearshape`, ⌥⌘4).
   - The active tool sits on a gliding Liquid Glass capsule lens (`VMMGlassTabRailBackground` + `vmmGlassTabSurface`). Each icon has a `.help` tooltip with name and shortcut, e.g. `Terminal  ⌥⌘1`.
   - Per-tool actions sit between the segmented control and the trailing `Hide Inspector` glass circle (`sidebar.trailing`, ⌥⌘I).
 - **Rules:**
@@ -281,6 +284,13 @@ Single scrollable page, with no secondary view or back button. Order, top to bot
   2. **Memory:** `memorychip` icon + `Memory` + `"\(memory) GB"`; `VMMGlassSlider(1...maxMemory)` with no ticks; bounds `1 GB` and `"\(maxMemory) GB"`.
   3. **Storage:** `internaldrive` icon + `Storage` + a concentric translucent Liquid Glass `TextField` (62pt, right-aligned, `.monospacedDigit()`) + `GB`; `VMMGlassSlider(trackRange: 0...diskUpper, allowedRange: diskLower...diskUpper)` with subtle locked floor indicator; proportional bounds via `StorageScaleLayout` (`"\(diskLower) GB"`, `"\(diskUpper) GB"`).
 - **Below the group:** one small `.glass` `Show in Finder` button, trailing-aligned (reveals the disk image via `NSWorkspace.activateFileViewerSelecting`). This replaces the `Open Disk in Finder` row and its section.
+- **Per-VM `Memory` inspector tab (`MachineMemoryView`, ⌥⌘5, visible while `vmm-memory` is enabled globally):**
+  - When toggled off for the VM: `VMMHeroStatusCard` (`Memory Off` + `Agents won’t read or save maintenance notes for this VM`) with a `.glassProminent` `Turn On` button.
+  - When enabled for the VM (two quiet cards):
+    1. `VMMHeroStatusCard` (`Memory` + `Helps AI agents maintain this virtual machine`) with trailing `Show in Finder` (`.glass`, revealing `machines/<VM>/memory/`) and per-VM `.switch` `Toggle`.
+    2. File section (`Stored with this virtual machine and cloned automatically on fork.`) using exact standard tabs (`MEMORY.md`, `SOUL.md`, `skills/` with `+` inline composer and `trash` delete confirmation `.alert`, and read-only `daily/`), concentric `10pt` monospaced `TextEditor` with starter `# VM Maintenance Notes` / `# Maintenance Rules` placeholders, and `Revert` / `Save` buttons when modified.
+- **App-wide `Plugins` settings window (`PluginsSettingsView`, `Virtual Machine Manager ▸ Settings…`, `⌘,`):**
+  - Single quiet `Plugins` section (`Toggle per virtual machine in Inspector ▸ Memory (⌥⌘5).`) with header `+` (`NSOpenPanel` `Choose`), plugin name/version/description, `Show in Finder`, user-plugin `Uninstall` `.alert`, and global `.switch` `Toggle`.
 - **State matrix:**
   - **VM running, paused or transitioning:** sliders and the Storage `TextField` are disabled. There is **no** extra caption.
   - **Storage `TextField` commit** (`onSubmit` / blur):
