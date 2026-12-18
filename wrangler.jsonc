@@ -1,0 +1,13 @@
+{
+  // Cloudflare Workers Static Assets configuration for https://vmm.whs.hk
+  "name": "virtual-machine-manager",
+  "compatibility_date": "2026-01-01",
+  "build": {
+    "command": "bash scripts/build-site.sh"
+  },
+  "assets": {
+    "directory": "./_site",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "404-page"
+  }
+}
