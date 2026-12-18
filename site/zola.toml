@@ -1,0 +1,30 @@
+# Zola configuration for https://vmm.whs.hk
+base_url = "https://vmm.whs.hk"
+title = "Virtual Machine Manager"
+description = "Clone isolated, OpenPGP-verified Debian 13 Linux desktop VMs in ~10ms on macOS Virtualization.framework — with semantic AT-SPI2 GUI control, persistent VM memory, and encrypted Borg backups over MCP."
+compile_sass = false
+build_search_index = true
+generate_feeds = false
+
+[search]
+index_format = "fuse_json"
+include_title = true
+include_description = true
+include_content = true
+
+[markdown]
+render_emoji = true
+external_links_target_blank = true
+external_links_no_follow = false
+external_links_no_referrer = true
+smart_punctuation = false
+
+[markdown.highlighting]
+style = "class"
+light_theme = "github-light"
+dark_theme = "github-dark"
+
+[extra]
+github_repo = "https://github.com/swimming-bookstore/virtual-machine-manager"
+github_edit_base = "https://github.com/swimming-bookstore/virtual-machine-manager/blob/master/site/content/"
+domain = "vmm.whs.hk"

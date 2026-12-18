@@ -1,0 +1,872 @@
+{% extends "base.html" %}
+
+{% block content %}
+<main>
+  <!-- Hero Section -->
+  <section class="hero">
+    <div class="wrap">
+      <div class="hero-head">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>Native SwiftUI + Rust on Apple <code>Virtualization.framework</code> &middot; Built-in MCP Server</span>
+        </div>
+
+        <h1>Give AI agents a <span class="grad">real Linux desktop</span> on your Mac.</h1>
+
+        <p class="hero-sub">
+          Clone OpenPGP-verified <strong>Debian 13</strong> desktop VMs in <code>~10ms</code> via APFS copy-on-write.
+          Let Claude Code, Cursor, Codex, and Antigravity install apps, run untrusted code, and control any GUI via <code>AT-SPI2</code>.
+        </p>
+
+        <!-- Primary Conversion Row: Download + Read Docs + Star on GitHub -->
+        <div class="cta-row">
+          <a class="btn btn-primary" id="downloadBtn" href="{{ config.extra.github_repo }}/releases/latest">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M18.71 19.5c-.83 1.24-1.71 2.45-3.05 2.47-1.34.03-1.77-.79-3.29-.79-1.53 0-2 .77-3.27.82-1.31.05-2.3-1.32-3.14-2.53C4.25 17 2.94 12.45 4.7 9.39c.87-1.52 2.43-2.48 4.12-2.51 1.28-.02 2.5.87 3.29.87.78 0 2.26-1.07 3.81-.91.65.03 2.47.26 3.64 1.98-.09.06-2.17 1.28-2.15 3.81.03 3.02 2.65 4.03 2.68 4.04-.03.07-.42 1.44-1.38 2.83M15.96 6.33c.64-.78 1.08-1.86.96-2.94-.93.04-2.06.62-2.72 1.4-.58.68-1.1 1.78-.96 2.84 1.04.08 2.08-.52 2.72-1.3Z"/></svg>
+            <span id="downloadLabel">Download for macOS</span>
+          </a>
+          <a class="btn btn-secondary" href="/docs/">
+            <span>Read the Docs</span>
+          </a>
+          <a class="btn btn-ghost" href="{{ config.extra.github_repo }}" target="_blank" rel="noopener">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+            <span>Star on GitHub</span>
+          </a>
+        </div>
+
+        <div class="cta-meta">
+          macOS 14 Sonoma &rarr; macOS 26 Tahoe &middot;
+          <a href="{{ config.extra.github_repo }}/releases" target="_blank" rel="noopener">Apple Silicon &amp; Intel (.dmg)</a> &middot;
+          100% Free &amp; MIT Open Source
+        </div>
+
+        <!-- Terminal One-Liner Switcher -->
+        <div class="install-card">
+          <div class="install-tabs">
+            <div class="tab-group" role="tablist" aria-label="Install method">
+              <button class="itab active" type="button" data-cmd="curl -fsSL https://vmm.whs.hk/install.sh | bash" data-hint="Installs .app + worker">Quick Install</button>
+              <!-- Uncomment once swimming-bookstore/homebrew-tap is published:
+              <button class="itab" type="button" data-cmd="brew install --cask swimming-bookstore/tap/virtual-machine-manager" data-hint="Homebrew Cask">Homebrew</button>
+              -->
+              <button class="itab" type="button" data-cmd="claude mcp add virtual-machine-manager -- /Applications/virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker mcp" data-hint="Claude Code MCP">Add to Claude Code</button>
+              <button class="itab" type="button" data-cmd="git clone https://github.com/swimming-bookstore/virtual-machine-manager.git && cd virtual-machine-manager && ./build-macos.sh" data-hint="SwiftUI + Rust">Build from Source</button>
+            </div>
+            <span class="install-hint" id="installHint">Installs .app + worker</span>
+          </div>
+          <div class="install-body">
+            <div class="install-cmd-wrap">
+              <span class="prompt-dollar">$</span>
+              <code class="install-cmd" id="installCmd">curl -fsSL https://vmm.whs.hk/install.sh | bash</code>
+            </div>
+            <button class="copy-btn" id="copyInstallBtn" type="button">
+              <span id="copyInstallText">Copy</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Full-Width Featured Hero Screenshot (3-Pane Native macOS Liquid Glass Workspace) -->
+    <div class="hero-shot-container">
+      <div class="hero-shot-card"
+        data-shot-light="/assets/gallery/01-workspace-overview-light.png"
+        data-shot-dark="/assets/gallery/01-workspace-overview-dark.png"
+        data-shot-title="3-Pane Liquid Glass Workspace"
+        data-shot-shortcut="⌃⌘S · ⌥⌘I"
+        data-shot-desc="State-adaptive Left Sidebar with live 16:10 Running and Paused VM previews, zero-shift 50pt stationary top bar, hardware-accelerated Debian 13 XFCE desktop running Anki, and ~10ms APFS Checkpoints in the Right Inspector."
+        data-shot-doc="/docs/app-guide/"
+        data-shot-doc-label="macOS App & Inspector Guide">
+        <button type="button" class="hero-shot-btn" aria-label="Zoom Virtual Machine Manager 3-pane macOS workspace screenshot">
+          <div class="vmm-shot">
+            <img class="shot-light" src="/assets/gallery/01-workspace-overview-light.png" width="3080" height="1302" alt="Virtual Machine Manager on macOS showing Running and Paused Linux VMs, Debian 13 XFCE running Anki, and APFS Checkpoints">
+            <img class="shot-dark" src="/assets/gallery/01-workspace-overview-dark.png" width="3080" height="1302" alt="Virtual Machine Manager on macOS Dark Mode showing Running and Paused Linux VMs, Debian 13 XFCE running Anki, and APFS Checkpoints">
+          </div>
+          <span class="hero-shot-zoom">Click to zoom &middot; 2x Retina</span>
+        </button>
+        <div class="hero-shot-bar">
+          <div class="hero-shot-callouts">
+            <span class="hcallout"><strong>Left Sidebar</strong> Live 16:10 Running &amp; Paused VMs</span>
+            <span class="hcallout-sep">&middot;</span>
+            <span class="hcallout"><strong>Center</strong> Hardware-Accelerated Debian 13 XFCE</span>
+            <span class="hcallout-sep">&middot;</span>
+            <span class="hcallout"><strong>Right Inspector</strong> 8 Native Tools &amp; Plugins</span>
+          </div>
+          <a class="hero-gallery-link" href="/gallery/">Browse Full Gallery (10 Views) &rarr;</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Engineering Proof Strip -->
+  <div class="wrap metrics">
+    <div class="metrics-grid">
+      <div class="metric">
+        <div class="metric-val num">~10 ms</div>
+        <div class="metric-label">APFS Copy-on-Write Clone</div>
+        <div class="metric-desc">Fork fresh Debian 13 desktops or existing VMs instantaneously with near-zero extra disk usage.</div>
+      </div>
+      <div class="metric">
+        <div class="metric-val">AT-SPI2</div>
+        <div class="metric-label">Semantic GUI Automation</div>
+        <div class="metric-desc">Playwright-like accessibility tree targeting (<code>click_element</code>, <code>wait_for</code>) instead of fragile pixel coordinates.</div>
+      </div>
+      <div class="metric">
+        <div class="metric-val num">0 MB</div>
+        <div class="metric-label">Electron or QEMU Overhead</div>
+        <div class="metric-desc">Pure macOS SwiftUI + static Rust engine directly atop Apple’s hardware-accelerated <code>Virtualization.framework</code>.</div>
+      </div>
+      <div class="metric">
+        <div class="metric-val num">$0 / min</div>
+        <div class="metric-label">100% Local &amp; Private</div>
+        <div class="metric-desc">No cloud sandbox bills, no telemetry, no account required. OpenPGP-verified Debian 13 + encrypted Borg backups.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Homepage Gallery Teaser Strip -->
+  <section class="block" id="gallery-preview">
+    <div class="wrap">
+      <div class="sec-head-row">
+        <div>
+          <div class="sec-eyebrow">100% Native SwiftUI + AppKit</div>
+          <h2 class="sec-title">Inside Virtual Machine Manager.</h2>
+          <p class="sec-sub" style="margin-bottom: 0;">
+            Every screen adapts automatically to macOS Light and Dark mode. Click any preview to zoom, or tour all 10 views in the <a href="/gallery/" class="inline-accent-link">VMM Gallery</a>.
+          </p>
+        </div>
+        <a class="btn btn-secondary" href="/gallery/">Open Full Gallery (10) &rarr;</a>
+      </div>
+
+      <div class="home-gallery-grid">
+        <article class="hg-card"
+          data-shot-light="/assets/gallery/02-ssh-terminal-light.png"
+          data-shot-dark="/assets/gallery/02-ssh-terminal-dark.png"
+          data-shot-title="Built-In Rust VT100 SSH Terminal"
+          data-shot-shortcut="⌥⌘1"
+          data-shot-desc="Zero-configuration interactive SSH shell powered by a custom Rust VT100 / TrueColor terminal emulator right beside the live Debian 13 XFCE desktop."
+          data-shot-doc="/docs/ssh-networking-console/"
+          data-shot-doc-label="SSH, Ports & Console">
+          <button type="button" class="hg-media" aria-label="Zoom Built-In Rust VT100 SSH Terminal">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/02-ssh-terminal-light.png" width="3080" height="1302" loading="lazy" alt="Built-in Rust VT100 SSH Terminal in Light mode">
+              <img class="shot-dark" src="/assets/gallery/02-ssh-terminal-dark.png" width="3080" height="1302" loading="lazy" alt="Built-in Rust VT100 SSH Terminal in Dark mode">
+            </div>
+          </button>
+          <div class="hg-caption">
+            <div class="hg-title-row">
+              <h3>Built-In Rust SSH Terminal</h3>
+              <kbd class="gcard-kbd">⌥⌘1</kbd>
+            </div>
+            <p>Instant zero-config TrueColor VT100 SSH sessions right beside the live guest desktop.</p>
+          </div>
+        </article>
+
+        <article class="hg-card"
+          data-shot-light="/assets/gallery/03-borg-backups-light.png"
+          data-shot-dark="/assets/gallery/03-borg-backups-dark.png"
+          data-shot-title="SQLite-Safe Encrypted Borg Backups"
+          data-shot-shortcut="⌥⌘2"
+          data-shot-desc="One-click repokey-encrypted, zstd-deduplicated Borg + borgmatic snapshots for dedicated per-app Linux VMs like Anki, GnuCash, and Vaultwarden."
+          data-shot-doc="/docs/per-app-vms-backups/"
+          data-shot-doc-label="Per-App VMs & Borg Backups">
+          <button type="button" class="hg-media" aria-label="Zoom SQLite-Safe Encrypted Borg Backups">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/03-borg-backups-light.png" width="3080" height="1302" loading="lazy" alt="Encrypted Borg Backups inspector in Light mode">
+              <img class="shot-dark" src="/assets/gallery/03-borg-backups-dark.png" width="3080" height="1302" loading="lazy" alt="Encrypted Borg Backups inspector in Dark mode">
+            </div>
+          </button>
+          <div class="hg-caption">
+            <div class="hg-title-row">
+              <h3>Encrypted Borg App Backups</h3>
+              <kbd class="gcard-kbd">⌥⌘2</kbd>
+            </div>
+            <p>One-click <code>repokey</code>-encrypted archives with atomic online SQLite WAL checkpointing.</p>
+          </div>
+        </article>
+
+        <article class="hg-card"
+          data-shot-light="/assets/gallery/06-port-forwards-light.png"
+          data-shot-dark="/assets/gallery/06-port-forwards-dark.png"
+          data-shot-title="Auto-Reconnecting Localhost Port Forwards"
+          data-shot-shortcut="⌥⌘5"
+          data-shot-desc="Bind 127.0.0.1:<hostPort> on macOS to any guest TCP port via isolated SSH tunnels that reconnect automatically on boot or resume, with inline editable port chips."
+          data-shot-doc="/docs/ssh-networking-console/"
+          data-shot-doc-label="Port Forwarding Guide">
+          <button type="button" class="hg-media" aria-label="Zoom Auto-Reconnecting Localhost Port Forwards">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/06-port-forwards-light.png" width="3080" height="1302" loading="lazy" alt="Persisted SSH Port Forwards inspector in Light mode">
+              <img class="shot-dark" src="/assets/gallery/06-port-forwards-dark.png" width="3080" height="1302" loading="lazy" alt="Persisted SSH Port Forwards inspector in Dark mode">
+            </div>
+          </button>
+          <div class="hg-caption">
+            <div class="hg-title-row">
+              <h3>Persisted Localhost Port Tunnels</h3>
+              <kbd class="gcard-kbd">⌥⌘5</kbd>
+            </div>
+            <p>Auto-reconnecting <code>127.0.0.1</code> SSH port forwards with live guest port detection.</p>
+          </div>
+        </article>
+
+        <article class="hg-card"
+          data-shot-light="/assets/gallery/08-agent-memory-light.png"
+          data-shot-dark="/assets/gallery/08-agent-memory-dark.png"
+          data-shot-title="Persistent Per-VM Agent Memory (SOUL.md)"
+          data-shot-shortcut="⌥⌘7"
+          data-shot-desc="Human-editable MEMORY.md, SOUL.md, skills/*.md runbooks, and daily logs indexed locally with SQLite WAL + FTS5 BM25 and auto-bootstrapped into MCP coding agents."
+          data-shot-doc="/docs/vm-memory-plugins/"
+          data-shot-doc-label="VM Memory & Plugins">
+          <button type="button" class="hg-media" aria-label="Zoom Persistent Per-VM Agent Memory SOUL.md">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/08-agent-memory-light.png" width="3080" height="1302" loading="lazy" alt="Per-VM SOUL.md agent memory editor in Light mode">
+              <img class="shot-dark" src="/assets/gallery/08-agent-memory-dark.png" width="3080" height="1302" loading="lazy" alt="Per-VM SOUL.md agent memory editor in Dark mode">
+            </div>
+          </button>
+          <div class="hg-caption">
+            <div class="hg-title-row">
+              <h3>Per-VM Agent Memory (<code>SOUL.md</code>)</h3>
+              <kbd class="gcard-kbd">⌥⌘7</kbd>
+            </div>
+            <p>Human-editable Markdown invariants &amp; runbooks auto-injected into MCP coding agents.</p>
+          </div>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive MCP & AT-SPI2 Live Trace Playground -->
+  <section class="block" id="playground">
+    <div class="wrap">
+      <div class="sec-eyebrow">Interactive MCP Live Trace</div>
+      <h2 class="sec-title">See how AI agents control a Linux desktop.</h2>
+      <p class="sec-sub">
+        Click any highlighted button on the Debian 13 desktop—or switch between semantic <code>AT-SPI2</code> GUI control, <code>~10ms</code> APFS VM branching, and per-VM <code>SOUL.md</code> memory—to inspect the live MCP calls.
+      </p>
+
+      <div class="stage-wrap" style="margin-top: 0;">
+        <div class="stage-modes" role="tablist" aria-label="Interactive showcase mode">
+          <button class="smode active" type="button" data-stage="gui">1. Semantic GUI Control (AT-SPI2)</button>
+          <button class="smode" type="button" data-stage="fork">2. ~10ms APFS VM Forking</button>
+          <button class="smode" type="button" data-stage="memory">3. Per-VM Memory (SOUL.md)</button>
+        </div>
+
+        <div class="stage-grid">
+          <div class="window-frame">
+            <div class="window-img-box">
+              <img src="/assets/app-window-anki.png" alt="Debian 13 XFCE desktop running Anki controlled via AT-SPI2 accessibility tree">
+              <div class="atspi-layer" id="atspiLayer">
+                <div class="atspi-node" data-node="Decks" data-role="push button" style="top: 15.3%; left: 35.4%; width: 5.8%; height: 3.4%;" title="Click to inspect AT-SPI2 node">
+                  <span class="atspi-tag">button "Decks"</span>
+                </div>
+                <div class="atspi-node" data-node="Again" data-role="push button" style="top: 94.3%; left: 35.4%; width: 6.4%; height: 4.1%;" title="Click to inspect AT-SPI2 node">
+                  <span class="atspi-tag">button "Again"</span>
+                </div>
+                <div class="atspi-node selected" data-node="Good" data-role="push button" style="top: 94.3%; left: 50.8%; width: 6.4%; height: 4.1%;" title="Click to inspect AT-SPI2 node">
+                  <span class="atspi-tag">button "Good" &bull; clicked</span>
+                </div>
+                <div class="atspi-node" data-node="Easy" data-role="push button" style="top: 94.3%; left: 58.3%; width: 6.4%; height: 4.1%;" title="Click to inspect AT-SPI2 node">
+                  <span class="atspi-tag">button "Easy"</span>
+                </div>
+              </div>
+            </div>
+            <div class="window-caption">
+              <span id="windowCaptionText">Click any highlighted blue button on the Debian desktop to trigger its live MCP <code>AT-SPI2</code> call.</span>
+              <span class="badge-live" id="windowBadge">AT-SPI2 Tree Active</span>
+            </div>
+          </div>
+
+          <div class="trace-panel">
+            <div class="trace-header">
+              <div class="trace-title">
+                <span class="trace-dot"></span>
+                <span>mcp stdio &middot; virtual-machine-worker</span>
+              </div>
+              <button class="replay-btn" id="simulateBtn" type="button">&#9654; Replay Turn</button>
+            </div>
+            <div class="trace-body" id="traceBody"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Core Architecture Cards Linked Directly to Comprehensive Docs -->
+  <section class="block" id="why">
+    <div class="wrap">
+      <div class="sec-eyebrow">Built for Engineers &amp; Autonomous Agents</div>
+      <h2 class="sec-title">Everything an agent needs to use a computer safely.</h2>
+      <p class="sec-sub">
+        Containers share a kernel and lack a real desktop. Heavy emulators eat battery and lack agent tooling.
+        Virtual Machine Manager pairs native macOS virtualization with a purpose-built Rust MCP engine.
+      </p>
+
+      <div class="bento">
+        <a class="card" href="/docs/gui-automation/">
+          <div class="card-icon">&#129302;</div>
+          <h3>Playwright for the Linux Desktop</h3>
+          <p>
+            <code>virtual_machine_gui</code> queries Linux’s <code>AT-SPI2</code> accessibility bus alongside live PNG framebuffers so agents click buttons, menus, and dialogs deterministically.
+          </p>
+          <span class="card-link">GUI Automation Guide &rarr;</span>
+        </a>
+
+        <a class="card" href="/docs/vm-memory-plugins/">
+          <div class="card-icon">&#129504;</div>
+          <h3>Persistent Per-VM Agent Memory</h3>
+          <p>
+            The bundled <code>vmm-memory</code> plugin stores human-editable <code>SOUL.md</code>, <code>MEMORY.md</code>, and verified runbooks with local SQLite FTS5 search—auto-injected on first SSH exec.
+          </p>
+          <span class="card-link">VM Memory &amp; Plugins &rarr;</span>
+        </a>
+
+        <a class="card" href="/docs/mcp-quickstart/">
+          <div class="card-icon">&#9889;</div>
+          <h3>Disposable Branches for Computers</h3>
+          <p>
+            Before an agent runs risky migrations or untrusted packages, call <code>virtual_machine_create</code> with <code>cloneFrom</code> to branch the entire OS in ~10ms on APFS.
+          </p>
+          <span class="card-link">Agent Branching Playbook &rarr;</span>
+        </a>
+
+        <a class="card" href="/docs/per-app-vms-backups/">
+          <div class="card-icon">&#128272;</div>
+          <h3>SQLite-Safe Encrypted Borg Backups</h3>
+          <p>
+            Dedicate one lightweight VM per app (Anki, GnuCash, Vaultwarden, Calibre). Live databases stay safe on native <code>ext4</code>, with <code>repokey</code> encrypted <code>zstd</code> Borg archives.
+          </p>
+          <span class="card-link">Data Safety &amp; Backups &rarr;</span>
+        </a>
+
+        <a class="card" href="/docs/installation/">
+          <div class="card-icon">&#128737;&#65039;</div>
+          <h3>OpenPGP-Verified Debian 13 Image</h3>
+          <p>
+            First-run Quick Start downloads official Debian 13 (Trixie), verifies its cryptographic OpenPGP signature in Rust, provisions XFCE + SSH, and seals a golden snapshot.
+          </p>
+          <span class="card-link">Installation &amp; Verification &rarr;</span>
+        </a>
+
+        <a class="card" href="/docs/ssh-networking-console/">
+          <div class="card-icon">&#128268;</div>
+          <h3>Out-of-Band VirtIO Serial Rescue</h3>
+          <p>
+            Even if an agent breaks <code>sshd</code> or firewall rules inside a sandbox, <code>virtual_machine_console</code> attaches directly over <code>/dev/hvc0</code> without networking.
+          </p>
+          <span class="card-link">SSH, Ports &amp; Console &rarr;</span>
+        </a>
+      </div>
+    </div>
+  </section>
+
+  <!-- Connect Your AI Agent in 15 Seconds -->
+  <section class="block" id="agents">
+    <div class="wrap">
+      <div class="sec-eyebrow">Zero-Dependency Stdio Server</div>
+      <h2 class="sec-title">Connect any MCP agent in 15 seconds.</h2>
+      <p class="sec-sub">
+        No Node.js, Python venv, or Docker daemon required. The compiled Rust MCP server ships inside
+        <code>virtual-machine-manager.app</code>. See the full <a href="/docs/mcp-quickstart/" style="color: var(--accent); text-decoration: underline;">MCP Setup Guide</a>.
+      </p>
+
+      <div class="mcp-box">
+        <div class="mcp-bar">
+          <div class="client-tabs" role="tablist" aria-label="MCP Client">
+            <button class="ctab active" type="button" data-client="claudecode">Claude Code</button>
+            <button class="ctab" type="button" data-client="claudedesktop">Claude Desktop</button>
+            <button class="ctab" type="button" data-client="cursor">Cursor</button>
+            <button class="ctab" type="button" data-client="codex">Codex</button>
+            <button class="ctab" type="button" data-client="antigravity">Antigravity</button>
+          </div>
+          <span class="mcp-path" id="mcpPathLabel">Terminal CLI command</span>
+        </div>
+        <div class="mcp-pre-wrap">
+          <button class="copy-btn mcp-copy" id="copyMcpBtn" type="button">Copy</button>
+          <pre><code id="mcpConfigCode"></code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Interactive 13-Tool MCP Explorer -->
+  <section class="block" id="tools">
+    <div class="wrap">
+      <div class="sec-eyebrow">Code Over Claims</div>
+      <h2 class="sec-title">Explore all 13 built-in MCP tools.</h2>
+      <p class="sec-sub">
+        Inspect real JSON requests and responses, or open the complete <a href="/docs/mcp-tools/" style="color: var(--accent); text-decoration: underline;">13-Tool MCP Reference</a> for every parameter table.
+      </p>
+
+      <div class="explorer">
+        <div class="tool-list" id="toolList" role="tablist" aria-label="MCP Tools"></div>
+        <div class="tool-detail">
+          <div class="tool-desc-bar">
+            <div>
+              <h4 id="toolNameHeading">virtual_machine_gui</h4>
+              <p id="toolDescText"></p>
+            </div>
+            <a href="/docs/mcp-tools/" style="font-size: 13px; font-weight: 600; color: var(--accent); white-space: nowrap;">Full Schema &rarr;</a>
+          </div>
+          <div class="tool-io">
+            <div class="io-pane">
+              <div class="io-label">Agent Tool Call (Request)</div>
+              <pre><code id="toolReqCode"></code></pre>
+            </div>
+            <div class="io-pane">
+              <div class="io-label">Worker Response</div>
+              <pre><code id="toolResCode"></code></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Honest Comparison Table -->
+  <section class="block" id="compare">
+    <div class="wrap">
+      <div class="sec-eyebrow">Technical Trade-Offs</div>
+      <h2 class="sec-title">How it compares.</h2>
+      <p class="sec-sub">
+        Use Docker when you only need headless Linux binaries. Use Virtual Machine Manager when agents or apps need a real isolated Linux desktop, GUI accessibility tree, and instant OS-level forks.
+      </p>
+
+      <div class="table-wrap">
+        <table class="cmp">
+          <thead>
+            <tr>
+              <th>Capability</th>
+              <th class="hi">Virtual Machine Manager</th>
+              <th>Docker / CLI Containers</th>
+              <th>QEMU / Emulators</th>
+              <th>Cloud Agent Sandboxes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Real Linux GUI Desktop (XFCE)</strong></td>
+              <td class="hi"><span class="yes">&#10003;</span> Native framebuffer</td>
+              <td><span class="no">&#10005;</span> Headless / X11 hacks</td>
+              <td><span class="yes">&#10003;</span> Full desktop</td>
+              <td><span class="yes">&#10003;</span> Remote stream</td>
+            </tr>
+            <tr>
+              <td><strong>Built-in MCP &amp; Semantic GUI Control</strong></td>
+              <td class="hi"><span class="yes">&#10003;</span> 13 tools + AT-SPI2</td>
+              <td><span class="no">&#10005;</span> DIY wrappers</td>
+              <td><span class="no">&#10005;</span> None built-in</td>
+              <td><span class="warn">&#9888;</span> Proprietary cloud SDK</td>
+            </tr>
+            <tr>
+              <td><strong>Per-VM Agent Memory (<code>SOUL.md</code>)</strong></td>
+              <td class="hi"><span class="yes">&#10003;</span> Auto-bootstrapped + FTS5</td>
+              <td><span class="no">&#10005;</span> Stateless</td>
+              <td><span class="no">&#10005;</span> None</td>
+              <td><span class="no">&#10005;</span> Ephemeral</td>
+            </tr>
+            <tr>
+              <td><strong>OS-Level Forking / Branching</strong></td>
+              <td class="hi"><span class="yes">&#10003;</span> ~10ms APFS copy-on-write</td>
+              <td><span class="no">&#10005;</span> Image layer rebuilds</td>
+              <td><span class="warn">&#9888;</span> Multi-GB disk copy</td>
+              <td><span class="warn">&#9888;</span> Paid cloud snapshots</td>
+            </tr>
+            <tr>
+              <td><strong>SQLite-Safe Encrypted App Backups</strong></td>
+              <td class="hi"><span class="yes">&#10003;</span> Built-in Borg + borgmatic</td>
+              <td><span class="no">&#10005;</span> Manual bind volumes</td>
+              <td><span class="no">&#10005;</span> Whole-disk images</td>
+              <td><span class="no">&#10005;</span> Ephemeral</td>
+            </tr>
+            <tr>
+              <td><strong>Runtime Cost &amp; Privacy</strong></td>
+              <td class="hi"><span class="yes">&#10003;</span> $0 &middot; 100% local on Mac</td>
+              <td><span class="yes">&#10003;</span> Local</td>
+              <td><span class="yes">&#10003;</span> Local (higher CPU)</td>
+              <td><span class="no">&#10005;</span> Billed per VM-minute</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- Bottom Conversion Banner -->
+  <section class="block">
+    <div class="wrap">
+      <div class="bottom-cta">
+        <h2>Ready to give your agents their own Mac-hosted Linux computer?</h2>
+        <p>Install in one command, run Quick Start once to OpenPGP-verify Debian 13, and clone full desktops in ~10ms.</p>
+        <div class="cta-row" style="margin-bottom: 0;">
+          <a class="btn btn-primary" id="bottomDownloadBtn" href="{{ config.extra.github_repo }}/releases/latest">
+            <span id="bottomDownloadLabel">Download for macOS</span>
+          </a>
+          <a class="btn btn-secondary" href="/docs/">
+            Explore Full Documentation &rarr;
+          </a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+{% endblock content %}
+
+{% block scripts %}
+<script>
+  (function () {
+    // 1. Client-side Mac Architecture Detection + Latest GitHub Release Resolution
+    var isIntelMac = false;
+    try {
+      var ua = navigator.userAgent || '';
+      if (ua.indexOf('Macintosh') !== -1) {
+        var canvas = document.createElement('canvas');
+        var gl = canvas.getContext('webgl');
+        var dbg = gl && gl.getExtension('WEBGL_debug_renderer_info');
+        var renderer = (dbg && gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) || '';
+        if (renderer.indexOf('Intel') !== -1) isIntelMac = true;
+      }
+    } catch (e) {}
+
+    var archSlug = isIntelMac ? 'x86_64' : 'arm64';
+    var archHuman = isIntelMac ? 'Intel' : 'Apple Silicon';
+    document.getElementById('downloadLabel').textContent = 'Download for macOS (' + archHuman + ')';
+    document.getElementById('bottomDownloadLabel').textContent = 'Download for macOS (' + archHuman + ')';
+
+    fetch('https://api.github.com/repos/swimming-bookstore/virtual-machine-manager/releases/latest')
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (rel) {
+        if (!rel || !Array.isArray(rel.assets)) return;
+        var dmg = rel.assets.find(function (a) {
+          return a.name.indexOf(archSlug + '.dmg') !== -1 && a.name.indexOf('.sha256') === -1;
+        });
+        if (dmg && dmg.browser_download_url) {
+          document.getElementById('downloadBtn').href = dmg.browser_download_url;
+          document.getElementById('bottomDownloadBtn').href = dmg.browser_download_url;
+        }
+      }).catch(function () {});
+
+    function copyText(text, btn, labelEl) {
+      navigator.clipboard.writeText(text).then(function () {
+        var target = labelEl || btn;
+        var prev = target.textContent;
+        btn.classList.add('copied');
+        target.textContent = 'Copied \u2713';
+        setTimeout(function () {
+          btn.classList.remove('copied');
+          target.textContent = prev;
+        }, 1600);
+      });
+    }
+
+    // 2. Hero Install Tabs
+    var installCmdEl = document.getElementById('installCmd');
+    var installHintEl = document.getElementById('installHint');
+    document.querySelectorAll('.itab').forEach(function (tab) {
+      tab.addEventListener('click', function () {
+        document.querySelectorAll('.itab').forEach(function (t) { t.classList.remove('active'); });
+        tab.classList.add('active');
+        installCmdEl.textContent = tab.getAttribute('data-cmd');
+        installHintEl.textContent = tab.getAttribute('data-hint');
+      });
+    });
+    document.getElementById('copyInstallBtn').addEventListener('click', function () {
+      copyText(installCmdEl.textContent, this, document.getElementById('copyInstallText'));
+    });
+
+    // 3. Interactive Hero Stage
+    var traceBody = document.getElementById('traceBody');
+    var atspiLayer = document.getElementById('atspiLayer');
+    var windowCaptionText = document.getElementById('windowCaptionText');
+    var windowBadge = document.getElementById('windowBadge');
+
+    function renderGuiSteps(selectedName) {
+      var name = selectedName || 'Good';
+      return [
+        {
+          tool: 'virtual_machine_gui (snapshot)',
+          ms: '18 ms',
+          code: '{\n  "window": "User 1 - Anki",\n  "elements": [\n    { "role": "push button", "name": "Decks" },\n    { "role": "push button", "name": "Again" },\n    { "role": "push button", "name": "' + name + '" },\n    { "role": "push button", "name": "Easy" }\n  ]\n}'
+        },
+        {
+          tool: 'virtual_machine_gui (click_element)',
+          ms: '11 ms',
+          highlight: true,
+          code: '{\n  "vm": "My Debian Anki",\n  "action": "click_element",\n  "role": "push button",\n  "name": "' + name + '"\n}'
+        },
+        {
+          tool: 'virtual_machine_gui (wait_for)',
+          ms: '6 ms \u2713',
+          code: '{\n  "status": "matched",\n  "matched": { "window": "User 1 - Anki" },\n  "note": "Zero fragile (x,y) pixel guessing"\n}'
+        }
+      ];
+    }
+
+    var stages = {
+      gui: {
+        badge: 'AT-SPI2 Tree Active',
+        caption: 'Click any highlighted purple button on the Debian desktop to trigger its live MCP <code>AT-SPI2</code> call.',
+        showOverlay: true,
+        steps: renderGuiSteps('Good')
+      },
+      fork: {
+        badge: 'APFS CoW Clone · 9.4 ms',
+        caption: 'Branch an existing configured desktop VM in ~10ms before letting an agent run untrusted code.',
+        showOverlay: false,
+        steps: [
+          {
+            tool: 'virtual_machine_create (cloneFrom)',
+            ms: '9.4 ms',
+            highlight: true,
+            code: '{\n  "name": "anki-upgrade-test",\n  "cloneFrom": "My Debian Anki",\n  "cpu": 4,\n  "memoryGB": 4,\n  "start": true\n}'
+          },
+          {
+            tool: 'virtual_machine_exec',
+            ms: '412 ms',
+            code: '{\n  "vm": "anki-upgrade-test",\n  "command": "sudo apt-get update && pytest tests/",\n  "exitCode": 0\n}'
+          },
+          {
+            tool: 'APFS Storage Delta',
+            ms: '0 MB duplicated',
+            code: 'Base disk blocks shared via APFS copy-on-write.\nBorg backup history & VM memory copied cleanly.'
+          }
+        ]
+      },
+      memory: {
+        badge: 'vmm-memory · SQLite FTS5',
+        caption: 'Each VM carries its own human-editable <code>SOUL.md</code>, <code>MEMORY.md</code>, and runbooks across sessions.',
+        showOverlay: false,
+        steps: [
+          {
+            tool: 'virtual_machine_exec (auto-bootstrap)',
+            ms: '3.1 ms',
+            highlight: true,
+            code: '// Auto-attached on first session command:\n"vmMemory": {\n  "SOUL.md": "Keep Anki SQLite DB on native ext4; run borg backup before upgrades.",\n  "MEMORY.md": "Anki 24.11 installed in /opt/anki; Japanese deck synced daily.",\n  "skills": ["skills/upgrade-anki.md"]\n}'
+          },
+          {
+            tool: 'virtual_machine_memory (search)',
+            ms: '1.8 ms',
+            code: '{\n  "vm": "My Debian Anki",\n  "action": "search",\n  "query": "sqlite wal backup",\n  "hits": ["daily/2026-12-14.md (BM25: 4.82)"]\n}'
+          }
+        ]
+      }
+    };
+
+    function drawTrace(steps) {
+      traceBody.innerHTML = steps.map(function (s) {
+        return '<div class="t-step' + (s.highlight ? ' highlight' : '') + '">' +
+          '<div class="t-head"><span class="t-tool">' + s.tool + '</span><span class="t-ms">' + s.ms + '</span></div>' +
+          '<pre class="t-code">' + s.code.replace(/</g, '&lt;') + '</pre>' +
+        '</div>';
+      }).join('');
+    }
+
+    function setStage(key) {
+      var st = stages[key];
+      document.querySelectorAll('.smode').forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute('data-stage') === key);
+      });
+      atspiLayer.classList.toggle('hidden', !st.showOverlay);
+      windowBadge.textContent = st.badge;
+      windowCaptionText.innerHTML = st.caption;
+      drawTrace(st.steps);
+    }
+
+    document.querySelectorAll('.smode').forEach(function (btn) {
+      btn.addEventListener('click', function () { setStage(btn.getAttribute('data-stage')); });
+    });
+
+    document.querySelectorAll('.atspi-node').forEach(function (node) {
+      node.addEventListener('click', function () {
+        document.querySelectorAll('.atspi-node').forEach(function (n) {
+          n.classList.remove('selected');
+          var nm = n.getAttribute('data-node');
+          n.querySelector('.atspi-tag').textContent = 'button "' + nm + '"';
+        });
+        node.classList.add('selected');
+        var targetName = node.getAttribute('data-node');
+        node.querySelector('.atspi-tag').textContent = 'button "' + targetName + '" \u2022 clicked';
+        stages.gui.steps = renderGuiSteps(targetName);
+        drawTrace(stages.gui.steps);
+      });
+    });
+
+    document.getElementById('simulateBtn').addEventListener('click', function () {
+      var cards = traceBody.querySelectorAll('.t-step');
+      cards.forEach(function (c) { c.classList.remove('highlight'); });
+      cards.forEach(function (c, idx) {
+        setTimeout(function () {
+          cards.forEach(function (other) { other.classList.remove('highlight'); });
+          c.classList.add('highlight');
+        }, idx * 420);
+      });
+    });
+    setStage('gui');
+
+    // 4. MCP Client Config Switcher
+    var binPath = '/Applications/virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker';
+    var stdJson = JSON.stringify({
+      mcpServers: {
+        'virtual-machine-manager': {
+          command: binPath,
+          args: ['mcp']
+        }
+      }
+    }, null, 2);
+
+    var clientConfigs = {
+      claudecode: {
+        path: 'Run once in your terminal',
+        code: 'claude mcp add virtual-machine-manager -- \\\n  ' + binPath + ' mcp'
+      },
+      claudedesktop: {
+        path: '~/Library/Application Support/Claude/claude_desktop_config.json',
+        code: stdJson
+      },
+      cursor: {
+        path: '~/.cursor/mcp.json (or project .cursor/mcp.json)',
+        code: stdJson
+      },
+      codex: {
+        path: '~/.codex/config.toml',
+        code: '[mcp_servers.virtual-machine-manager]\ncommand = "' + binPath + '"\nargs = ["mcp"]'
+      },
+      antigravity: {
+        path: '~/.gemini/antigravity/mcp_config.json',
+        code: stdJson
+      }
+    };
+
+    var mcpCodeEl = document.getElementById('mcpConfigCode');
+    var mcpPathEl = document.getElementById('mcpPathLabel');
+    function selectClient(key) {
+      document.querySelectorAll('.ctab').forEach(function (b) {
+        b.classList.toggle('active', b.getAttribute('data-client') === key);
+      });
+      mcpPathEl.textContent = clientConfigs[key].path;
+      mcpCodeEl.textContent = clientConfigs[key].code;
+    }
+    document.querySelectorAll('.ctab').forEach(function (btn) {
+      btn.addEventListener('click', function () { selectClient(btn.getAttribute('data-client')); });
+    });
+    document.getElementById('copyMcpBtn').addEventListener('click', function () {
+      copyText(mcpCodeEl.textContent, this);
+    });
+    selectClient('claudecode');
+
+    // 5. Interactive 14-Tool MCP Explorer
+    var tools = [
+      {
+        name: 'virtual_machine_gui',
+        tag: 'AT-SPI2',
+        desc: 'Semantic Linux desktop & browser automation over AT-SPI2 + live framebuffer screenshots (snapshot, click_element, wait_for, type, key, open_url).',
+        req: '{\n  "vm": "My Debian Anki",\n  "action": "click_element",\n  "name": "Good",\n  "role": "push button"\n}',
+        res: '{\n  "clicked": true,\n  "element": {\n    "name": "Good",\n    "role": "push button",\n    "bounds": [518, 692, 66, 30]\n  }\n}'
+      },
+      {
+        name: 'virtual_machine_create',
+        tag: '~10ms CoW',
+        desc: 'Clone a fresh OpenPGP-verified Debian 13 desktop VM from the golden snapshot, or fork an existing stopped/paused VM via cloneFrom.',
+        req: '{\n  "name": "research-sandbox",\n  "cpu": 4,\n  "memoryGB": 4,\n  "diskGB": 32,\n  "start": true\n}',
+        res: '{\n  "name": "research-sandbox",\n  "state": "running",\n  "ip": "192.168.64.4",\n  "clonedInMs": 9.8\n}'
+      },
+      {
+        name: 'virtual_machine_share',
+        tag: 'Live VirtioFS',
+        desc: 'Hot-share, toggle, or unmount macOS folders inside a running VM in 0 ms without restarting (backed by VZMultipleDirectoryShare).',
+        req: '{\n  "vm": "research-sandbox",\n  "action": "add",\n  "hostPath": "/Users/you/site",\n  "guestPath": "/mnt/site",\n  "readOnly": true\n}',
+        res: '{\n  "enabled": true,\n  "liveSynced": true,\n  "sharedFolders": [\n    { "guestPath": "/mnt/site", "readOnly": true, "enabled": true }\n  ]\n}'
+      },
+      {
+        name: 'virtual_machine_checkpoint',
+        tag: 'APFS Rollback',
+        desc: 'Take ~10ms zero-copy APFS full-VM checkpoints (disk.img, nvram, configs, and paused RAM state) and roll back in milliseconds.',
+        req: '{\n  "vm": "research-sandbox",\n  "action": "create",\n  "label": "Before apt dist-upgrade"\n}',
+        res: '{\n  "created": {\n    "id": "cp-1765892401-9f31a2c0",\n    "name": "Before apt dist-upgrade",\n    "paused": true\n  }\n}'
+      },
+      {
+        name: 'virtual_machine_port_forward',
+        tag: 'Auto-Tunnel',
+        desc: 'Manage persisted (ports.json, auto-reconnects on boot/resume) or ephemeral (persist: false) 127.0.0.1:<hostPort> -> <guestPort> SSH tunnels.',
+        req: '{\n  "vm": "research-sandbox",\n  "action": "add",\n  "guestPort": 1111,\n  "label": "Zola preview"\n}',
+        res: '{\n  "hostPort": 1111,\n  "guestPort": 1111,\n  "url": "http://127.0.0.1:1111",\n  "persisted": true,\n  "liveSynced": true\n}'
+      },
+      {
+        name: 'virtual_machine_memory',
+        tag: 'Plugin',
+        desc: 'Per-VM persistent maintenance memory (SOUL.md, MEMORY.md, verified skills/*.md, and daily logs) indexed locally with SQLite WAL + FTS5 BM25.',
+        req: '{\n  "vm": "My Debian Anki",\n  "action": "bootstrap"\n}',
+        res: '{\n  "enabled": true,\n  "soul": "Keep live SQLite on ext4...",\n  "memory": "Anki 24.11 + Japanese audio...",\n  "skills": ["upgrade-anki.md"]\n}'
+      },
+      {
+        name: 'virtual_machine_exec',
+        tag: 'SSH',
+        desc: 'Execute non-interactive commands inside Debian with cwd, env, stdin, timeoutMs, or background: true returning a managed guest PID.',
+        req: '{\n  "vm": "research-sandbox",\n  "command": "uname -sr && python3 --version",\n  "cwd": "/home/debian"\n}',
+        res: '{\n  "exitCode": 0,\n  "stdout": "Linux 6.12.6-arm64\\nPython 3.13.1\\n",\n  "stderr": ""\n}'
+      },
+      {
+        name: 'virtual_machine_backup',
+        tag: 'Borg',
+        desc: 'Configure, create, restore, validate, and prune SQLite-safe encrypted Borg + borgmatic archives stored inside guest ext4.',
+        req: '{\n  "vm": "My Debian Anki",\n  "action": "create"\n}',
+        res: '{\n  "archive": "anki-2026-12-16T18:55:02",\n  "encryption": "repokey-blake2",\n  "sqliteCheckpointed": true,\n  "dedupSizeMB": 4.2\n}'
+      },
+      {
+        name: 'virtual_machine_files',
+        tag: 'Guest ext4',
+        desc: 'Write, batch-write, surgically edit, read, or list source files on guest ext4, or explicitly upload/download files between macOS and Debian.',
+        req: '{\n  "vm": "research-sandbox",\n  "action": "upload",\n  "hostPath": "./patch.diff",\n  "guestPath": "/home/debian/patch.diff"\n}',
+        res: '{\n  "ok": true,\n  "bytesTransferred": 14820\n}'
+      },
+      {
+        name: 'virtual_machine_process',
+        tag: 'PID',
+        desc: 'Inspect live status, tail stdout/stderr logs, or kill background processes started with virtual_machine_exec.',
+        req: '{\n  "vm": "research-sandbox",\n  "action": "logs",\n  "pid": 1842,\n  "tailLines": 20\n}',
+        res: '{\n  "pid": 1842,\n  "running": true,\n  "output": "VITE v6.0 ready in 142 ms"\n}'
+      },
+      {
+        name: 'virtual_machine_control',
+        tag: 'Lifecycle',
+        desc: 'Start, pause, resume, stop, rename, protect/unprotect against deletion, delete, or reconfigure CPU, RAM, and disk size.',
+        req: '{\n  "vm": "My Debian Anki",\n  "action": "pause"\n}',
+        res: '{\n  "vm": "My Debian Anki",\n  "state": "paused",\n  "cpuUsage": "0.0%"\n}'
+      },
+      {
+        name: 'virtual_machine_console',
+        tag: 'VirtIO',
+        desc: 'Out-of-band /dev/hvc0 VirtIO serial console for early kernel boot diagnostics and zero-network SSH recovery.',
+        req: '{\n  "vm": "research-sandbox",\n  "until": "login:"\n}',
+        res: '{\n  "device": "/dev/hvc0",\n  "output": "Debian GNU/Linux 13 (trixie) hvc0\\nlogin: "\n}'
+      },
+      {
+        name: 'virtual_machine_list',
+        tag: 'Discovery',
+        desc: 'Check golden Debian 13 snapshot readiness and list all VMs with IP, hardware resources, backup state, and memory summary.',
+        req: '{}',
+        res: '{\n  "snapshotReady": true,\n  "machines": [\n    { "name": "My Debian Anki", "state": "running", "ip": "192.168.64.2" }\n  ]\n}'
+      }
+    ];
+
+    var toolListEl = document.getElementById('toolList');
+    function selectTool(idx) {
+      var t = tools[idx];
+      toolListEl.querySelectorAll('.tool-btn').forEach(function (b, i) {
+        b.classList.toggle('active', i === idx);
+      });
+      document.getElementById('toolNameHeading').textContent = t.name;
+      document.getElementById('toolDescText').textContent = t.desc;
+      document.getElementById('toolReqCode').textContent = t.req;
+      document.getElementById('toolResCode').textContent = t.res;
+    }
+
+    tools.forEach(function (t, i) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tool-btn' + (i === 0 ? ' active' : '');
+      btn.innerHTML = '<span>' + t.name.replace('virtual_machine_', 'vm_') + '</span><span class="tool-pill">' + t.tag + '</span>';
+      btn.title = t.name;
+      btn.addEventListener('click', function () { selectTool(i); });
+      toolListEl.appendChild(btn);
+    });
+    selectTool(0);
+  })();
+</script>
+{% endblock scripts %}

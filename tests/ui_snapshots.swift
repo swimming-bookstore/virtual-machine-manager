@@ -309,6 +309,48 @@ enum UISnapshotTests {
                 )
             }
 
+            try verifySnapshot(
+                name: "side_panel_checkpoints",
+                size: CGSize(width: 340, height: 420),
+                record: record,
+                snapshotDir: snapshotDir,
+                diffDir: diffDir
+            ) {
+                let fakeDisk = tmpDir.appendingPathComponent("snapshot-vm.img").path
+                let tabs = MachineSideTabs(disk: fakeDisk, initialTool: .checkpoints)
+                let slot = SideTabsSlot(tabs)
+                var panelState = MachineSidePanelState()
+                panelState.isPresented = true
+                return MachineSidePanel(
+                    disk: fakeDisk,
+                    running: false,
+                    paused: false,
+                    tabsSlot: slot,
+                    panel: .constant(panelState)
+                )
+            }
+
+            try verifySnapshot(
+                name: "side_panel_ports",
+                size: CGSize(width: 340, height: 420),
+                record: record,
+                snapshotDir: snapshotDir,
+                diffDir: diffDir
+            ) {
+                let fakeDisk = tmpDir.appendingPathComponent("snapshot-vm.img").path
+                let tabs = MachineSideTabs(disk: fakeDisk, initialTool: .ports)
+                let slot = SideTabsSlot(tabs)
+                var panelState = MachineSidePanelState()
+                panelState.isPresented = true
+                return MachineSidePanel(
+                    disk: fakeDisk,
+                    running: false,
+                    paused: false,
+                    tabsSlot: slot,
+                    panel: .constant(panelState)
+                )
+            }
+
             print("UI_SNAPSHOT_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("UI snapshot test failed: \(error)\n".utf8))

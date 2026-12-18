@@ -233,6 +233,7 @@ pub fn execute(disk: &Path, args: &Value) -> Result<GuiOutcome> {
         "screenshot" => return capture_screenshot(disk, save_path, false, args),
         "snapshot" => return capture_screenshot(disk, save_path, true, args),
         "elements" => {
+            ensure_desktop_session(disk)?;
             return Ok(GuiOutcome {
                 data: query_elements(disk, args)?,
                 png_bytes: None,
@@ -244,7 +245,10 @@ pub fn execute(disk: &Path, args: &Value) -> Result<GuiOutcome> {
                 png_bytes: None,
             })
         }
-        "click_element" => click_element(disk, args)?,
+        "click_element" => {
+            ensure_desktop_session(disk)?;
+            click_element(disk, args)?
+        }
         "wait_for" => wait_for_condition(disk, args)?,
         "click" => {
             let (x, y) = req_coords(args)?;
@@ -376,12 +380,28 @@ pub fn execute(disk: &Path, args: &Value) -> Result<GuiOutcome> {
                 .map(str::trim)
                 .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                 .ok_or_else(|| anyhow!("'url' (http:// or https://) is required for open_url"))?;
+            ensure_desktop_session(disk)?;
             let cmd = format!(
                 "nohup env DISPLAY=:0 XAUTHORITY=/home/debian/.Xauthority GNOME_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1 firefox-esr {} >/dev/null 2>&1 </dev/null &",
                 shell_quote(url)
             );
             run_checked(disk, &cmd, 15_000)?;
-            json!({ "action": "open_url", "url": url })
+            let has_wait = args
+                .get("title")
+                .or_else(|| args.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if has_wait {
+                let mut waited = wait_for_condition(disk, args)?;
+                if let Some(obj) = waited.as_object_mut() {
+                    obj.insert("action".into(), json!("open_url"));
+                    obj.insert("url".into(), json!(url));
+                }
+                waited
+            } else {
+                json!({ "action": "open_url", "url": url })
+            }
         }
         other => bail!(
             "unknown gui action '{other}' (expected snapshot, screenshot, elements, click_element, wait_for, click, double_click, move, scroll, type, key, windows, focus, close, or open_url)"
@@ -401,6 +421,37 @@ fn x11_run(inner: &str) -> String {
     format!(
         "if pgrep -u debian -x xfce4-session >/dev/null 2>&1; then env DISPLAY=:0 XAUTHORITY=/home/debian/.Xauthority DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus {inner}; else sudo env DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 {inner}; fi"
     )
+}
+
+/// Ensures the `debian` user has an active XFCE X11 session (`/home/debian/.Xauthority`) before
+/// launching desktop apps (`open_url`) or querying user-session AT-SPI2 trees. Freshly cloned
+/// headless VMs boot to the LightDM greeter first; configuring LightDM autologin transitions
+/// cleanly into XFCE without requiring manual credential typing.
+fn ensure_desktop_session(disk: &Path) -> Result<()> {
+    let check = remote::exec_command(
+        disk,
+        "pgrep -u debian -x xfce4-session >/dev/null 2>&1 && test -r /home/debian/.Xauthority",
+        None,
+        None,
+        None,
+        Some(8_000),
+        false,
+    )?;
+    if check.exit_code == 0 {
+        return Ok(());
+    }
+    let boot_xfce = "sudo mkdir -p /etc/lightdm/lightdm.conf.d && \
+        printf '[Seat:*]\\nautologin-user=debian\\nautologin-user-timeout=0\\n' | sudo tee /etc/lightdm/lightdm.conf.d/50-vmm-autologin.conf >/dev/null && \
+        sudo systemctl restart lightdm && \
+        i=0; while [ $i -lt 30 ]; do \
+            if pgrep -u debian -x xfce4-session >/dev/null 2>&1 && test -r /home/debian/.Xauthority; then exit 0; fi; \
+            sleep 0.4; i=$((i+1)); \
+        done; exit 1";
+    let res = remote::exec_command(disk, boot_xfce, None, None, None, Some(25_000), false)?;
+    if res.exit_code != 0 {
+        bail!("timed out waiting for XFCE desktop session to start via LightDM autologin");
+    }
+    Ok(())
 }
 
 fn ensure_gui_tools(disk: &Path) -> Result<()> {
@@ -661,10 +712,21 @@ fn capture_screenshot(
     if let Some(dest) = save_path {
         data["savedTo"] = json!(dest);
     }
+    let return_image = should_return_image(args);
+    if !return_image {
+        data["imageReturned"] = json!(false);
+    }
     Ok(GuiOutcome {
         data,
-        png_bytes: Some(bytes),
+        png_bytes: if return_image { Some(bytes) } else { None },
     })
+}
+
+fn should_return_image(args: &Value) -> bool {
+    args.get("returnImage")
+        .or_else(|| args.get("return_image"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
 }
 
 fn screenshot_after_action(
@@ -884,6 +946,11 @@ mod tests {
         assert_eq!(done["name"], "Kaishi_1.5k.apkg");
         assert_eq!(done["path"], "/home/debian/Downloads/Kaishi_1.5k.apkg");
         assert_eq!(done["bytes"], 4096);
+
+        assert!(should_return_image(&json!({})));
+        assert!(should_return_image(&json!({"returnImage": true})));
+        assert!(!should_return_image(&json!({"returnImage": false})));
+        assert!(!should_return_image(&json!({"return_image": false})));
         Ok(())
     }
 }

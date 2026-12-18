@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+
+{% block content %}
+<main class="shell-container">
+  <div class="docs-layout no-toc">
+    {% include "partials/docs-sidebar.html" %}
+
+    <article class="docs-main">
+      <div class="docs-eyebrow">Manual</div>
+
+      <header class="docs-header">
+        <h1 id="page-title">Virtual Machine Manager Docs</h1>
+        {% if section.description %}
+        <p class="docs-lead">{{ section.description }}</p>
+        {% endif %}
+      </header>
+
+      <div class="prose">
+        {{ section.content | safe }}
+      </div>
+
+      <div class="docs-hub-grid">
+        {% for p in section.pages %}
+        <a class="hub-card" href="{{ p.path }}">
+          {% if p.extra.category %}
+          <span class="hub-card-cat">{{ p.extra.category }}</span>
+          {% endif %}
+          <h3>{{ p.title }}</h3>
+          <p>{{ p.description }}</p>
+        </a>
+        {% endfor %}
+      </div>
+    </article>
+  </div>
+</main>
+{% endblock content %}

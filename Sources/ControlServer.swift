@@ -159,6 +159,132 @@ final class ControlServer {
                 "live": liveSnapshot(library: library, disk: disk),
             ]))
 
+        case "reload-shares":
+            let disk = (req["disk"] as? String) ?? ""
+            library.refresh()
+            if !disk.isEmpty {
+                let session = library.session(for: disk)
+                _ = session.reloadLiveShares()
+            }
+            done(withBounds([
+                "ok": true,
+                "disk": disk,
+                "live": liveSnapshot(library: library, disk: disk),
+            ]))
+
+        case "reload-ports":
+            let disk = (req["disk"] as? String) ?? ""
+            library.refresh()
+            if !disk.isEmpty {
+                let session = library.session(for: disk)
+                session.reconcilePortForwards()
+                NotificationCenter.default.post(name: .vmmPortsChanged, object: disk)
+            }
+            done(withBounds([
+                "ok": true,
+                "disk": disk,
+                "live": liveSnapshot(library: library, disk: disk),
+            ]))
+
+        case "checkpoint-status":
+            library.refresh()
+            let disk = (req["disk"] as? String) ?? ""
+            let name = (req["name"] as? String) ?? "machine"
+            let state = library.machineState(for: disk)
+            guard state == "stopped" || state == "paused" || state == "running" else {
+                done([
+                    "ok": false,
+                    "error": "Wait for '\(name)' to finish \(state) before taking or restoring a checkpoint.",
+                ])
+                return
+            }
+            let session = library.session(for: disk)
+            done(withBounds([
+                "ok": true,
+                "state": state,
+                "ip": (state == "running" ? (session.ip ?? "") : ""),
+                "sshReady": (state == "running" ? session.sshReady : false),
+            ]))
+
+        case "live-checkpoint-freeze":
+            let disk = (req["disk"] as? String) ?? ""
+            let statePath = (req["statePath"] as? String) ?? ""
+            let previewPath = (req["previewPath"] as? String) ?? ""
+            guard !disk.isEmpty, !statePath.isEmpty, !previewPath.isEmpty else {
+                done(["ok": false, "error": "Missing live checkpoint staging paths."])
+                return
+            }
+            let session = library.session(for: disk)
+            session.freezeForLiveCheckpoint(
+                stateURL: URL(fileURLWithPath: statePath),
+                previewURL: URL(fileURLWithPath: previewPath)
+            ) { result in
+                switch result {
+                case .success(let savedState):
+                    done(["ok": true, "savedState": savedState])
+                case .failure(let err):
+                    done(["ok": false, "error": err.localizedDescription])
+                }
+            }
+
+        case "live-checkpoint-thaw":
+            let disk = (req["disk"] as? String) ?? ""
+            guard !disk.isEmpty else {
+                done(["ok": true])
+                return
+            }
+            let session = library.session(for: disk)
+            session.thawAfterLiveCheckpoint { errMsg in
+                NotificationCenter.default.post(name: .vmmCheckpointsChanged, object: disk)
+                if let errMsg {
+                    done(["ok": false, "error": errMsg])
+                } else {
+                    done(["ok": true])
+                }
+            }
+
+        case "checkpoint-changed":
+            let disk = (req["disk"] as? String) ?? ""
+            if !disk.isEmpty {
+                NotificationCenter.default.post(name: .vmmCheckpointsChanged, object: disk)
+            }
+            done(["ok": true])
+
+        case "memory-changed":
+            let disk = (req["disk"] as? String) ?? ""
+            if !disk.isEmpty {
+                NotificationCenter.default.post(name: .vmmMemoryChanged, object: disk)
+            }
+            done(["ok": true])
+
+        case "pre-checkpoint-restore":
+            let disk = (req["disk"] as? String) ?? ""
+            guard !disk.isEmpty else {
+                done(["ok": true])
+                return
+            }
+            library.session(for: disk).prepareForCheckpointRestore {
+                done(["ok": true])
+            }
+
+        case "post-checkpoint-restore":
+            let disk = (req["disk"] as? String) ?? ""
+            let shouldResume = (req["resume"] as? Bool) ?? false
+            if !disk.isEmpty {
+                library.session(for: disk).reloadAfterCheckpointRestore()
+                NotificationCenter.default.post(name: .vmmCheckpointsChanged, object: disk)
+            }
+            library.refresh()
+            if shouldResume && !disk.isEmpty {
+                startAndAwait(library: library, disk: disk, done: done)
+                return
+            }
+            done(withBounds([
+                "ok": true,
+                "disk": disk,
+                "live": liveSnapshot(library: library, disk: disk),
+            ]))
+
         case "vm-action":
             handleVMAction(library: library, req: req, done: done)
 

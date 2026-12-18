@@ -30,13 +30,11 @@ fi
 
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
   echo "Signing $APP with Developer ID: $APPLE_SIGN_IDENTITY"
-  for helper in virtual-machine-worker vmm-memory; do
-    if [ -x "$APP/Contents/MacOS/$helper" ]; then
-      codesign --force --options runtime --timestamp \
-        --sign "$APPLE_SIGN_IDENTITY" \
-        "$APP/Contents/MacOS/$helper"
-    fi
-  done
+  if [ -x "$APP/Contents/MacOS/virtual-machine-worker" ]; then
+    codesign --force --options runtime --timestamp \
+      --sign "$APPLE_SIGN_IDENTITY" \
+      "$APP/Contents/MacOS/virtual-machine-worker"
+  fi
   codesign --force --options runtime --timestamp \
     --entitlements virtual-machine-manager.entitlements \
     --sign "$APPLE_SIGN_IDENTITY" \

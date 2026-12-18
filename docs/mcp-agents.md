@@ -22,7 +22,9 @@ Add `virtual-machine-worker` with the `mcp` subcommand to your MCP client config
 > [!TIP]
 > If you run the app directly from your build folder rather than `/Applications`, point `"command"` to `<repo>/virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker`.
 
-For agents that support **Agent Skills**, this repository also ships a ready-to-use playbook at [`.agents/skills/virtual-machine/SKILL.md`](../.agents/skills/virtual-machine/SKILL.md).
+For agents that support **Agent Skills** and **Antigravity Plugins**:
+- Repository Agent Skill: [`.agents/skills/virtual-machine/SKILL.md`](../.agents/skills/virtual-machine/SKILL.md)
+- Global Antigravity Plugin (enforces the **VM-First Isolated Sandbox Rule** globally across all sessions, even when no host workspace is open): copy or symlink [`integrations/antigravity/virtual-machine-manager`](../integrations/antigravity/virtual-machine-manager) to `~/.gemini/config/plugins/virtual-machine-manager`.
 
 ---
 
@@ -39,13 +41,13 @@ Before an agent creates its first VM, check `virtual_machine_list`:
 ### Lifecycle & Cloning
 - **`virtual_machine_list`** — Returns `snapshotReady` and all registered VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`, and per-VM `memory` status when present).
 - **`virtual_machine_create`** — Creates a VM in ~10ms from the golden Debian snapshot, or forks an existing stopped/paused VM via `cloneFrom`. Supports `cpu`, `memoryGB`, `diskGB` (auto-expands LVM root on boot), and `start: true`.
-- **`virtual_machine_control`** — Lifecycle and hardware management: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU, RAM, disk size, VirtioFS shares while stopped), and `delete`.
+- **`virtual_machine_control`** — Lifecycle, hardware, and delete-protection management: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU, RAM, disk size while stopped), `protect` / `unprotect`, and `delete`. (Use `virtual_machine_share` for folder sharing.)
 
 ### Execution, Files & Networking
 - **`virtual_machine_exec`** — Executes non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true` returning a `pid`). Automatically attaches `"vmMemory"` (`SOUL.md`, `MEMORY.md`, `skills`) on the first command of a session if maintenance memory is enabled and not yet bootstrapped.
 - **`virtual_machine_process`** — Manages background commands started via `virtual_machine_exec`: check `status`, tail `logs`, or `kill` by `pid`.
-- **`virtual_machine_files`** — Transfers data cleanly between macOS and Debian (`read`, `write`, `upload`, `download`).
-- **`virtual_machine_port_forward`** — Manages `127.0.0.1:<hostPort>` TCP tunnels to guest services (`open`, `list`, `close`).
+- **`virtual_machine_files`** — In-VM source authoring, refactoring, and transfer (`write`, `write_batch`, `edit`, `read`, `list` directly on guest `ext4`, plus explicit `upload` and `download` between macOS and Debian).
+- **`virtual_machine_port_forward`** — Manages persisted (`ports.json`, auto-reconnecting on VM boot/resume) or ephemeral (`persist: false`) `127.0.0.1:<hostPort> → <guestPort>` TCP tunnels (`list`, `add`/`open`, `remove`/`close`, `toggle`, `enable_vm`, `disable_vm`).
 - **`virtual_machine_console`** — Out-of-band VirtIO serial console (`/dev/hvc0`) that works without SSH, networking, or `cloud-init`. Ideal for inspecting early boot output or repairing broken network/SSH configuration.
 
 ### Semantic Desktop GUI Automation (`virtual_machine_gui`)
@@ -76,3 +78,18 @@ Bundled out of the box, **`vmm-memory`** adds **`virtual_machine_memory`** so an
 - **Stored with the VM (`machines/<VM>/memory/`):** Human-editable `MEMORY.md` (~4 KB budget), `SOUL.md` (maintenance rules), `skills/*.md` (verified upgrade/maintenance runbooks), and `daily/YYYY-MM-DD.md` change logs indexed locally with SQLite WAL + FTS5 BM25 (`memory.sqlite`).
 - **Automatic MCP discovery & session bootstrap:** `virtual_machine_list` surfaces each VM's `memory` summary, and `virtual_machine_exec` auto-injects `SOUL.md` + `MEMORY.md` once on first interaction if the agent did not call `virtual_machine_memory(action: "bootstrap")` first.
 - **Per-VM toggle & fork sync:** Toggle per VM in **Inspector ▸ Memory (`⌥⌘5`)**; forking a VM checkpoints SQLite WAL and copies `memory/` into the clone. See [`plugins/vmm-memory/README.md`](../plugins/vmm-memory/README.md).
+
+### Official Plugin: Live VirtioFS Folder Sharing (`plugins/vmm-share`)
+Bundled out of the box, **`vmm-share`** adds **`virtual_machine_share`** (`list`, `add`, `remove`, `toggle`, `enable_vm`, `disable_vm`) backed by Apple `Virtualization.framework`'s `VZMultipleDirectoryShare` so Mac folders can be shared, toggled, or unshared **on the fly while a VM is running** without restarting:
+
+- **Global & per-VM toggle:** Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Shared Folders (`⌥⌘6`)**. When turned off, host directories are detached from the hypervisor (`0 ms`) and `virtual_machine_share` refuses new mounts. See [`plugins/vmm-share/README.md`](../plugins/vmm-share/README.md).
+
+### Official Plugin: Persisted & Ephemeral Port Forwards (`plugins/vmm-ports`)
+Bundled out of the box, **`vmm-ports`** exposes **`virtual_machine_port_forward`** (`list`, `add`/`open`, `remove`/`close`, `toggle`, `enable_vm`, `disable_vm`) storing persisted `127.0.0.1:<hostPort> → <guestPort>` rules in `machines/<VM>/ports.json` (or session-only tunnels when `persist: false`) and supervising background SSH tunnels automatically whenever the VM is running inside Virtual Machine Manager:
+
+- **Global & per-VM toggle:** Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Port Forwards (`⌥⌘7`)** (with one-click **Open in Browser**). See [`plugins/vmm-ports/README.md`](../plugins/vmm-ports/README.md).
+
+### Official Plugin: Instant APFS Checkpoints (`plugins/vmm-checkpoints`)
+Bundled out of the box, **`vmm-checkpoints`** adds **`virtual_machine_checkpoint`** (`list`, `create`, `restore`, `delete`, `enable_vm`, `disable_vm`) for `~10ms` zero-copy APFS `clonefile(2)` full-VM snapshots (`disk.img`, `nvram.bin`, `machine-id`, hardware/share/port sidecars, and live/paused `.vzvmsave` RAM state) and in-place rollback:
+
+- **Works while running, paused, or stopped:** On running VMs, Rust flushes guest buffers over SSH (`sync`), coordinates a sub-second hypervisor freeze + RAM state save + ~10 ms APFS clone, and resumes automatically (and auto-resumes on live rollback). Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Checkpoints (`⌥⌘8`)**. See [`plugins/vmm-checkpoints/README.md`](../plugins/vmm-checkpoints/README.md).

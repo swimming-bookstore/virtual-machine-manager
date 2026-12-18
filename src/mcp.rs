@@ -29,6 +29,20 @@ const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// Upper bound for one JSON-RPC message, so a bogus header or runaway line cannot exhaust memory.
 const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Authoritative MCP server instructions delivered during `initialize` so MCP clients
+/// (Antigravity, Claude Code, Cursor, Codex) treat Debian VMs as the default isolated sandbox
+/// for writing, building, testing, and running code instead of leaking onto the Mac host.
+pub const MCP_SERVER_INSTRUCTIONS: &str = "\
+Virtual Machine Manager provides isolated Debian 13 Linux desktop VMs on Apple Virtualization.framework.\n\
+\n\
+## VM-First Isolated Sandbox Rule (Code, Build & Test Inside the VM)\n\
+1. **Start or Clone a VM First:** Whenever asked to create, prototype, build, test, or run a new application, service, Linux workflow, or untrusted code (when no specific Mac host workspace is being edited), call `virtual_machine_list` and create/start an isolated VM via `virtual_machine_create` with **no `sharedFolders`** by default so the Mac host filesystem remains completely isolated.\n\
+2. **Write & Edit Code Directly Inside the VM (`ext4`):** Write, batch-scaffold, and refactor project files directly inside Debian (e.g. `/home/debian/<project>`) using `virtual_machine_files` (`write`, `write_batch`, `edit`, `read`, `list`). Do **not** write project source code to macOS host directories (`scratch/`, `/tmp`, or `~/...`) and do **not** mount read-write `sharedFolders` into the VM unless the user explicitly asks to share or export a Mac host folder.\n\
+3. **Compile, Test & Run Inside the VM:** Run package installs, compilers (`cargo`, `npm`, `pytest`, `go`), test suites, and background servers strictly inside Debian via `virtual_machine_exec` (never via macOS host shell commands). Expose web services with `virtual_machine_port_forward` and verify UIs/screenshots with `virtual_machine_gui`.\n\
+4. **Explicit Host Export Only:** Only copy files out to macOS via `virtual_machine_files(action: 'download', guestPath, hostPath)` when the user explicitly requests saving or exporting files to a Mac host path.\n\
+5. **SQLite & App Data Safety:** Keep live SQLite databases on native guest `ext4` (never VirtioFS) and use `virtual_machine_backup` / `virtual_machine_checkpoint` for snapshots.\n\
+6. **Agent-Curated VM Memory & Git History:** Initialize `git init` inside `/home/debian/<project>` for source version history, and whenever you create or update a project, service, or port inside a VM, write a concise summary (<4 KB) via `virtual_machine_memory(action: 'write', target: 'memory')` so future chats immediately know what is in that VM.";
+
 #[derive(Deserialize)]
 struct ControlInfo {
     port: u16,
@@ -85,7 +99,8 @@ impl McpServer {
                         "serverInfo": {
                             "name": "virtual-machine-manager",
                             "version": env!("CARGO_PKG_VERSION")
-                        }
+                        },
+                        "instructions": MCP_SERVER_INSTRUCTIONS
                     }),
                 ))
             }
@@ -135,17 +150,40 @@ impl McpServer {
             }
             return Ok(content);
         }
+        if matches!(name, crate::ports::TOOL_NAME | crate::ports::LEGACY_TOOL_NAME) {
+            let ports_enabled = crate::plugin::discover(&self.support)
+                .into_iter()
+                .find(|p| p.id == crate::ports::PLUGIN_ID)
+                .map(|p| p.enabled)
+                .unwrap_or(true);
+            if !ports_enabled {
+                bail!("unknown tool '{name}' (plugin 'vmm-ports' is disabled)");
+            }
+            let val = self.tool_port_forward(args)?;
+            let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
+            return Ok(vec![json!({ "type": "text", "text": text })]);
+        }
         let reserved = builtin_tool_names();
         if !reserved.contains(name) {
             if let Some(plugin_res) = self.plugins.call_tool(&self.support, &reserved, name, args) {
-                if plugin_res.is_ok()
-                    && name == "virtual_machine_memory"
-                    && opt_str(args, "action")
-                        .is_some_and(|a| a.eq_ignore_ascii_case("bootstrap"))
-                {
+                if plugin_res.is_ok() && name == "virtual_machine_memory" {
+                    let action = opt_str(args, "action").unwrap_or_default().to_ascii_lowercase();
                     if let Some(vm) = opt_str(args, "vm") {
                         if let Ok(entry) = snapshot::resolve_machine(&self.support, &vm) {
-                            self.bootstrapped_vms.insert(entry.key);
+                            if action == "bootstrap" {
+                                self.bootstrapped_vms.insert(entry.key);
+                            } else if matches!(
+                                action.as_str(),
+                                "write" | "log" | "forget" | "enable_vm" | "disable_vm"
+                            ) {
+                                let _ = self.try_control(
+                                    json!({
+                                        "op": "memory-changed",
+                                        "disk": entry.disk,
+                                    }),
+                                    Duration::from_secs(2),
+                                );
+                            }
                         }
                     }
                 }
@@ -166,7 +204,9 @@ impl McpServer {
             "virtual_machine_console" => self.tool_console(args),
             "virtual_machine_process" => self.tool_process(args),
             "virtual_machine_files" => self.tool_files(args),
-            "virtual_machine_port_forward" => self.tool_port_forward(args),
+            "virtual_machine_port_forward" | "virtual_machine_ports" => {
+                self.tool_port_forward(args)
+            }
             "virtual_machine_backup" => self.tool_backup(args),
             "virtual_machine_gui" => Ok(self.tool_gui(args)?.data),
             other => bail!("unknown tool '{other}'"),
@@ -206,7 +246,9 @@ impl McpServer {
         let clone_from = opt_str(args, "cloneFrom").or_else(|| opt_str(args, "clone_from"));
         let cpu = opt_u32(args, "cpu");
         let memory_gb = opt_u32(args, "memoryGB").or_else(|| opt_u32(args, "memory_gb"));
-        let disk_gb = opt_u64(args, "diskGB").or_else(|| opt_u64(args, "disk_gb"));
+        let disk_gb = opt_u64(args, "diskGB")
+            .or_else(|| opt_u64(args, "disk_gb"))
+            .or_else(|| if clone_from.is_none() { Some(20) } else { None });
         let shares = parse_shares_arg(args)?;
         let start = args.get("start").and_then(Value::as_bool).unwrap_or(true);
         let wait_ssh = args
@@ -214,6 +256,11 @@ impl McpServer {
             .or_else(|| args.get("wait_for_ssh"))
             .and_then(Value::as_bool)
             .unwrap_or(start);
+        let delete_protected = args
+            .get("deleteProtected")
+            .or_else(|| args.get("delete_protected"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         if !start && self.active_control().is_none() {
             let saved = snapshot::clone_machine_from(
@@ -231,6 +278,9 @@ impl McpServer {
                 let _ = snapshot::delete_machine(&self.support, &saved.disk);
                 return Err(err);
             }
+            if delete_protected {
+                let _ = snapshot::set_delete_protected(&saved.disk, true);
+            }
             let entry = snapshot::resolve_machine(
                 &self.support,
                 &saved.disk.display().to_string(),
@@ -241,6 +291,7 @@ impl McpServer {
         let mut req = json!({
             "op": "create",
             "start": start,
+            "deleteProtected": delete_protected,
         });
         if let Some(n) = &name {
             req["name"] = json!(n);
@@ -263,9 +314,13 @@ impl McpServer {
 
         let reply = self.send_control_waking_app(req, Duration::from_secs(45))?;
         let mut machine = reply.get("machine").cloned().unwrap_or(reply);
-        if start && wait_ssh {
-            if let Some(disk_str) = machine.get("disk").and_then(Value::as_str) {
-                let ip = remote::wait_for_ssh(Path::new(disk_str), Duration::from_secs(60))?;
+        if let Some(disk_str) = machine.get("disk").and_then(Value::as_str).map(str::to_string) {
+            if delete_protected {
+                let _ = snapshot::set_delete_protected(Path::new(&disk_str), true);
+                machine["deleteProtected"] = json!(true);
+            }
+            if start && wait_ssh {
+                let ip = remote::wait_for_ssh(Path::new(&disk_str), Duration::from_secs(60))?;
                 machine["ip"] = json!(ip);
                 machine["sshReady"] = json!(true);
                 machine["state"] = json!("running");
@@ -287,6 +342,24 @@ impl McpServer {
             .or_else(|| args.get("wait_for_ssh"))
             .and_then(Value::as_bool)
             .unwrap_or(matches!(action.as_str(), "start" | "resume"));
+
+        if matches!(action.as_str(), "protect" | "unprotect") {
+            let entry = snapshot::resolve_machine(&self.support, &vm)?;
+            let protect = action == "protect";
+            snapshot::set_delete_protected(Path::new(&entry.disk), protect)?;
+            let _ = self.try_control(json!({ "op": "list" }), Duration::from_secs(2));
+            return Ok(snapshot::describe_machine(&self.support, &entry, None));
+        }
+
+        if action == "delete" {
+            let entry = snapshot::resolve_machine(&self.support, &vm)?;
+            if snapshot::is_delete_protected(Path::new(&entry.disk)) {
+                bail!(
+                    "virtual machine '{}' is delete-protected to prevent accidental code/data loss (call virtual_machine_control with action='unprotect' first if you truly intend to remove it)",
+                    entry.name
+                );
+            }
+        }
 
         if matches!(action.as_str(), "pause" | "stop" | "delete") {
             if let Ok(entry) = snapshot::resolve_machine(&self.support, &vm) {
@@ -462,18 +535,8 @@ impl McpServer {
     fn tool_files(&mut self, args: &Value) -> Result<Value> {
         let vm = req_str(args, "vm")?;
         let action = req_str(args, "action")?.to_ascii_lowercase();
-        let guest_path = req_str_any(args, &["guestPath", "guest_path"])?;
-        let host_path = opt_str(args, "hostPath").or_else(|| opt_str(args, "host_path"));
-        let content = args.get("content").and_then(Value::as_str);
-
         let entry = self.ensure_running_disk(&vm)?;
-        remote::file_operation(
-            Path::new(&entry.disk),
-            &action,
-            &guest_path,
-            host_path.as_deref(),
-            content,
-        )
+        remote::file_operation_ext(Path::new(&entry.disk), &action, args)
     }
 
     fn tool_port_forward(&mut self, args: &Value) -> Result<Value> {
@@ -481,49 +544,128 @@ impl McpServer {
             .unwrap_or_else(|| "list".to_string())
             .to_ascii_lowercase();
         let vm = opt_str(args, "vm");
+        let persist = args.get("persist").and_then(Value::as_bool).unwrap_or(true);
 
         match action.as_str() {
             "list" => {
-                let filter_key = match vm {
-                    Some(q) => Some(snapshot::resolve_machine(&self.support, &q)?.key),
+                let mut out = crate::ports::dispatch_tool(&self.support, args)?;
+                let filter_key = match &vm {
+                    Some(q) => Some(snapshot::resolve_machine(&self.support, q)?.key),
                     None => None,
                 };
-                let items = self.tunnels.list(filter_key.as_deref());
-                Ok(json!({ "forwards": items }))
+                let session_items = self.tunnels.list(filter_key.as_deref());
+                out["sessionForwards"] = json!(session_items);
+                Ok(out)
             }
-            "open" => {
-                let q = vm.ok_or_else(|| anyhow!("'vm' is required for port forward open"))?;
-                let guest_port = opt_u64(args, "guestPort")
-                    .or_else(|| opt_u64(args, "guest_port"))
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|&p| p != 0)
-                    .ok_or_else(|| anyhow!("'guestPort' (1..65535) is required"))?;
-                let host_port = opt_u64(args, "hostPort")
+            "add" | "open" if !persist => {
+                let q = vm.ok_or_else(|| anyhow!("'vm' is required for port forward {action}"))?;
+                let explicit_host = opt_u64(args, "hostPort")
                     .or_else(|| opt_u64(args, "host_port"))
-                    .map(|p| u16::try_from(p).map_err(|_| anyhow!("invalid hostPort")))
+                    .map(|p| {
+                        u16::try_from(p)
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| anyhow!("invalid hostPort"))
+                    })
                     .transpose()?;
+                let explicit_guest = opt_u64(args, "guestPort")
+                    .or_else(|| opt_u64(args, "guest_port"))
+                    .map(|p| {
+                        u16::try_from(p)
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .ok_or_else(|| anyhow!("invalid guestPort"))
+                    })
+                    .transpose()?;
+                let guest_port = explicit_guest
+                    .or(explicit_host)
+                    .ok_or_else(|| anyhow!("Provide 'guestPort' and/or 'hostPort' (1..65535)"))?;
                 let entry = self.ensure_running_disk(&q)?;
                 let opened = self.tunnels.open(
                     &entry.key,
                     Path::new(&entry.disk),
                     guest_port,
-                    host_port,
+                    explicit_host,
                 )?;
-                Ok(serde_json::to_value(opened)?)
+                let mut out = serde_json::to_value(&opened)?;
+                out["vm"] = json!(entry.name);
+                out["url"] = json!(format!("http://127.0.0.1:{}", opened.host_port));
+                out["persisted"] = json!(false);
+                Ok(out)
             }
-            "close" => {
-                let q = vm.ok_or_else(|| anyhow!("'vm' is required for port forward close"))?;
-                let entry = snapshot::resolve_machine(&self.support, &q)?;
+            "add" | "open" => {
+                let out = crate::ports::dispatch_tool(&self.support, args)?;
+                let live_synced = out
+                    .get("liveSynced")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                if !live_synced && enabled {
+                    if let (Some(q), Some(hp), Some(gp)) = (
+                        vm.as_deref(),
+                        out.get("hostPort")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u16::try_from(n).ok()),
+                        out.get("guestPort")
+                            .and_then(Value::as_u64)
+                            .and_then(|n| u16::try_from(n).ok()),
+                    ) {
+                        if let Ok(entry) = self.ensure_running_disk(q) {
+                            let disk_path = Path::new(&entry.disk);
+                            if crate::ssh::probe_disk_status(disk_path)
+                                .map(|p| p.verified)
+                                .unwrap_or(false)
+                            {
+                                let _ = self.tunnels.open(&entry.key, disk_path, gp, Some(hp));
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            "remove" | "close" => {
+                let q = vm.as_deref().ok_or_else(|| {
+                    anyhow!("Parameter 'vm' is required for port forward '{action}'")
+                })?;
+                let entry = snapshot::resolve_machine(&self.support, q)?;
                 let guest_port = opt_u64(args, "guestPort")
                     .or_else(|| opt_u64(args, "guest_port"))
-                    .and_then(|p| u16::try_from(p).ok());
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0);
                 let host_port = opt_u64(args, "hostPort")
                     .or_else(|| opt_u64(args, "host_port"))
-                    .and_then(|p| u16::try_from(p).ok());
-                let closed = self.tunnels.close(&entry.key, guest_port, host_port);
-                Ok(json!({ "closed": closed }))
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0);
+                let closed_session = self.tunnels.close(&entry.key, guest_port, host_port);
+                if args.get("persist").and_then(Value::as_bool) == Some(false) {
+                    return Ok(json!({ "vm": entry.name, "closed": closed_session }));
+                }
+                if host_port.is_none() && guest_port.is_none() {
+                    return Ok(json!({ "vm": entry.name, "closed": closed_session }));
+                }
+                match crate::ports::dispatch_tool(&self.support, args) {
+                    Ok(mut out) => {
+                        out["closedSession"] = json!(closed_session);
+                        Ok(out)
+                    }
+                    Err(_) if closed_session > 0 => {
+                        Ok(json!({ "vm": entry.name, "closed": closed_session }))
+                    }
+                    Err(err) => Err(err),
+                }
             }
-            other => bail!("unsupported port forward action '{other}' (use 'open', 'close', or 'list')"),
+            "disable_vm" => {
+                if let Some(q) = vm.as_deref() {
+                    if let Ok(entry) = snapshot::resolve_machine(&self.support, q) {
+                        self.tunnels.close(&entry.key, None, None);
+                    }
+                }
+                crate::ports::dispatch_tool(&self.support, args)
+            }
+            "toggle" | "enable_vm" => crate::ports::dispatch_tool(&self.support, args),
+            other => bail!(
+                "unsupported port forward action '{other}' (use 'list', 'add'/'open', 'remove'/'close', 'toggle', 'enable_vm', or 'disable_vm')"
+            ),
         }
     }
 
@@ -728,14 +870,18 @@ impl McpServer {
                         rule_updates,
                     )?;
                 }
-                let note = opt_str(args, "note");
+                let note = opt_str(args, "label")
+                    .or_else(|| opt_str(args, "note"))
+                    .or_else(|| opt_str(args, "name"));
                 let manifest = backup::create_snapshot(&entry.name, &disk_path, note.as_deref())?;
                 Ok(serde_json::to_value(manifest)?)
             }
             "restore" => {
                 let q = vm.ok_or_else(|| anyhow!("'vm' is required for backup restore"))?;
                 let entry = self.ensure_running_disk(&q)?;
-                let backup_id = opt_str(args, "backupId").or_else(|| opt_str(args, "backup_id"));
+                let backup_id = opt_str(args, "backupId")
+                    .or_else(|| opt_str(args, "backup_id"))
+                    .or_else(|| opt_str(args, "id"));
                 let pre_backup = args
                     .get("preBackup")
                     .or_else(|| args.get("pre_backup"))
@@ -788,7 +934,7 @@ impl McpServer {
             }
             "delete" => {
                 let q = vm.ok_or_else(|| anyhow!("'vm' is required for backup delete"))?;
-                let backup_id = req_str_any(args, &["backupId", "backup_id"])?;
+                let backup_id = req_str_any(args, &["backupId", "backup_id", "id"])?;
                 let entry = snapshot::resolve_machine(&self.support, &q)?;
                 let deleted =
                     backup::delete_snapshot(&entry.name, Path::new(&entry.disk), &backup_id)?;
@@ -1055,6 +1201,110 @@ fn write_rpc_frame<W: Write>(writer: &mut W, framing: Framing, msg: &Value) -> R
     Ok(())
 }
 
+/// Evaluates an Antigravity `hooks.json` lifecycle event (`PreToolUse`) in pure Rust.
+/// - `PreToolUse`: zero-token safety gate enforcing `"decision": "force_ask"` before destructive
+///   VM deletions, checkpoint rollbacks/deletions, or destructive guest shell commands (`rm -rf`,
+///   `git reset --hard`, etc.). Discovery runs on-demand via `virtual_machine_list` rather than
+///   injecting startup messages on `SessionStart`.
+pub fn evaluate_antigravity_hook_json(_support: &Path, input: &Value) -> Value {
+    let event = input
+        .get("hookEventName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match event {
+        "PreToolUse" => {
+            let Some(tc) = input.get("toolCall") else {
+                return json!({});
+            };
+            let raw_name = tc.get("name").and_then(Value::as_str).unwrap_or("");
+            let raw_args = tc.get("args").unwrap_or(&Value::Null);
+
+            // Handle both eager tool names (`...virtual_machine_control`) and lazy `call_mcp_tool`.
+            let (effective_tool, effective_args) = if raw_name == "call_mcp_tool" {
+                let t = raw_args
+                    .get("ToolName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let a = raw_args.get("Arguments").unwrap_or(&Value::Null);
+                (t, a)
+            } else {
+                (raw_name, raw_args)
+            };
+
+            if effective_tool.ends_with("virtual_machine_control") {
+                let act = effective_args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(act.as_str(), "delete" | "unprotect") {
+                    let vm = effective_args
+                        .get("vm")
+                        .and_then(Value::as_str)
+                        .unwrap_or("VM");
+                    return json!({
+                        "decision": "force_ask",
+                        "reason": format!("Confirm before running '{act}' on virtual machine '{vm}' (protects in-VM source code and checkpoints).")
+                    });
+                }
+            } else if effective_tool.ends_with("virtual_machine_checkpoint") {
+                let act = effective_args
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(act.as_str(), "restore" | "delete") {
+                    return json!({
+                        "decision": "force_ask",
+                        "reason": format!("Confirm before checkpoint '{act}' (modifies VM disk snapshot history).")
+                    });
+                }
+            } else if effective_tool.ends_with("virtual_machine_exec") {
+                let cmd = effective_args
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let lower = cmd.to_ascii_lowercase();
+                let destructive = [
+                    "rm -rf",
+                    "rm -fr",
+                    "git reset --hard",
+                    "git clean -f",
+                    "mkfs.",
+                    "dd if=",
+                ]
+                .iter()
+                .any(|pat| lower.contains(pat));
+                if destructive {
+                    return json!({
+                        "decision": "force_ask",
+                        "reason": "Confirm before executing potentially destructive cleanup/deletion command inside the VM."
+                    });
+                }
+            }
+            json!({})
+        }
+        _ => json!({}),
+    }
+}
+
+/// CLI entrypoint for `virtual-machine-worker antigravity-hook` (`PreToolUse` safety gate).
+pub fn run_antigravity_hook(dir: Option<PathBuf>) -> Result<()> {
+    let support = dir.unwrap_or_else(support_dir);
+    let mut raw = String::new();
+    io::stdin().read_to_string(&mut raw)?;
+    let out = match serde_json::from_str::<Value>(raw.trim()) {
+        Ok(val) => evaluate_antigravity_hook_json(&support, &val),
+        Err(_) => json!({}),
+    };
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &out)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
+
 /// Run the stdio MCP loop until EOF on stdin.
 pub fn run(dir: Option<PathBuf>) -> Result<()> {
     let support = dir.unwrap_or_else(support_dir);
@@ -1074,6 +1324,90 @@ pub fn run(dir: Option<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Shared single-tool stdio MCP server runner used when a built-in plugin CLI is invoked via `<plugin> mcp`.
+pub fn run_single_tool_stdio<F>(server_name: &str, tool_def: Value, mut dispatch: F) -> Result<()>
+where
+    F: FnMut(&str, &Value) -> Result<Value>,
+{
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    while let Some((framing, msg)) = read_rpc_frame(&mut reader)? {
+        let reply = match msg {
+            Ok(msg) => handle_single_tool_rpc(server_name, &tool_def, &mut dispatch, &msg),
+            Err(err) => Some(err_rpc(Value::Null, -32700, &format!("Parse error: {err}"))),
+        };
+        if let Some(reply) = reply {
+            write_rpc_frame(&mut writer, framing, &reply)?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_single_tool_rpc<F>(
+    server_name: &str,
+    tool_def: &Value,
+    dispatch: &mut F,
+    msg: &Value,
+) -> Option<Value>
+where
+    F: FnMut(&str, &Value) -> Result<Value>,
+{
+    let method = msg.get("method").and_then(Value::as_str)?;
+    let id = msg.get("id").cloned()?;
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => {
+            let req_ver = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            let ver = if SUPPORTED_VERSIONS.contains(&req_ver) {
+                req_ver
+            } else {
+                DEFAULT_PROTOCOL_VERSION
+            };
+            Some(ok_rpc(
+                id,
+                json!({
+                    "protocolVersion": ver,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": server_name,
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }),
+            ))
+        }
+        "ping" => Some(ok_rpc(id, json!({}))),
+        "tools/list" => Some(ok_rpc(id, json!({ "tools": [tool_def] }))),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else {
+                return Some(err_rpc(id, -32602, "Missing tool name"));
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let outcome = match dispatch(name, &args) {
+                Ok(val) => {
+                    let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    })
+                }
+                Err(err) => json!({
+                    "content": [{ "type": "text", "text": format!("Error: {err}") }],
+                    "isError": true
+                }),
+            };
+            Some(ok_rpc(id, outcome))
+        }
+        _ => Some(err_rpc(id, -32601, &format!("Method not found: {method}"))),
+    }
 }
 
 fn builtin_tool_names() -> BTreeSet<String> {
@@ -1101,7 +1435,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "virtual_machine_list",
-            "description": "List Debian golden snapshot readiness and all virtual machines with state, IP address, CPU, memory, disk size, shared folders, backups, and per-VM maintenance memory status. When a VM has enabled maintenance memory, call virtual_machine_memory (action: 'bootstrap') before modifying it.",
+            "description": "List Debian golden snapshot readiness and all virtual machines with state, IP address, CPU, memory, disk size, shared folders, backups, and per-VM maintenance memory status/summary. Call this first to discover existing in-VM projects before creating a new VM; when a VM has enabled maintenance memory, call virtual_machine_memory (action: 'bootstrap') before modifying it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -1109,7 +1443,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_create",
-            "description": "Create a Debian 13 Linux virtual machine using instant APFS copy-on-write cloning (either from the verified Debian golden snapshot or forked from an existing stopped/paused VM).",
+            "description": "Create an isolated Debian 13 Linux virtual machine using instant APFS copy-on-write cloning (from the verified Debian golden snapshot or forked via cloneFrom). Omit sharedFolders by default so code, builds, and tests stay sandboxed inside guest ext4 (/home/debian/<project>) isolated from the Mac host.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1117,8 +1451,9 @@ fn tool_definitions() -> Vec<Value> {
                     "cloneFrom": { "type": "string", "description": "Optional name or key of an existing stopped/paused VM to fork instead of the golden Debian snapshot." },
                     "cpu": { "type": "integer", "description": "CPU core count (default: 2)." },
                     "memoryGB": { "type": "integer", "description": "Memory in GiB (default: 2)." },
-                    "diskGB": { "type": "integer", "description": "Disk size in GiB." },
+                    "diskGB": { "type": "integer", "description": "Disk size in GiB (default: 20 for fresh Debian clones; sparse APFS image uses zero extra host storage until written)." },
                     "sharedFolders": share_schema,
+                    "deleteProtected": { "type": "boolean", "description": "Enable delete protection on the created VM so accidental 'delete' calls are blocked (default: true; pass false for disposable test VMs)." },
                     "start": { "type": "boolean", "description": "Boot immediately in the background without opening a window (default: true)." },
                     "waitForSsh": { "type": "boolean", "description": "When starting, wait until SSH is authenticated and return the guest IP (default: true)." }
                 }
@@ -1126,21 +1461,20 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_control",
-            "description": "Start, pause, resume, stop, rename, configure, or delete a virtual machine.",
+            "description": "Start, pause, resume, stop, rename, configure hardware (CPU/RAM/disk), protect/unprotect against deletion, or delete a virtual machine. Use virtual_machine_share to add, remove, or toggle shared folders.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "vm": { "type": "string", "description": "Virtual machine name, key, or disk path." },
                     "action": {
                         "type": "string",
-                        "enum": ["start", "pause", "resume", "stop", "delete", "rename", "configure"],
-                        "description": "Lifecycle or configuration action."
+                        "enum": ["start", "pause", "resume", "stop", "delete", "rename", "configure", "protect", "unprotect"],
+                        "description": "Lifecycle, hardware configuration, or delete-protection action ('protect' locks a VM against deletion; 'unprotect' unlocks it)."
                     },
-                    "name": { "type": "string", "description": "New name when action is 'rename'." },
+                    "name": { "type": "string", "description": "New display name when action is 'rename'." },
                     "cpu": { "type": "integer", "description": "CPU cores when action is 'configure' (requires stopped VM)." },
                     "memoryGB": { "type": "integer", "description": "Memory in GiB when action is 'configure' (requires stopped VM)." },
                     "diskGB": { "type": "integer", "description": "Disk size in GiB when action is 'configure' (requires stopped VM)." },
-                    "sharedFolders": share_schema,
                     "waitForSsh": { "type": "boolean", "description": "When starting or resuming, wait until SSH is ready (default: true)." }
                 },
                 "required": ["vm", "action"]
@@ -1201,35 +1535,52 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_files",
-            "description": "Read or write text files, or upload/download files and directories between the Mac host and a running Debian virtual machine.",
+            "description": "Write, batch-write, surgically edit, read, or list source files directly inside a running Debian VM's native ext4 disk (/home/debian/<project>) for isolated in-VM development, or explicitly upload/download files between macOS and Debian.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "vm": { "type": "string", "description": "Virtual machine name, key, or disk path." },
-                    "action": { "type": "string", "enum": ["read", "write", "upload", "download"] },
-                    "guestPath": { "type": "string", "description": "Absolute path inside Debian." },
-                    "hostPath": { "type": "string", "description": "Path on the Mac host (required for 'upload' and 'download')." },
-                    "content": { "type": "string", "description": "UTF-8 file content (required for 'write')." }
+                    "action": {
+                        "type": "string",
+                        "enum": ["read", "write", "write_batch", "edit", "list", "upload", "download"],
+                        "description": "File operation: 'write' (create/overwrite one guest file), 'write_batch' (atomically write multiple guest files in one SSH call), 'edit' (exact target->replacement edit in place on guest ext4), 'read' (read guest file), 'list' (list guest directory), 'upload' (Mac -> VM), or 'download' (VM -> Mac when user explicitly asks to export)."
+                    },
+                    "guestPath": { "type": "string", "description": "Absolute path inside Debian (required for read/write/edit/upload/download; defaults to '/home/debian' on 'list'; omitted on 'write_batch')." },
+                    "content": { "type": "string", "description": "UTF-8 file content (required for 'write')." },
+                    "target": { "type": "string", "description": "Exact existing string to replace inside guestPath (for 'edit' when 'edits' is not used)." },
+                    "replacement": { "type": "string", "description": "Replacement string for 'target' (for 'edit')." },
+                    "edits": {
+                        "type": "array",
+                        "description": "Multiple non-overlapping {target, replacement} edits to apply atomically to guestPath (for 'edit').",
+                        "items": {
+                            "type": "object",
+                            "required": ["target", "replacement"],
+                            "properties": {
+                                "target": { "type": "string" },
+                                "replacement": { "type": "string" }
+                            }
+                        }
+                    },
+                    "files": {
+                        "type": "array",
+                        "description": "List of {guestPath, content} UTF-8 files to create/overwrite atomically in a single SSH round-trip (required for 'write_batch').",
+                        "items": {
+                            "type": "object",
+                            "required": ["guestPath", "content"],
+                            "properties": {
+                                "guestPath": { "type": "string" },
+                                "content": { "type": "string" }
+                            }
+                        }
+                    },
+                    "hostPath": { "type": "string", "description": "Path on the Mac host (required only for 'upload' and 'download')." }
                 },
-                "required": ["vm", "action", "guestPath"]
-            }
-        }),
-        json!({
-            "name": "virtual_machine_port_forward",
-            "description": "Open, list, or close localhost SSH port forwards (127.0.0.1:<hostPort> -> guest 127.0.0.1:<guestPort>) for web previews and local client connections.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": { "type": "string", "enum": ["open", "close", "list"], "description": "Port forward operation (default: 'list')." },
-                    "vm": { "type": "string", "description": "Virtual machine name, key, or disk path (required for 'open' and 'close')." },
-                    "guestPort": { "type": "integer", "description": "Port inside Debian (required for 'open', optional filter for 'close')." },
-                    "hostPort": { "type": "integer", "description": "Local 127.0.0.1 port on the Mac (optional; auto-assigned when omitted on 'open')." }
-                }
+                "required": ["vm", "action"]
             }
         }),
         json!({
             "name": "virtual_machine_backup",
-            "description": "Configure, create, list, restore, or delete encrypted Borg + borgmatic backups stored inside the Linux VM (/var/backups/vmm/borg by default), backed by the VM's in-guest /etc/borgmatic/config.yaml generated via `borgmatic config generate`.",
+            "description": "Configure, create, list, restore, or delete encrypted Borg + borgmatic app-data and SQLite backups stored inside the Linux VM (/var/backups/vmm/borg by default), backed by /etc/borgmatic/config.yaml. Use virtual_machine_backup for deduplicated app-data archives, and virtual_machine_checkpoint for ~10ms full-VM disk + RAM rollback.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1250,25 +1601,25 @@ fn tool_definitions() -> Vec<Value> {
                         "items": { "type": "string" },
                         "description": "Borgmatic/Borg ordered pattern rules: 'R <root>', 'P <sh|fm|pp|pf|re>', '+ <pattern>', '- <pattern>', '! <pattern>'."
                     },
-                    "exclude_patterns": {
+                    "excludePatterns": {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Borgmatic exclude patterns (globs or sh:/fm:/pp:/pf:/re: prefixes, e.g. ['*.pyc', '/home/*/.cache'])."
                     },
-                    "exclude_caches": {
+                    "excludeCaches": {
                         "type": "boolean",
                         "description": "Exclude directories containing a valid CACHEDIR.TAG file (default: false)."
                     },
-                    "exclude_if_present": {
+                    "excludeIfPresent": {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Exclude directories containing any of these sentinel filenames (e.g. ['.nobackup'])."
                     },
-                    "keep_exclude_tags": {
+                    "keepExcludeTags": {
                         "type": "boolean",
-                        "description": "Keep the CACHEDIR.TAG or exclude_if_present tag file itself when excluding a directory (default: false)."
+                        "description": "Keep the CACHEDIR.TAG or excludeIfPresent tag file itself when excluding a directory (default: false)."
                     },
-                    "sqlite_databases": {
+                    "sqliteDatabases": {
                         "type": "array",
                         "items": {
                             "type": "object",
@@ -1277,14 +1628,14 @@ fn tool_definitions() -> Vec<Value> {
                                 "name": { "type": "string", "description": "Unique name for the SQLite dump." },
                                 "path": { "type": "string", "description": "Path to the SQLite database file inside the VM." },
                                 "label": { "type": "string", "description": "Optional label for the database dump." },
-                                "restore_path": { "type": "string", "description": "Optional restore path (defaults to path)." },
-                                "sqlite_command": { "type": "string", "description": "Optional custom sqlite3 dump command." },
-                                "sqlite_restore_command": { "type": "string", "description": "Optional custom sqlite3 restore command." }
+                                "restorePath": { "type": "string", "description": "Optional restore path (defaults to path)." },
+                                "sqliteCommand": { "type": "string", "description": "Optional custom sqlite3 dump command." },
+                                "sqliteRestoreCommand": { "type": "string", "description": "Optional custom sqlite3 restore command." }
                             }
                         },
                         "description": "SQLite databases to dump and restore natively via borgmatic's sqlite_databases data source."
                     },
-                    "extra_config": {
+                    "extraConfig": {
                         "type": "object",
                         "description": "Additional arbitrary borgmatic YAML top-level options to merge into /etc/borgmatic/config.yaml (e.g. keep_daily, keep_weekly, compression, checks, one_file_system, exclude_from, hooks). Set a key to null to remove it."
                     },
@@ -1302,8 +1653,8 @@ fn tool_definitions() -> Vec<Value> {
                     },
                     "destination": { "type": "string", "description": "Optional custom guest directory inside the VM for the Borg repository (defaults to /var/backups/vmm/borg)." },
                     "keep": { "type": "integer", "description": "Maximum backup snapshots to retain (default: 10)." },
-                    "note": { "type": "string", "description": "Optional label for 'create' (e.g. 'after-setup', 'before-upgrade')." },
-                    "backupId": { "type": "string", "description": "Specific backup ID for 'restore' or 'delete' (defaults to 'latest' on 'restore')." },
+                    "label": { "type": "string", "description": "Optional label for 'create' (e.g. 'after-setup', 'before-upgrade'; alias: 'note')." },
+                    "backupId": { "type": "string", "description": "Specific backup ID for 'restore' or 'delete' (defaults to 'latest' on 'restore'; alias: 'id')." },
                     "preBackup": { "type": "boolean", "description": "Take a safety pre-restore snapshot before overwriting existing guest paths (default: true)." }
                 }
             }
@@ -1339,11 +1690,12 @@ fn tool_definitions() -> Vec<Value> {
                     "delayMs": { "type": "integer", "description": "Per-keystroke delay in ms for 'type' (default: 30)." },
                     "key": { "type": "string", "description": "X11 key or shortcut for 'key' (e.g. 'Return', 'Tab', 'Escape', 'space', 'ctrl+l', 'alt+F10', 'Page_Down')." },
                     "windowId": { "type": "string", "description": "X11 window ID from 'windows' for 'focus' or 'close'." },
-                    "title": { "type": "string", "description": "Case-insensitive substring of window title for 'focus', 'close', or 'wait_for'." },
+                    "title": { "type": "string", "description": "Case-insensitive substring of window title for 'focus', 'close', 'wait_for', or optional wait before 'open_url' finishes." },
                     "maximize": { "type": "boolean", "description": "Maximize window when action is 'focus'." },
-                    "url": { "type": "string", "description": "http:// or https:// URL to open in Firefox inside the VM for 'open_url'." },
+                    "url": { "type": "string", "description": "http:// or https:// URL to open in Firefox inside the VM for 'open_url' (combine with optional 'title', 'screenshotAfter: true', 'savePath', and 'returnImage: false' for one-shot capture)." },
                     "screenshotAfter": { "type": "boolean", "description": "Also capture and return a screenshot after performing an input/window action (default: false)." },
-                    "savePath": { "type": "string", "description": "Optional macOS file path to also save the captured PNG screenshot." }
+                    "savePath": { "type": "string", "description": "Optional macOS file path to also save the captured PNG screenshot." },
+                    "returnImage": { "type": "boolean", "description": "Include base64 PNG image bytes in the tool response (default: true). Set to false with savePath to save a screenshot to disk without spending vision tokens." }
                 },
                 "required": ["vm", "action"]
             }
@@ -1372,6 +1724,11 @@ mod tests {
             }))
             .unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+        let instructions = init["result"]["instructions"]
+            .as_str()
+            .expect("MCP initialize instructions");
+        assert!(instructions.contains("VM-First Isolated Sandbox Rule"));
+        assert!(instructions.contains("write_batch"));
 
         // Notifications return None
         assert!(server
@@ -1389,7 +1746,16 @@ mod tests {
             }))
             .unwrap();
         let list = tools["result"]["tools"].as_array().unwrap();
-        assert_eq!(list.len(), 10);
+        assert_eq!(list.len(), 13);
+        for builtin_plugin_tool in [
+            "virtual_machine_memory",
+            "virtual_machine_share",
+            "virtual_machine_port_forward",
+            "virtual_machine_checkpoint",
+        ] {
+            assert!(list.iter().any(|t| t["name"] == builtin_plugin_tool));
+        }
+        assert!(!list.iter().any(|t| t["name"] == "virtual_machine_ports"));
 
         // Framing: Content-Length and newline JSON both parse cleanly
         let body = br#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#;
@@ -1494,6 +1860,10 @@ mod tests {
         assert_eq!(m["memory"]["hasMemory"], true);
         assert_eq!(m["memory"]["hasSoul"], true);
         assert_eq!(m["memory"]["skills"], json!(["upgrade-anki"]));
+        assert!(m["memory"]["summary"]
+            .as_str()
+            .expect("memory summary")
+            .contains("/usr/local/share/anki"));
 
         let (in_fd, out_fd) = console::open_attachment_fds(&disk).expect("serial fds");
         // SAFETY: `in_fd` and `out_fd` were freshly opened by `open_attachment_fds`.
@@ -1531,6 +1901,241 @@ mod tests {
         assert!(second.get("vmMemory").is_none());
 
         let _keep_open = bg.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn delete_protection_on_create_and_antigravity_hooks_round_trip() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vmm-protect-hook-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tpl = dir.join("machines/Template");
+        fs::create_dir_all(&tpl)?;
+        fs::write(tpl.join("disk.img"), b"base-disk")?;
+        fs::write(tpl.join("id"), "k-tpl\n")?;
+
+        let mut server = McpServer::new(dir.clone());
+        // 1. Offline create sets deleteProtected=true by default!
+        let created = server.call_tool(
+            "virtual_machine_create",
+            &json!({ "name": "AI Manager", "cloneFrom": "Template", "start": false }),
+        )?;
+        assert_eq!(created["deleteProtected"], true);
+        let vm_dir = dir.join("machines/AI Manager");
+        let disk = vm_dir.join("disk.img");
+        assert!(snapshot::is_delete_protected(&disk));
+
+        // Agent writes concise curated MEMORY.md (no auto-appended noise!)
+        fs::create_dir_all(vm_dir.join("memory"))?;
+        fs::write(
+            vm_dir.join("memory/MEMORY.md"),
+            "# Project Notes\n13-crate zero-mutex Rust Coding Agent Orchestrator at `/home/debian/ai-manager` (port 8080).\n",
+        )?;
+
+        // 2. Delete is rejected while protected
+        let del_err = server.call_tool(
+            "virtual_machine_control",
+            &json!({ "vm": "AI Manager", "action": "delete" }),
+        );
+        assert!(del_err.is_err());
+        assert!(disk.is_file(), "protected VM disk must not be deleted");
+
+        // 3. On-demand discovery via virtual_machine_list surfaces MEMORY.md summary,
+        //    while SessionStart injects zero tokens.
+        let listed = server.call_tool("virtual_machine_list", &json!({}))?;
+        let vm_entry = &listed["machines"][0];
+        assert_eq!(vm_entry["deleteProtected"], true);
+        assert!(vm_entry["memory"]["summary"]
+            .as_str()
+            .expect("virtual_machine_list memory.summary")
+            .contains("/home/debian/ai-manager"));
+
+        let session_out = evaluate_antigravity_hook_json(
+            &dir,
+            &json!({ "hookEventName": "SessionStart", "conversationId": "conv-1" }),
+        );
+        assert_eq!(session_out, json!({}));
+
+        // 4. PreToolUse hook forces user confirmation for destructive calls
+        let ask_del = evaluate_antigravity_hook_json(
+            &dir,
+            &json!({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "virtual-machine-manager",
+                        "ToolName": "virtual_machine_control",
+                        "Arguments": { "vm": "AI Manager", "action": "delete" }
+                    }
+                }
+            }),
+        );
+        assert_eq!(ask_del["decision"], "force_ask");
+
+        let ask_rm = evaluate_antigravity_hook_json(
+            &dir,
+            &json!({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "virtual-machine-manager",
+                        "ToolName": "virtual_machine_exec",
+                        "Arguments": { "vm": "AI Manager", "command": "rm -rf /home/debian/ai-manager" }
+                    }
+                }
+            }),
+        );
+        assert_eq!(ask_rm["decision"], "force_ask");
+
+        let safe_test = evaluate_antigravity_hook_json(
+            &dir,
+            &json!({
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "virtual-machine-manager",
+                        "ToolName": "virtual_machine_exec",
+                        "Arguments": { "vm": "AI Manager", "command": "cargo test --workspace" }
+                    }
+                }
+            }),
+        );
+        assert_eq!(safe_test, json!({}));
+
+        // Explicit unprotect allows clean deletion
+        server.call_tool(
+            "virtual_machine_control",
+            &json!({ "vm": "AI Manager", "action": "unprotect" }),
+        )?;
+        server.call_tool(
+            "virtual_machine_control",
+            &json!({ "vm": "AI Manager", "action": "delete" }),
+        )?;
+        assert!(!disk.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn unified_port_forward_memory_toggle_and_checkpoint_aliases_round_trip() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vmm-mcp-unified-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let tpl = dir.join("machines/Web Lab");
+        fs::create_dir_all(&tpl)?;
+        fs::write(tpl.join("disk.img"), b"base-disk")?;
+        fs::write(tpl.join("id"), "k-weblab\n")?;
+
+        let mut server = McpServer::new(dir.clone());
+
+        // 1. Unified `virtual_machine_port_forward` supports `open` with `guestPort` only,
+        //    `add` via legacy `virtual_machine_ports` alias, cross-VM `list`, and `close` by `guestPort`.
+        let opened = server.call_tool(
+            "virtual_machine_port_forward",
+            &json!({ "vm": "Web Lab", "action": "open", "guestPort": 18080, "label": "Vite" }),
+        )?;
+        assert_eq!(opened["guestPort"], 18080);
+        assert_eq!(opened["persisted"], true);
+        assert!(opened["url"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+
+        let legacy_rpc = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "virtual_machine_ports",
+                    "arguments": { "vm": "Web Lab", "action": "add", "hostPort": 15432, "guestPort": 5432 }
+                }
+            }))
+            .unwrap();
+        assert_eq!(legacy_rpc["result"]["isError"], false);
+
+        let all_ports = server.call_tool("virtual_machine_port_forward", &json!({}))?;
+        assert_eq!(all_ports["machines"].as_array().unwrap().len(), 1);
+
+        let single_ports = server.call_tool(
+            "virtual_machine_port_forward",
+            &json!({ "vm": "Web Lab", "action": "list" }),
+        )?;
+        assert_eq!(single_ports["portForwards"].as_array().unwrap().len(), 2);
+
+        server.call_tool(
+            "virtual_machine_port_forward",
+            &json!({ "vm": "Web Lab", "action": "close", "guestPort": 18080 }),
+        )?;
+        let after_close = server.call_tool(
+            "virtual_machine_port_forward",
+            &json!({ "vm": "Web Lab", "action": "list" }),
+        )?;
+        assert_eq!(after_close["portForwards"].as_array().unwrap().len(), 1);
+
+        // 2. `virtual_machine_memory` supports `disable_vm` / `enable_vm` over MCP.
+        let mem_off = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "virtual_machine_memory",
+                    "arguments": { "vm": "Web Lab", "action": "disable_vm" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(mem_off["result"]["isError"], false);
+        assert!(mem_off["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("\"enabled\": false"));
+
+        let mem_on = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "virtual_machine_memory",
+                    "arguments": { "vm": "Web Lab", "action": "enable_vm" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(mem_on["result"]["isError"], false);
+
+        // 3. `virtual_machine_checkpoint` supports `label` and `checkpointId` aliases.
+        let cp_created = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "virtual_machine_checkpoint",
+                    "arguments": { "vm": "Web Lab", "action": "create", "label": "Before upgrade" }
+                }
+            }))
+            .unwrap();
+        assert_eq!(cp_created["result"]["isError"], false);
+        let cp_json: Value = serde_json::from_str(
+            cp_created["result"]["content"][0]["text"].as_str().unwrap(),
+        )?;
+        assert_eq!(cp_json["created"]["name"], "Before upgrade");
+        let cp_id = cp_json["created"]["id"].as_str().unwrap().to_string();
+
+        let cp_deleted = server
+            .handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "virtual_machine_checkpoint",
+                    "arguments": { "vm": "Web Lab", "action": "delete", "checkpointId": cp_id }
+                }
+            }))
+            .unwrap();
+        assert_eq!(cp_deleted["result"]["isError"], false);
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

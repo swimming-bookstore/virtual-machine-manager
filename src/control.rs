@@ -103,6 +103,38 @@ impl ControlServer {
     }
 }
 
+/// If a live `ControlServer` (`control.json`) is reachable in `support`, send `req` and return its reply.
+pub fn try_send_control(support: &Path, req: Value, timeout: Duration) -> Option<Result<Value>> {
+    let text = fs::read_to_string(ControlServer::info_path(support)).ok()?;
+    let info: Value = serde_json::from_str(&text).ok()?;
+    let port = u16::try_from(info.get("port")?.as_u64()?).ok()?;
+    let token = info.get("token")?.as_str()?.to_string();
+    if port == 0 || token.is_empty() {
+        return None;
+    }
+    let ping = send_raw(port, &token, json!({"op": "ping"}), Duration::from_millis(800)).ok()?;
+    if ping.get("ok").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    Some(send_raw(port, &token, req, timeout))
+}
+
+fn send_raw(port: u16, token: &str, mut req: Value, timeout: Duration) -> Result<Value> {
+    req["token"] = json!(token);
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|err| anyhow!("cannot connect to control port: {err}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut bytes = serde_json::to_vec(&req)?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes)?;
+    stream.flush()?;
+    let line = read_line(&mut stream, MAX_LINE_BYTES)
+        .ok_or_else(|| anyhow!("empty reply from Virtual Machine Manager"))?;
+    Ok(serde_json::from_slice(&line)?)
+}
+
 impl Drop for ControlServer {
     fn drop(&mut self) {
         let _ = self.stop_tx.send(());
@@ -295,6 +327,10 @@ fn dispatch_request(inner: &Inner, req: &Value) -> Value {
         "list" => handle_list(inner),
         "create" => handle_create(inner, req),
         "control" => handle_control(inner, req),
+        "sync-shares" => handle_sync_shares(inner, req),
+        "sync-ports" => handle_sync_ports(inner, req),
+        "checkpoint" => handle_checkpoint(inner, req),
+        "memory-changed" => handle_memory_changed(inner, req),
         _ => Ok(json!({"ok": false, "error": format!("Unknown operation '{op}'.")})),
     };
     outcome.unwrap_or_else(|err| json!({"ok": false, "error": err.to_string()}))
@@ -382,6 +418,15 @@ fn handle_create(inner: &Inner, req: &Value) -> Result<Value> {
         return Ok(json!({"ok": false, "error": err.to_string()}));
     }
 
+    if req
+        .get("deleteProtected")
+        .or_else(|| req.get("delete_protected"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        let _ = snapshot::set_delete_protected(&saved.disk, true);
+    }
+
     let disk_str = saved.disk.display().to_string();
     let post = ask_host(
         inner,
@@ -419,6 +464,17 @@ fn handle_control(inner: &Inner, req: &Value) -> Result<Value> {
                 Ok(s) => s,
                 Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
             };
+            let shares_only =
+                cpu.is_none() && memory_gb.is_none() && disk_gb.is_none() && shares.is_some();
+
+            if shares_only && crate::share::has_mux_marker(Path::new(&entry.disk)) {
+                if let Some(items) = shares.as_deref() {
+                    if let Err(err) = crate::share::save(Path::new(&entry.disk), items) {
+                        return Ok(json!({"ok": false, "error": err.to_string()}));
+                    }
+                }
+                return sync_shares_with_host(inner, &entry.disk);
+            }
 
             let pre = ask_host(
                 inner,
@@ -496,6 +552,23 @@ fn handle_control(inner: &Inner, req: &Value) -> Result<Value> {
             )?;
             Ok(post)
         }
+        "protect" | "unprotect" => {
+            let protect = action == "protect";
+            if let Err(err) = snapshot::set_delete_protected(Path::new(&entry.disk), protect) {
+                return Ok(json!({"ok": false, "error": err.to_string()}));
+            }
+            let post = ask_host(
+                inner,
+                json!({
+                    "op": "refresh",
+                    "disk": entry.disk,
+                }),
+            )?;
+            if !host_ok(&post) {
+                return Ok(post);
+            }
+            Ok(attach_machine_to_reply(&inner.support, &entry.disk, &post))
+        }
         "start" | "resume" | "pause" | "stop" => {
             let post = ask_host(
                 inner,
@@ -517,6 +590,225 @@ fn handle_control(inner: &Inner, req: &Value) -> Result<Value> {
             Ok(attach_machine_to_reply(&inner.support, target_disk, &post))
         }
         _ => Ok(json!({"ok": false, "error": format!("Unsupported control action '{action}'.")})),
+    }
+}
+
+fn handle_sync_shares(inner: &Inner, req: &Value) -> Result<Value> {
+    let Some(vm) = opt_trimmed_str(req, "vm") else {
+        return Ok(json!({"ok": false, "error": "Parameter 'vm' is required."}));
+    };
+    let entry = match snapshot::resolve_machine(&inner.support, &vm) {
+        Ok(e) => e,
+        Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+    };
+    sync_shares_with_host(inner, &entry.disk)
+}
+
+fn sync_shares_with_host(inner: &Inner, disk: &str) -> Result<Value> {
+    let post = ask_host(
+        inner,
+        json!({
+            "op": "reload-shares",
+            "disk": disk,
+        }),
+    )?;
+    if !host_ok(&post) {
+        return Ok(post);
+    }
+    let live_obj = post.get("live");
+    let state = live_obj
+        .and_then(|l| l.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("stopped");
+    let ip = live_obj
+        .and_then(|l| l.get("ip"))
+        .and_then(Value::as_str);
+    if state == "running" {
+        if let Err(err) = crate::share::sync_live_guest_mounts(Path::new(disk), ip) {
+            return Ok(json!({"ok": false, "error": err.to_string()}));
+        }
+    }
+    Ok(attach_machine_to_reply(&inner.support, disk, &post))
+}
+
+fn handle_sync_ports(inner: &Inner, req: &Value) -> Result<Value> {
+    let Some(vm) = opt_trimmed_str(req, "vm") else {
+        return Ok(json!({"ok": false, "error": "Parameter 'vm' is required."}));
+    };
+    let entry = match snapshot::resolve_machine(&inner.support, &vm) {
+        Ok(e) => e,
+        Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+    };
+    let post = ask_host(
+        inner,
+        json!({
+            "op": "reload-ports",
+            "disk": entry.disk,
+        }),
+    )?;
+    if !host_ok(&post) {
+        return Ok(post);
+    }
+    Ok(attach_machine_to_reply(&inner.support, &entry.disk, &post))
+}
+
+fn handle_memory_changed(inner: &Inner, req: &Value) -> Result<Value> {
+    let disk = if let Some(d) = opt_trimmed_str(req, "disk") {
+        d
+    } else if let Some(vm) = opt_trimmed_str(req, "vm") {
+        match snapshot::resolve_machine(&inner.support, &vm) {
+            Ok(e) => e.disk,
+            Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+        }
+    } else {
+        return Ok(json!({"ok": false, "error": "Parameter 'disk' or 'vm' is required."}));
+    };
+    ask_host(
+        inner,
+        json!({
+            "op": "memory-changed",
+            "disk": disk,
+        }),
+    )
+}
+
+fn handle_checkpoint(inner: &Inner, req: &Value) -> Result<Value> {
+    let Some(vm) = opt_trimmed_str(req, "vm") else {
+        return Ok(json!({"ok": false, "error": "Parameter 'vm' is required."}));
+    };
+    let action = opt_trimmed_str(req, "action").unwrap_or_default();
+    let entry = match snapshot::resolve_machine(&inner.support, &vm) {
+        Ok(e) => e,
+        Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+    };
+    let disk_path = Path::new(&entry.disk);
+
+    let status = ask_host(
+        inner,
+        json!({
+            "op": "checkpoint-status",
+            "action": action,
+            "disk": entry.disk,
+            "name": entry.name,
+        }),
+    )?;
+    if !host_ok(&status) {
+        return Ok(status);
+    }
+    let state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("stopped");
+    let live_ip = opt_trimmed_str(&status, "ip");
+
+    match action.as_str() {
+        "create" => {
+            let label = opt_trimmed_str(req, "name");
+            if state == "running" {
+                crate::checkpoint::quiesce_live_guest(disk_path, live_ip.as_deref());
+                let (stage_state, stage_preview) =
+                    crate::checkpoint::prepare_live_stage_paths(disk_path)?;
+                let frozen = ask_host(
+                    inner,
+                    json!({
+                        "op": "live-checkpoint-freeze",
+                        "disk": entry.disk,
+                        "statePath": stage_state.display().to_string(),
+                        "previewPath": stage_preview.display().to_string(),
+                    }),
+                )?;
+                if !host_ok(&frozen) {
+                    crate::checkpoint::cleanup_live_stage_paths(disk_path);
+                    return Ok(frozen);
+                }
+                let saved_state = frozen
+                    .get("savedState")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && stage_state.is_file();
+                let created = crate::checkpoint::create_from_live_stage(
+                    disk_path,
+                    label.as_deref(),
+                    saved_state.then_some(stage_state.as_path()),
+                    Some(stage_preview.as_path()),
+                );
+                crate::checkpoint::cleanup_live_stage_paths(disk_path);
+                let thawed = ask_host(
+                    inner,
+                    json!({
+                        "op": "live-checkpoint-thaw",
+                        "disk": entry.disk,
+                    }),
+                )?;
+                let cp = match created {
+                    Ok(cp) => cp,
+                    Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+                };
+                if !host_ok(&thawed) {
+                    return Ok(thawed);
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "checkpoint": cp,
+                    "checkpoints": crate::checkpoint::list(disk_path),
+                }));
+            }
+
+            match crate::checkpoint::create(disk_path, label.as_deref()) {
+                Ok(cp) => {
+                    let _ = ask_host(
+                        inner,
+                        json!({
+                            "op": "checkpoint-changed",
+                            "disk": entry.disk,
+                        }),
+                    );
+                    Ok(json!({
+                        "ok": true,
+                        "checkpoint": cp,
+                        "checkpoints": crate::checkpoint::list(disk_path),
+                    }))
+                }
+                Err(err) => Ok(json!({"ok": false, "error": err.to_string()})),
+            }
+        }
+        "restore" => {
+            let Some(id) = opt_trimmed_str(req, "id") else {
+                return Ok(json!({"ok": false, "error": "Parameter 'id' is required for restore."}));
+            };
+            let was_running = state == "running";
+            let pre = ask_host(
+                inner,
+                json!({
+                    "op": "pre-checkpoint-restore",
+                    "disk": entry.disk,
+                }),
+            )?;
+            if !host_ok(&pre) {
+                return Ok(pre);
+            }
+            let restored = match crate::checkpoint::restore(disk_path, &id) {
+                Ok(cp) => cp,
+                Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+            };
+            let post = ask_host(
+                inner,
+                json!({
+                    "op": "post-checkpoint-restore",
+                    "disk": entry.disk,
+                    "resume": was_running,
+                }),
+            )?;
+            if !host_ok(&post) {
+                return Ok(post);
+            }
+            Ok(json!({
+                "ok": true,
+                "restored": restored,
+                "checkpoints": crate::checkpoint::list(disk_path),
+            }))
+        }
+        other => Ok(json!({"ok": false, "error": format!("Unsupported checkpoint action '{other}'.")})),
     }
 }
 
@@ -606,14 +898,30 @@ mod tests {
                         "maxMemoryGB": 16,
                         "live": {}
                     }),
-                    "pre-create" | "pre-configure" => json!({
+                    "pre-create" | "pre-configure" | "pre-checkpoint-restore" | "live-checkpoint-thaw" | "checkpoint-changed" | "memory-changed" => json!({
                         "ok": true,
                         "minCPU": 1,
                         "maxCPU": 4,
                         "minMemoryGB": 1,
                         "maxMemoryGB": 8,
                     }),
-                    "post-create" | "refresh" => json!({
+                    "checkpoint-status" => json!({
+                        "ok": true,
+                        "state": "running",
+                    }),
+                    "live-checkpoint-freeze" => {
+                        if let Some(p) = req.get("statePath").and_then(Value::as_str) {
+                            let _ = fs::write(p, b"mock-live-vzvmsave");
+                        }
+                        if let Some(p) = req.get("previewPath").and_then(Value::as_str) {
+                            let _ = fs::write(p, b"mock-live-png");
+                        }
+                        json!({
+                            "ok": true,
+                            "savedState": true,
+                        })
+                    }
+                    "post-create" | "refresh" | "reload-shares" | "reload-ports" | "post-checkpoint-restore" => json!({
                         "ok": true,
                         "disk": req.get("disk").cloned().unwrap_or(Value::Null),
                         "minCPU": 1,
@@ -831,6 +1139,44 @@ mod tests {
         );
         assert_eq!(deleted["ok"], true);
         assert_eq!(snapshot::list_machines(&dir).len(), 1);
+
+        // 5. Live-running checkpoint (freeze -> APFS clone + RAM state -> thaw) & live restore
+        let live_cp = dispatch_request(
+            &inner,
+            &json!({
+                "token": token,
+                "op": "checkpoint",
+                "vm": "Base VM",
+                "action": "create",
+                "name": "While running",
+            }),
+        );
+        assert_eq!(live_cp["ok"], true, "live checkpoint failed: {live_cp}");
+        assert_eq!(live_cp["checkpoint"]["paused"], true);
+        let cp_id = live_cp["checkpoint"]["id"].as_str().unwrap().to_string();
+
+        let live_restored = dispatch_request(
+            &inner,
+            &json!({
+                "token": token,
+                "op": "checkpoint",
+                "vm": "Base VM",
+                "action": "restore",
+                "id": cp_id,
+            }),
+        );
+        assert_eq!(live_restored["ok"], true, "live restore failed: {live_restored}");
+        assert_eq!(live_restored["restored"]["id"], cp_id);
+
+        let mem_changed = dispatch_request(
+            &inner,
+            &json!({
+                "token": token,
+                "op": "memory-changed",
+                "vm": "Base VM",
+            }),
+        );
+        assert_eq!(mem_changed["ok"], true, "memory-changed failed: {mem_changed}");
 
         let _ = inner.cmd_tx.send(BridgeCmd::Stop);
         let _ = fs::remove_dir_all(&dir);

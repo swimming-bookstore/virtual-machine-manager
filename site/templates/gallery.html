@@ -1,0 +1,350 @@
+{% extends "base.html" %}
+
+{% block content %}
+<main class="gallery-page">
+  <section class="gallery-hero">
+    <div class="shell-container gallery-shell">
+      <div class="gallery-head">
+        <div class="eyebrow">
+          <span class="eyebrow-dot"></span>
+          <span>100% Native SwiftUI + AppKit &middot; Light &amp; Dark macOS Appearances &middot; 2x Retina</span>
+        </div>
+        <h1>Every pane of <span class="grad">Virtual Machine Manager</span>.</h1>
+        <p class="gallery-sub">
+          Pure native macOS controls paired with a static Rust virtualization &amp; MCP engine—zero Electron, zero webviews.
+          Click any screenshot to inspect at full 2x Retina resolution or compare Light and Dark appearances.
+        </p>
+      </div>
+
+      <!-- Filter & Appearance Toolbar -->
+      <div class="gallery-toolbar">
+        <div class="gallery-filters" role="tablist" aria-label="Filter gallery by workflow">
+          <button type="button" class="gfilter active" data-gcat="all">All <span class="gcount num">10</span></button>
+          <button type="button" class="gfilter" data-gcat="workspace">Workspace &amp; Desktop <span class="gcount num">2</span></button>
+          <button type="button" class="gfilter" data-gcat="inspector">Inspector Plugins <span class="gcount num">4</span></button>
+          <button type="button" class="gfilter" data-gcat="backups">Backups &amp; Rollback <span class="gcount num">2</span></button>
+          <button type="button" class="gfilter" data-gcat="setup">Setup &amp; Hardware <span class="gcount num">2</span></button>
+        </div>
+
+        <div class="gallery-appearance" role="group" aria-label="Screenshot appearance override">
+          <span class="gapp-label">macOS Chrome:</span>
+          <div class="gapp-pills">
+            <button type="button" class="gapp-btn active" data-gmode="auto">Match Site</button>
+            <button type="button" class="gapp-btn" data-gmode="light">Light</button>
+            <button type="button" class="gapp-btn" data-gmode="dark">Dark</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Gallery Grid (#1 Full-Width Flagship + 3 Matched 2-Col Workspace Rows + 3-Col Close-Up Row) -->
+      <div class="gallery-grid" id="galleryGrid" data-active-cat="all">
+
+        <!-- 01. Flagship Full-Width 3-Pane Workspace -->
+        <article class="gcard gcard-featured" data-cat="workspace"
+          data-shot-light="/assets/gallery/01-workspace-overview-light.png"
+          data-shot-dark="/assets/gallery/01-workspace-overview-dark.png"
+          data-shot-title="3-Pane Liquid Glass Workspace"
+          data-shot-shortcut="⌃⌘S · ⌥⌘I"
+          data-shot-desc="State-adaptive Left Sidebar with live 16:10 Running and Paused VM previews, zero-shift 50pt stationary top bar, hardware-accelerated Debian 13 XFCE desktop running Anki, and modular Right Inspector."
+          data-shot-doc="/docs/app-guide/"
+          data-shot-doc-label="macOS App & Inspector Guide">
+          <button type="button" class="gcard-media" aria-label="Zoom 3-Pane Liquid Glass Workspace screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/01-workspace-overview-light.png" width="3080" height="1302" alt="Virtual Machine Manager 3-pane workspace running Debian 13 and Anki in macOS Light mode">
+              <img class="shot-dark" src="/assets/gallery/01-workspace-overview-dark.png" width="3080" height="1302" alt="Virtual Machine Manager 3-pane workspace running Debian 13 and Anki in macOS Dark mode">
+            </div>
+            <span class="gcard-zoom">Click to inspect 2x Retina</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Workspace &amp; Desktop</span>
+              <kbd class="gcard-kbd">⌃⌘S &middot; ⌥⌘I</kbd>
+            </div>
+            <h2>3-Pane Liquid Glass Workspace &amp; Live 16:10 VM Previews</h2>
+            <p>
+              Keep dedicated Linux VMs organized by live state: <strong>Running</strong> and <strong>Paused</strong> VMs render live 16:10 desktop thumbnails in the collapsible Left Sidebar (paused VMs use <code>0%</code> Mac CPU), while <strong>Stopped</strong> VMs collapse into compact rows. Top-right lifecycle controls stay locked at invariant coordinates across every view transition.
+            </p>
+            <a class="gcard-link" href="/docs/app-guide/">macOS App &amp; Inspector Guide &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 02. Built-In Rust VT100 SSH Terminal -->
+        <article class="gcard" data-cat="workspace inspector"
+          data-shot-light="/assets/gallery/02-ssh-terminal-light.png"
+          data-shot-dark="/assets/gallery/02-ssh-terminal-dark.png"
+          data-shot-title="Built-In Rust VT100 SSH Terminal"
+          data-shot-shortcut="⌥⌘1"
+          data-shot-desc="Zero-configuration interactive SSH shell powered by a custom Rust VT100 / TrueColor terminal emulator right beside the live Debian 13 XFCE desktop."
+          data-shot-doc="/docs/ssh-networking-console/"
+          data-shot-doc-label="SSH, Ports & Serial Console">
+          <button type="button" class="gcard-media" aria-label="Zoom Built-In Rust VT100 SSH Terminal screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/02-ssh-terminal-light.png" width="3080" height="1302" loading="lazy" alt="Built-in Rust VT100 SSH terminal alongside Debian 13 XFCE developer desktop in Light mode">
+              <img class="shot-dark" src="/assets/gallery/02-ssh-terminal-dark.png" width="3080" height="1302" loading="lazy" alt="Built-in Rust VT100 SSH terminal alongside Debian 13 XFCE developer desktop in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Inspector Plugin</span>
+              <kbd class="gcard-kbd">⌥⌘1</kbd>
+            </div>
+            <h3>Built-In Rust VT100 SSH Terminal</h3>
+            <p>
+              Open instant, zero-config SSH sessions as <code>debian@&lt;guest&gt;</code> powered by VMM’s native Rust <code>xterm-256color</code> / TrueColor VT engine—with multi-tab sessions and one-click external <code>Terminal.app</code> handoff.
+            </p>
+            <a class="gcard-link" href="/docs/ssh-networking-console/">SSH, Ports &amp; Console &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 03. SQLite-Safe Encrypted Borg Backups -->
+        <article class="gcard" data-cat="backups"
+          data-shot-light="/assets/gallery/03-borg-backups-light.png"
+          data-shot-dark="/assets/gallery/03-borg-backups-dark.png"
+          data-shot-title="SQLite-Safe Encrypted Borg Backups"
+          data-shot-shortcut="⌥⌘2"
+          data-shot-desc="One-click repokey-encrypted, zstd-deduplicated Borg + borgmatic snapshots for dedicated per-app Linux VMs like Anki, GnuCash, and Vaultwarden."
+          data-shot-doc="/docs/per-app-vms-backups/"
+          data-shot-doc-label="Per-App VMs & Borg Backups">
+          <button type="button" class="gcard-media" aria-label="Zoom SQLite-Safe Encrypted Borg Backups screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/03-borg-backups-light.png" width="3080" height="1302" loading="lazy" alt="Encrypted Borg backups history inspector in Virtual Machine Manager Light mode">
+              <img class="shot-dark" src="/assets/gallery/03-borg-backups-dark.png" width="3080" height="1302" loading="lazy" alt="Encrypted Borg backups history inspector in Virtual Machine Manager Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Backups &amp; Rollback</span>
+              <kbd class="gcard-kbd">⌥⌘2</kbd>
+            </div>
+            <h3>SQLite-Safe Encrypted Borg Backups</h3>
+            <p>
+              Protect per-app VMs with deduplicated <code>repokey</code>-encrypted Borg archives stored on native guest <code>ext4</code>. Restoring any snapshot automatically saves a pre-restore safety archive first.
+            </p>
+            <a class="gcard-link" href="/docs/per-app-vms-backups/">Per-App VMs &amp; Borg Backups &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 05. ~10ms Zero-Copy APFS Checkpoints -->
+        <article class="gcard" data-cat="inspector"
+          data-shot-light="/assets/gallery/05-apfs-checkpoints-light.png"
+          data-shot-dark="/assets/gallery/05-apfs-checkpoints-dark.png"
+          data-shot-title="~10ms Zero-Copy APFS Full-VM Checkpoints"
+          data-shot-shortcut="⌥⌘3"
+          data-shot-desc="Capture disk.img, nvram, hardware configs, and live paused RAM state in ~10ms using APFS copy-on-write—even while the VM is actively running—and roll back in milliseconds."
+          data-shot-doc="/docs/app-guide/"
+          data-shot-doc-label="Checkpoints Guide">
+          <button type="button" class="gcard-media" aria-label="Zoom ~10ms Zero-Copy APFS Checkpoints screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/05-apfs-checkpoints-light.png" width="3080" height="1302" loading="lazy" alt="APFS full-VM checkpoints inspector with inline creation composer in Light mode">
+              <img class="shot-dark" src="/assets/gallery/05-apfs-checkpoints-dark.png" width="3080" height="1302" loading="lazy" alt="APFS full-VM checkpoints inspector with inline creation composer in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Inspector Plugin</span>
+              <kbd class="gcard-kbd">⌥⌘3</kbd>
+            </div>
+            <h3>~10ms Zero-Copy APFS Checkpoints</h3>
+            <p>
+              Before an agent runs <code>apt dist-upgrade</code> or untrusted migrations, snapshot the entire machine (<code>disk.img</code> + configs + live RAM state) in ~10ms with zero duplicate disk blocks and instant one-click rollback.
+            </p>
+            <a class="gcard-link" href="/docs/app-guide/">Checkpoints &amp; Inspector Guide &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 06. Persisted Localhost SSH Port Forwards -->
+        <article class="gcard" data-cat="inspector"
+          data-shot-light="/assets/gallery/06-port-forwards-light.png"
+          data-shot-dark="/assets/gallery/06-port-forwards-dark.png"
+          data-shot-title="Auto-Reconnecting Localhost Port Forwards"
+          data-shot-shortcut="⌥⌘5"
+          data-shot-desc="Bind 127.0.0.1:<hostPort> on macOS to any guest TCP port via isolated SSH tunnels that reconnect automatically on boot or resume, with inline editable port chips and one-click Open in Browser."
+          data-shot-doc="/docs/ssh-networking-console/"
+          data-shot-doc-label="Port Forwarding Guide">
+          <button type="button" class="gcard-media" aria-label="Zoom Auto-Reconnecting Localhost Port Forwards screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/06-port-forwards-light.png" width="3080" height="1302" loading="lazy" alt="Persisted localhost SSH port forwards inspector in Light mode">
+              <img class="shot-dark" src="/assets/gallery/06-port-forwards-dark.png" width="3080" height="1302" loading="lazy" alt="Persisted localhost SSH port forwards inspector in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Inspector Plugin</span>
+              <kbd class="gcard-kbd">⌥⌘5</kbd>
+            </div>
+            <h3>Persisted Localhost Port Forwards</h3>
+            <p>
+              Expose guest dev servers (<code>1111</code> Zola, <code>5173</code> Vite, <code>5432</code> Postgres) strictly on <code>127.0.0.1</code> without opening LAN ports. Tunnels persist in <code>ports.json</code>, auto-detect listening guest sockets, and reconnect on resume.
+            </p>
+            <a class="gcard-link" href="/docs/ssh-networking-console/">Networking &amp; Port Tunnels &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 07. Zero-Reboot Live VirtioFS Shared Folders -->
+        <article class="gcard" data-cat="inspector"
+          data-shot-light="/assets/gallery/07-shared-folders-light.png"
+          data-shot-dark="/assets/gallery/07-shared-folders-dark.png"
+          data-shot-title="Zero-Reboot Live VirtioFS Shared Folders"
+          data-shot-shortcut="⌥⌘6"
+          data-shot-desc="Hot-mount, toggle Read Only / Read & Write, or unmount macOS directories inside a running Debian VM in 0 ms via Apple Virtualization.framework VZMultipleDirectoryShare."
+          data-shot-doc="/docs/app-guide/"
+          data-shot-doc-label="VirtioFS Sharing Guide">
+          <button type="button" class="gcard-media" aria-label="Zoom Zero-Reboot Live VirtioFS Shared Folders screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/07-shared-folders-light.png" width="3080" height="1302" loading="lazy" alt="Live zero-reboot VirtioFS shared folders inspector in Light mode">
+              <img class="shot-dark" src="/assets/gallery/07-shared-folders-dark.png" width="3080" height="1302" loading="lazy" alt="Live zero-reboot VirtioFS shared folders inspector in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Inspector Plugin</span>
+              <kbd class="gcard-kbd">⌥⌘6</kbd>
+            </div>
+            <h3>Zero-Reboot Live VirtioFS Shared Folders</h3>
+            <p>
+              Mount Mac project directories into a running Linux VM in <code>0 ms</code> with no reboot required—defaulting to <strong>Read Only</strong> so agents can inspect host code or datasets without risking unintended host edits.
+            </p>
+            <a class="gcard-link" href="/docs/app-guide/">VirtioFS Shared Folders &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 08. Per-VM Agent Memory (SOUL.md & MEMORY.md) -->
+        <article class="gcard" data-cat="inspector"
+          data-shot-light="/assets/gallery/08-agent-memory-light.png"
+          data-shot-dark="/assets/gallery/08-agent-memory-dark.png"
+          data-shot-title="Persistent Per-VM Agent Memory (SOUL.md)"
+          data-shot-shortcut="⌥⌘7"
+          data-shot-desc="Human-editable MEMORY.md, SOUL.md, skills/*.md runbooks, and daily logs indexed locally with SQLite WAL + FTS5 BM25 and auto-bootstrapped into MCP coding agents."
+          data-shot-doc="/docs/vm-memory-plugins/"
+          data-shot-doc-label="VM Memory & Plugins">
+          <button type="button" class="gcard-media" aria-label="Zoom Persistent Per-VM Agent Memory screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/08-agent-memory-light.png" width="3080" height="1302" loading="lazy" alt="Per-VM SOUL.md and MEMORY.md agent memory editor in Light mode">
+              <img class="shot-dark" src="/assets/gallery/08-agent-memory-dark.png" width="3080" height="1302" loading="lazy" alt="Per-VM SOUL.md and MEMORY.md agent memory editor in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Inspector Plugin</span>
+              <kbd class="gcard-kbd">⌥⌘7</kbd>
+            </div>
+            <h3>Persistent Per-VM Agent Memory (<code>SOUL.md</code>)</h3>
+            <p>
+              Every VM carries its own human-editable <code>MEMORY.md</code>, <code>SOUL.md</code> invariants, and reusable <code>skills/</code> runbooks—indexed with SQLite FTS5 and injected automatically when Claude Code, Cursor, Codex, or Antigravity connects.
+            </p>
+            <a class="gcard-link" href="/docs/vm-memory-plugins/">VM Memory &amp; Plugins &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 04. Close-Up Trio 1/3: Backup Configuration & Live SQLite Rules -->
+        <article class="gcard gcard-closeup" data-cat="backups"
+          data-shot-light="/assets/gallery/04-backups-configure-light.png"
+          data-shot-dark="/assets/gallery/04-backups-configure-dark.png"
+          data-shot-title="Borgmatic Rules & SQLite Online Checkpointing"
+          data-shot-shortcut="⌥⌘2 · Configure"
+          data-shot-desc="Side-by-side view of Backups History and Configure: manage source directories, online SQLite database dumps, exclude globs, and isolated PyPI Borg + Borgmatic versions."
+          data-shot-doc="/docs/per-app-vms-backups/"
+          data-shot-doc-label="Data Safety & SQLite Guide">
+          <button type="button" class="gcard-media" aria-label="Zoom Borgmatic Rules and SQLite Configuration screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/04-backups-configure-light.png" width="1640" height="1208" loading="lazy" alt="Borgmatic source directories, SQLite databases, and exclude patterns configuration in Light mode">
+              <img class="shot-dark" src="/assets/gallery/04-backups-configure-dark.png" width="1640" height="1208" loading="lazy" alt="Borgmatic source directories, SQLite databases, and exclude patterns configuration in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Backups &amp; Rollback</span>
+              <kbd class="gcard-kbd">Configure</kbd>
+            </div>
+            <h3>Borgmatic &amp; SQLite Rules</h3>
+            <p>
+              Edit <code>/etc/borgmatic/config.yaml</code> from macOS—declaring source folders, exclude globs, and live SQLite databases for WAL-safe dumps.
+            </p>
+            <a class="gcard-link" href="/docs/per-app-vms-backups/">Data Safety &amp; SQLite Guide &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 09. Close-Up Trio 2/3: One-Click Debian Updates & Virtual Hardware -->
+        <article class="gcard gcard-closeup" data-cat="setup"
+          data-shot-light="/assets/gallery/09-updates-and-hardware-light.png"
+          data-shot-dark="/assets/gallery/09-updates-and-hardware-dark.png"
+          data-shot-title="One-Click Debian Updates & Hardware Scaling"
+          data-shot-shortcut="⌥⌘4 · ⌥⌘8"
+          data-shot-desc="Streaming non-interactive Debian 13 apt security upgrades paired with symmetric CPU, Memory, and Storage sliders that automatically online-expand guest LVM + ext4 on next boot."
+          data-shot-doc="/docs/app-guide/"
+          data-shot-doc-label="Hardware & Updates">
+          <button type="button" class="gcard-media" aria-label="Zoom One-Click Debian Updates and Hardware Settings screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/09-updates-and-hardware-light.png" width="1640" height="1000" loading="lazy" alt="Debian apt updates pane and CPU/Memory/Storage hardware settings sliders in Light mode">
+              <img class="shot-dark" src="/assets/gallery/09-updates-and-hardware-dark.png" width="1640" height="1000" loading="lazy" alt="Debian apt updates pane and CPU/Memory/Storage hardware settings sliders in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Setup &amp; Hardware</span>
+              <kbd class="gcard-kbd">⌥⌘4 &middot; ⌥⌘8</kbd>
+            </div>
+            <h3>Debian Updates &amp; Hardware</h3>
+            <p>
+              Run non-interactive Debian 13 <code>apt</code> updates, or scale <strong>CPU</strong>, <strong>Memory</strong>, and <strong>Storage</strong> up to <code>510 GB</code> with online LVM + <code>ext4</code> growth.
+            </p>
+            <a class="gcard-link" href="/docs/app-guide/">Hardware &amp; Updates Guide &rarr;</a>
+          </div>
+        </article>
+
+        <!-- 10. Close-Up Trio 3/3: Unified Plugins Window & OpenPGP Debian 13 Quick Start -->
+        <article class="gcard gcard-closeup" data-cat="setup"
+          data-shot-light="/assets/gallery/10-plugins-and-setup-light.png"
+          data-shot-dark="/assets/gallery/10-plugins-and-setup-dark.png"
+          data-shot-title="Unified Plugins Manager & OpenPGP Debian 13 Setup"
+          data-shot-shortcut="⌘,"
+          data-shot-desc="Manage custom and built-in VMM plugins globally or per VM, and bootstrap an OpenPGP-verified official Debian 13 (Trixie) golden snapshot in one click."
+          data-shot-doc="/docs/installation/"
+          data-shot-doc-label="Installation & Verification">
+          <button type="button" class="gcard-media" aria-label="Zoom Unified Plugins Window and Debian 13 Quick Start screenshot">
+            <div class="vmm-shot">
+              <img class="shot-light" src="/assets/gallery/10-plugins-and-setup-light.png" width="1840" height="1040" loading="lazy" alt="Plugins manager window and Set Up Debian 13 OpenPGP verification checklist in Light mode">
+              <img class="shot-dark" src="/assets/gallery/10-plugins-and-setup-dark.png" width="1840" height="1040" loading="lazy" alt="Plugins manager window and Set Up Debian 13 OpenPGP verification checklist in Dark mode">
+            </div>
+            <span class="gcard-zoom">Zoom</span>
+          </button>
+          <div class="gcard-body">
+            <div class="gcard-meta">
+              <span class="gcard-cat">Setup &amp; Hardware</span>
+              <kbd class="gcard-kbd">⌘,</kbd>
+            </div>
+            <h3>Plugins &amp; Debian 13 Setup</h3>
+            <p>
+              Manage all 7 built-in or custom MCP plugins via <code>⌘,</code>, and bootstrap an OpenPGP-verified official Debian 13 golden image on first run.
+            </p>
+            <a class="gcard-link" href="/docs/installation/">Installation &amp; Verification &rarr;</a>
+          </div>
+        </article>
+
+      </div>
+
+      <!-- Bottom CTA -->
+      <div class="bottom-cta" style="margin-top: 56px;">
+        <h2>Experience native Linux desktops on your Mac in minutes.</h2>
+        <p>100% free &amp; MIT open source for macOS 14 Sonoma through macOS 26 Tahoe on Apple Silicon and Intel.</p>
+        <div class="cta-row" style="margin-bottom: 0;">
+          <a class="btn btn-primary" href="{{ config.extra.github_repo }}/releases/latest">
+            Download for macOS
+          </a>
+          <a class="btn btn-secondary" href="/docs/mcp-quickstart/">
+            Connect Your AI Agent &rarr;
+          </a>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+{% endblock content %}

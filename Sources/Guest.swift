@@ -1,10 +1,10 @@
 import Foundation
 import AppKit
 import CoreGraphics
+import SQLite3
 import Virtualization
 
 enum RustBridge {
-    private static var nextCallbackID: UInt64 = 0
     private static var callbacks: [UInt64: () -> Void] = [:]
 
     static let cNotifyThunk: vmm_notify_fn = { ctx in
@@ -14,14 +14,15 @@ enum RustBridge {
     }
 
     static func registerCallback(_ handler: @escaping () -> Void) -> UInt64 {
-        let install = { () -> UInt64 in
-            nextCallbackID &+= 1
-            if nextCallbackID == 0 { nextCallbackID = 1 }
-            let id = nextCallbackID
+        let id = vmm_next_callback_id()
+        if Thread.isMainThread {
             callbacks[id] = handler
-            return id
+        } else {
+            DispatchQueue.main.async {
+                callbacks[id] = handler
+            }
         }
-        return Thread.isMainThread ? install() : DispatchQueue.main.sync(execute: install)
+        return id
     }
 
     static func unregisterCallback(_ id: UInt64) {
@@ -110,7 +111,7 @@ enum WindowMetrics {
     static let pagePad: CGFloat = 24
     static let quickStartWidth: CGFloat = 440
     static let quickStartMinHeight: CGFloat = 360
-    static let splashWidth: CGFloat = 380
+    static let splashWidth: CGFloat = 435
     static let libraryMin = CGSize(width: 660, height: 560)
     private static let fallbackStage = CGSize(width: 1280, height: 800)
 
@@ -133,6 +134,34 @@ enum WindowMetrics {
 enum Guest {
     static let user = "debian"
     static let sshPort: UInt16 = 22
+    static let liveSharesTag = "vmmshares"
+    static let liveSharesMarker = "vmmshares"
+
+    static func hasLiveSharesDevice(beside disk: URL) -> Bool {
+        let marker = disk.deletingLastPathComponent().appendingPathComponent(liveSharesMarker)
+        return FileManager.default.fileExists(atPath: marker.path)
+    }
+
+    static func makeMultipleDirectoryShare(for disk: URL) -> VZMultipleDirectoryShare {
+        guard VMMPluginsBridge.isSharesEnabled(for: disk.path) else {
+            return VZMultipleDirectoryShare(directories: [:])
+        }
+        var map: [String: VZSharedDirectory] = [:]
+        for item in Worker.shares(disk: disk) where item.enabled {
+            var isDir: ObjCBool = false
+            guard !item.tag.isEmpty,
+                  FileManager.default.fileExists(atPath: item.hostPath, isDirectory: &isDir),
+                  isDir.boolValue else {
+                continue
+            }
+            let dir = VZSharedDirectory(
+                url: URL(fileURLWithPath: item.hostPath, isDirectory: true),
+                readOnly: item.readOnly
+            )
+            map[item.tag] = dir
+        }
+        return VZMultipleDirectoryShare(directories: map)
+    }
     static let scanout = (width: 1280, height: 800)
     static let scanoutSize = CGSize(width: CGFloat(scanout.width), height: CGFloat(scanout.height))
     static let aspect = CGFloat(scanout.width) / CGFloat(scanout.height)
@@ -235,20 +264,28 @@ enum Guest {
         config.networkDevices = [try network(disk: disk, macText: prepared.mac)]
         var shared: [VZDirectorySharingDeviceConfiguration] = []
         if !isInstaller {
-            shared = Worker.shares(disk: disk).compactMap { item -> VZDirectorySharingDeviceConfiguration? in
-                var isDir: ObjCBool = false
-                guard FileManager.default.fileExists(atPath: item.hostPath, isDirectory: &isDir),
-                      isDir.boolValue,
-                      (try? VZVirtioFileSystemDeviceConfiguration.validateTag(item.tag)) != nil else {
-                    return nil
+            if hasLiveSharesDevice(beside: disk),
+               (try? VZVirtioFileSystemDeviceConfiguration.validateTag(liveSharesTag)) != nil {
+                let mux = VZVirtioFileSystemDeviceConfiguration(tag: liveSharesTag)
+                mux.share = makeMultipleDirectoryShare(for: disk)
+                shared.append(mux)
+            } else {
+                shared = Worker.shares(disk: disk).compactMap { item -> VZDirectorySharingDeviceConfiguration? in
+                    var isDir: ObjCBool = false
+                    guard item.enabled,
+                          FileManager.default.fileExists(atPath: item.hostPath, isDirectory: &isDir),
+                          isDir.boolValue,
+                          (try? VZVirtioFileSystemDeviceConfiguration.validateTag(item.tag)) != nil else {
+                        return nil
+                    }
+                    let dir = VZSharedDirectory(
+                        url: URL(fileURLWithPath: item.hostPath, isDirectory: true),
+                        readOnly: item.readOnly
+                    )
+                    let fs = VZVirtioFileSystemDeviceConfiguration(tag: item.tag)
+                    fs.share = VZSingleDirectoryShare(directory: dir)
+                    return fs
                 }
-                let dir = VZSharedDirectory(
-                    url: URL(fileURLWithPath: item.hostPath, isDirectory: true),
-                    readOnly: item.readOnly
-                )
-                let fs = VZVirtioFileSystemDeviceConfiguration(tag: item.tag)
-                fs.share = VZSingleDirectoryShare(directory: dir)
-                return fs
             }
         }
         // `vmmssh` is attached to the installer VM too: the guest's sshd reads keys only from this share,

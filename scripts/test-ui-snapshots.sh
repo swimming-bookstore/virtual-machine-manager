@@ -28,9 +28,10 @@ swiftc -warnings-as-errors -disable-sandbox \
   -framework Combine \
   -framework AppKit \
   -framework Virtualization \
+  -lsqlite3 \
   -o .build/vmm-ui-snapshots \
-  Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift \
-  Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/SidePanel.swift \
+  Sources/LibraryModel.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/GuestSession.swift Sources/Install.swift \
+  Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/GlassComponents.swift Sources/SidePanel.swift Sources/InspectorPanes.swift \
   Sources/ControlServer.swift tests/ui_snapshots.swift \
   "$STATICLIB"
 

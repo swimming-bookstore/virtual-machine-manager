@@ -20,6 +20,26 @@ const NVRAM: &str = "nvram.bin";
 const MACHINE_ID: &str = "machine-id";
 const MACHINE_KEY: &str = "id";
 const MAC_FILE: &str = "mac";
+pub const PROTECTED_MARKER: &str = "delete-protected";
+
+pub fn is_delete_protected(disk_path: &Path) -> bool {
+    disk_path
+        .parent()
+        .is_some_and(|dir| dir.join(PROTECTED_MARKER).is_file())
+}
+
+pub fn set_delete_protected(disk_path: &Path, protected: bool) -> Result<()> {
+    let dir = disk_path
+        .parent()
+        .ok_or_else(|| anyhow!("guest disk has no parent directory"))?;
+    let marker = dir.join(PROTECTED_MARKER);
+    if protected {
+        crate::write_atomic(&marker, b"protected\n")?;
+    } else {
+        let _ = fs::remove_file(&marker);
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub struct Saved {
@@ -33,6 +53,8 @@ pub struct MachineEntry {
     pub disk: String,
     pub key: String,
     pub paused: bool,
+    #[serde(rename = "deleteProtected")]
+    pub delete_protected: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
 }
@@ -82,6 +104,9 @@ pub fn describe_machine(
         "sshReady": ssh_ready,
         "sharedFolders": shares,
     });
+    if is_delete_protected(disk_path) {
+        obj["deleteProtected"] = serde_json::json!(true);
+    }
     if let Ok(sz) = crate::disk::load(disk_path) {
         obj["diskGB"] = serde_json::json!(sz.gib);
     }
@@ -155,11 +180,37 @@ fn read_trimmed_capped(path: &Path, max_chars: usize) -> String {
     }
 }
 
+fn compact_memory_preview(path: &Path, max_chars: usize) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let joined = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if joined.chars().count() <= max_chars {
+        joined
+    } else {
+        let mut s: String = joined.chars().take(max_chars).collect();
+        if let Some((idx, _)) = s.rmatch_indices(char::is_whitespace).next() {
+            if idx > max_chars / 2 {
+                s.truncate(idx);
+            }
+        }
+        s.push('…');
+        s
+    }
+}
+
 /// Summary attached to `describe_machine` when a VM has maintenance memory files or a per-VM override.
 pub fn read_vm_memory_summary(support: &Path, disk_path: &Path) -> Option<serde_json::Value> {
     let vm_dir = disk_path.parent()?;
     let memory_dir = vm_dir.join("memory");
-    let has_memory = !read_trimmed_capped(&memory_dir.join("MEMORY.md"), 16).is_empty();
+    let mem_path = memory_dir.join("MEMORY.md");
+    let has_memory = !read_trimmed_capped(&mem_path, 16).is_empty();
     let has_soul = !read_trimmed_capped(&memory_dir.join("SOUL.md"), 16).is_empty();
     let skills = vm_memory_skills(&memory_dir);
     let overridden = crate::plugin::has_machine_override(disk_path, "vmm-memory");
@@ -167,12 +218,19 @@ pub fn read_vm_memory_summary(support: &Path, disk_path: &Path) -> Option<serde_
         return None;
     }
     let enabled = crate::plugin::is_enabled_or_default(support, disk_path, "vmm-memory");
-    Some(serde_json::json!({
+    let mut obj = serde_json::json!({
         "enabled": enabled,
         "hasMemory": has_memory,
         "hasSoul": has_soul,
         "skills": skills,
-    }))
+    });
+    if enabled && has_memory {
+        let preview = compact_memory_preview(&mem_path, 240);
+        if !preview.is_empty() {
+            obj["summary"] = serde_json::json!(preview);
+        }
+    }
+    Some(obj)
 }
 
 /// Compact maintenance memory snapshot auto-injected once per VM session by `McpServer`.
@@ -312,6 +370,7 @@ pub fn clone_machine_from(
             NVRAM,
             crate::hardware::FILE,
             crate::share::FILE,
+            crate::ports::FILE,
             crate::plugin::MACHINE_FILE,
             crate::backup::PASSPHRASE_FILE,
             crate::backup::SNAPSHOTS_CACHE_FILE,
@@ -411,7 +470,9 @@ pub fn rename_machine(support: &Path, disk: &Path, name: &str) -> Result<Saved> 
     Ok(saved(&dest))
 }
 
-/// Delete a clone. The folder under machines/ goes away. The snapshot is not a clone.
+/// Delete a clone. Refuses if `delete-protected` is set. For real user VMs in the default
+/// Application Support directory, moves the VM folder into macOS `~/.Trash` so code, checkpoints,
+/// and memory remain recoverable from Finder instead of being permanently unlinked.
 pub fn delete_machine(support: &Path, disk: &Path) -> Result<Saved> {
     let src = machine_dir(support, disk)?;
     let name = src
@@ -420,16 +481,40 @@ pub fn delete_machine(support: &Path, disk: &Path) -> Result<Saved> {
         .unwrap_or_default()
         .to_string();
     let src_disk = src.join(DISK);
+    if is_delete_protected(&src_disk) {
+        bail!(
+            "virtual machine '{name}' is delete-protected to prevent accidental code/data loss (unlock with virtual_machine_control action='unprotect' first if you truly intend to remove it)"
+        );
+    }
     let key = machine_key_for_disk(&src_disk).unwrap_or_else(|| name.clone());
     let enabled_plugins = crate::plugin::enabled_ids_for_machine(support, &src_disk);
     let saved = saved(&src);
-    fs::remove_dir_all(&src).map_err(|err| anyhow!("cannot delete {}: {err}", src.display()))?;
+    remove_or_trash_machine_dir(support, &src, &name)?;
     crate::plugin::notify_selected(
         support,
         &enabled_plugins,
         &crate::plugin::LifecycleEvent::Delete { key, name },
     );
     Ok(saved)
+}
+
+fn remove_or_trash_machine_dir(support: &Path, src: &Path, name: &str) -> Result<()> {
+    if support == crate::support_dir() {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let trash = home.join(".Trash");
+            if trash.is_dir() {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let dest = trash.join(format!("{name} ({ts})"));
+                if fs::rename(src, &dest).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(src).map_err(|err| anyhow!("cannot delete {}: {err}", src.display()))
 }
 
 /// The clone directory that owns this disk. Only machines/<name>/disk.img can move.
@@ -457,6 +542,10 @@ fn machine_dir(support: &Path, disk: &Path) -> Result<PathBuf> {
         bail!("that virtual machine is missing");
     }
     Ok(parent.to_path_buf())
+}
+
+pub(crate) fn place_file(from: &Path, to: &Path) -> Result<()> {
+    place(from, to)
 }
 
 fn copy_beside(src: &Path, dest: &Path, names: &[&str]) -> Result<()> {
@@ -532,6 +621,7 @@ pub fn prepare_boot(disk: &Path) {
     let _ = crate::authorized_keys::sync_share_file(disk);
     let _ = crate::write_atomic(&dir.join("vsock"), b"1\n");
     let _ = crate::write_atomic(&dir.join(crate::console::MARKER), b"1\n");
+    let _ = crate::write_atomic(&dir.join(crate::share::MUX_MARKER), b"1\n");
     if dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("machines")) {
         if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
             let key = ensure_machine_key(dir);
@@ -660,12 +750,14 @@ pub fn list_machines(support: &Path) -> Vec<MachineEntry> {
         if disk.is_file() {
             let key = ensure_machine_key(&dir);
             let paused = pause::is_paused(&disk);
+            let delete_protected = is_delete_protected(&disk);
             let preview = pause::preview_path(&disk);
             found.push(MachineEntry {
                 name,
                 disk: disk.display().to_string(),
                 key,
                 paused,
+                delete_protected,
                 preview,
             });
         }

@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block content %}
+<main class="shell-container">
+  <div class="docs-layout">
+    {% include "partials/docs-sidebar.html" %}
+
+    <article class="docs-main">
+      {% if page.extra.category %}
+      <div class="docs-eyebrow">{{ page.extra.category }}</div>
+      {% endif %}
+
+      <header class="docs-header">
+        <h1 id="page-title">{{ page.title }}</h1>
+        {% if page.description %}
+        <p class="docs-lead">{{ page.description }}</p>
+        {% endif %}
+      </header>
+
+      <div class="prose">
+        {{ page.content | safe }}
+      </div>
+
+      <div class="docs-meta-foot">
+        <a href="{{ config.extra.github_edit_base }}{{ page.relative_path }}" target="_blank" rel="noopener">
+          Edit this page on GitHub &rarr;
+        </a>
+        <span>Press <code>&#8984;K</code> to search</span>
+      </div>
+
+      {% if page.lower or page.higher %}
+      <nav class="docs-pager" aria-label="Pagination">
+        {% if page.lower %}
+        <a class="pager-card prev" href="{{ page.lower.path }}">
+          <span class="pager-dir">&lsaquo; Previous</span>
+          <span class="pager-title">{{ page.lower.title }}</span>
+        </a>
+        {% else %}
+        <div></div>
+        {% endif %}
+
+        {% if page.higher %}
+        <a class="pager-card next" href="{{ page.higher.path }}">
+          <span class="pager-dir">Next &rsaquo;</span>
+          <span class="pager-title">{{ page.higher.title }}</span>
+        </a>
+        {% endif %}
+      </nav>
+      {% endif %}
+    </article>
+
+    {% if page.toc and page.toc | length > 0 %}
+    <aside class="docs-toc" aria-label="On this page">
+      <div class="toc-heading">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="15" y2="12"/><line x1="3" y1="18" x2="18" y2="18"/></svg>
+        <span>On this page</span>
+      </div>
+      <ul class="toc-list">
+        {% for h2 in page.toc %}
+        <li class="toc-h2"><a href="#{{ h2.id }}">{{ h2.title }}</a></li>
+        {% if h2.children %}
+          {% for h3 in h2.children %}
+          <li class="toc-h3"><a href="#{{ h3.id }}">{{ h3.title }}</a></li>
+          {% endfor %}
+        {% endif %}
+        {% endfor %}
+      </ul>
+    </aside>
+    {% endif %}
+  </div>
+</main>
+{% endblock content %}

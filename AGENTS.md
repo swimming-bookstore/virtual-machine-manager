@@ -10,7 +10,7 @@ This file is the authoritative instruction contract for AI coding agents working
 
 **Never make unrequested or surprise UI changes, and always show a visual UI mockup for user approval before implementing any UI redesign or new screen/sheet.**
 
-1. Before editing any SwiftUI/AppKit view in `Sources/`, **read [`docs/ui-spec.md`](docs/ui-spec.md)** first, and use the approved interactive mockup [`docs/mockups/liquid-glass.html`](docs/mockups/liquid-glass.html) as the visual reference.
+1. Before editing any SwiftUI/AppKit view in `Sources/`, **read [`docs/ui-spec.md`](docs/ui-spec.md)** first, and use the approved interactive mockup [`docs/mockups/app-ui.html`](docs/mockups/app-ui.html) as the visual reference.
 2. **UI Mockup First**: For any UI redesign, layout change, or new screen/sheet, **present an interactive visual mockup** (e.g., an HTML mockup artifact matching the macOS inspector/sheet layout and interactive states) and **wait for explicit user approval** before editing any SwiftUI/AppKit views in `Sources/`.
 3. Do **not** add, remove, rename, or restyle controls, labels, sliders, popups, sheets, alerts, or toolbar items unless:
    - The user explicitly asked for and approved the mockup/change, **and**
@@ -57,10 +57,10 @@ Follow Apple's official [Human Interface Guidelines — Patterns](https://develo
   swiftc -warnings-as-errors -disable-sandbox \
     -module-cache-path target/swift-module-cache -pch-output-dir target/swift-pch \
     -target "$(uname -m)-apple-macosx14.0" -import-objc-header Sources/Bridge.h \
-    -framework SwiftUI -framework Combine -framework AppKit -framework Virtualization \
+    -framework SwiftUI -framework Combine -framework AppKit -framework Virtualization -lsqlite3 \
     -o .build/vmm-app-tests \
-    Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift \
-    Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/SidePanel.swift \
+    Sources/LibraryModel.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/GuestSession.swift Sources/Install.swift \
+    Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/GlassComponents.swift Sources/SidePanel.swift Sources/InspectorPanes.swift \
     Sources/ControlServer.swift tests/app_test.swift target/release/libvirtual_machine_worker.a
   .build/vmm-app-tests
   ```
