@@ -1,4 +1,4 @@
-name: Deploy Website (vmm.whs.hk)
+name: Check Website (vmm.whs.hk)
 
 on:
   push:
@@ -10,19 +10,28 @@ on:
       - "docs/assets/**"
       - "Resources/AppIcon.png"
       - "scripts/build-site.sh"
+      - "wrangler.jsonc"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - "docs/assets/**"
+      - "Resources/AppIcon.png"
+      - "scripts/build-site.sh"
+      - "wrangler.jsonc"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
   contents: read
-  deployments: write
 
 concurrency:
-  group: "pages"
+  group: "site-check-${{ github.ref }}"
   cancel-in-progress: true
 
 jobs:
-  deploy:
+  check:
+    name: Check & Build Zola Site
     runs-on: ubuntu-latest
     env:
       ZOLA_VERSION: "v0.23.6"
@@ -32,10 +41,3 @@ jobs:
 
       - name: Check and build Zola site
         run: bash scripts/build-site.sh
-
-      - name: Deploy to Cloudflare Pages
-        uses: cloudflare/wrangler-action@v3
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy _site --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'virtual-machine-manager' }} --branch=${{ github.ref_name }}
