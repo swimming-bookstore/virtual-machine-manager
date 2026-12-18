@@ -1,0 +1,931 @@
+import SwiftUI
+import Combine
+import AppKit
+
+extension Notification.Name {
+    static let libraryDidChange = Notification.Name("LibraryDidChange")
+    /// Menu bar: toggle the active workspace window's left sidebar (⌃⌘S).
+    static let vmmToggleSidebar = Notification.Name("VMMToggleSidebar")
+    /// Menu bar: toggle the active workspace window's right inspector (⌥⌘I).
+    static let vmmToggleInspector = Notification.Name("VMMToggleInspector")
+    /// Menu bar: focus the left sidebar's Search field (⌘F).
+    static let vmmFocusSearch = Notification.Name("VMMFocusSearch")
+    /// Menu bar: select an inspector tool (`MachineSideTool.rawValue`) and show the inspector (⌥⌘1–⌥⌘8).
+    static let vmmSelectInspectorTool = Notification.Name("VMMSelectInspectorTool")
+    /// Menu bar / Top bar: ask the visible guest pane for `object` (disk path) to confirm Stop.
+    static let vmmRequestStop = Notification.Name("VMMRequestStop")
+    /// Legacy notifications kept for compatibility.
+    static let vmmNewTab = Notification.Name("VMMNewTab")
+    static let vmmCloseTab = Notification.Name("VMMCloseTab")
+    static let vmmSelectNextTab = Notification.Name("VMMSelectNextTab")
+    static let vmmSelectPreviousTab = Notification.Name("VMMSelectPreviousTab")
+    static let vmmSelectTabIndex = Notification.Name("VMMSelectTabIndex")
+    /// Broadcast when global or per-VM plugin enablement or installation changes.
+    static let vmmPluginsChanged = Notification.Name("VMMPluginsChanged")
+    static let vmmInspectorPinsChanged = Notification.Name("VMMInspectorPinsChanged")
+    /// Broadcast when a VM's VirtioFS shared folders (`shares.json`) change in the UI.
+    static let vmmSharesChanged = Notification.Name("VMMSharesChanged")
+    /// Broadcast when a VM's persisted SSH port forwards (`ports.json`) change in the UI.
+    static let vmmPortsChanged = Notification.Name("VMMPortsChanged")
+    /// Broadcast when a VM's APFS checkpoints change, or immediately before/after an in-place checkpoint restore.
+    static let vmmCheckpointsChanged = Notification.Name("VMMCheckpointsChanged")
+    /// Broadcast when a VM's maintenance memory (`MEMORY.md`, `SOUL.md`, `skills/`, `daily/`) changes.
+    static let vmmMemoryChanged = Notification.Name("VMMMemoryChanged")
+    static let vmmPrepareCheckpointRestore = Notification.Name("VMMPrepareCheckpointRestore")
+    static let vmmCheckpointRestored = Notification.Name("VMMCheckpointRestored")
+    /// Broadcast when a VM's Delete Protection state (`delete-protected`) changes in Settings or elsewhere.
+    static let vmmDeleteProtectionChanged = Notification.Name("VMMDeleteProtectionChanged")
+}
+
+struct Machine: Identifiable, Hashable {
+    let name: String
+    let disk: String
+    /// Kept across a rename so the open guest is not created again.
+    var key: String
+    var deleteProtected = false
+    var id: String { key }
+}
+
+final class LibraryModel: ObservableObject {
+    @Published var machines: [Machine] = []
+    @Published private(set) var pinnedMachineKeys: Set<String> = []
+    @Published var selected: String? {
+        didSet {
+            guard selected != oldValue else { return }
+            if let disk = selected {
+                reopenAsNewTab = false
+                let s = session(for: disk)
+                if detailSlot.session !== s { detailSlot.select(s) }
+                let t = sideTabs(for: disk)
+                if detailSideTabsSlot.session !== t { detailSideTabsSlot.select(t) }
+            } else {
+                detailSlot.select(GuestSession())
+                detailSideTabsSlot.select(MachineSideTabs())
+            }
+        }
+    }
+    let detailSlot = GuestSlot()
+    let detailSideTabsSlot = SideTabsSlot()
+    private var windowSlots: [String: GuestSlot] = [:]
+    private var windowSideTabsSlots: [String: SideTabsSlot] = [:]
+    @Published var error: String?
+    @Published var cloning = false
+    @Published var naming = false
+    @Published var renaming = false
+    @Published var deleting = false
+    /// Mirrors the key workspace window's left sidebar & right inspector visibility for the View menu titles.
+    @Published var sidebarShown = true
+    @Published var inspectorShown = false
+    /// A failed delete. Shown as an "OK" error alert; the confirmation alert has already closed.
+    @Published var deleteError: String?
+    /// Disk for which `Delete…` was requested while Delete Protection is enabled; shows the `Open Settings` alert.
+    @Published var deleteProtectedAlertDisk: String?
+    static let defaultMinDiskGB = 8
+    static let defaultMaxDiskGB = 510
+
+    @Published var draftName = "My Debian"
+    @Published var draftCPU = GuestHardware.defaultCPU
+    @Published var draftMemoryGB = GuestHardware.defaultMemoryGB
+    @Published var draftDiskGB = LibraryModel.defaultMinDiskGB
+    @Published var draftAutoStart = true
+    @Published var draftDeleteProtected = true
+    /// Disk being renamed or deleted. The folder under machines/ moves or goes away.
+    private(set) var renamingDisk: String?
+    private(set) var deletingDisk: String?
+    @Published var snapshotReady = SupportDir.goldenReady
+    /// The wizard asked to open the main window. That window may not exist yet, so the notification can be missed.
+    private static var pendingFirstName = false
+    static var hasPendingFirstName: Bool { pendingFirstName }
+    /// Running clones. The detail view is one machine; this keeps the others alive.
+    private var sessions: [String: GuestSession] = [:]
+    private var sessionStateCancellables: [String: AnyCancellable] = [:]
+    private var sideTabsByMachine: [String: MachineSideTabs] = [:]
+    private var libraryObserver: NSObjectProtocol?
+    private var deleteProtectionObserver: NSObjectProtocol?
+    /// Tracks which machine keys each open workspace window currently displays.
+    @Published private(set) var openBrowserWindows: [UUID: Set<String>] = [:]
+    var reopenAsNewTab = false
+
+    var browserWindowCount: Int { openBrowserWindows.count }
+
+    func registerBrowserWindow(_ windowID: UUID, machineKeys: Set<String>) {
+        if openBrowserWindows[windowID] != machineKeys {
+            openBrowserWindows[windowID] = machineKeys
+        }
+    }
+
+    func unregisterBrowserWindow(_ windowID: UUID) {
+        openBrowserWindows.removeValue(forKey: windowID)
+    }
+
+    func markClosedLastTab(windowID: UUID) {
+        unregisterBrowserWindow(windowID)
+        if openBrowserWindows.isEmpty {
+            reopenAsNewTab = true
+            selected = nil
+        }
+    }
+
+    func otherWindowMachineKeys(excluding windowID: UUID) -> Set<String> {
+        var result: Set<String> = []
+        for (id, keys) in openBrowserWindows where id != windowID {
+            result.formUnion(keys)
+        }
+        return result
+    }
+
+    private static let pinnedMachinesFilename = "pinned-machines.json"
+
+    private static func pinnedMachinesURL(in dir: URL = SupportDir.url) -> URL {
+        dir.appendingPathComponent(pinnedMachinesFilename)
+    }
+
+    private static func loadPinnedMachineKeys(in dir: URL = SupportDir.url) -> Set<String> {
+        let url = pinnedMachinesURL(in: dir)
+        guard let data = try? Data(contentsOf: url),
+              let keys = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return Set(keys.filter { !$0.isEmpty })
+    }
+
+    private static func savePinnedMachineKeys(_ keys: Set<String>, in dir: URL = SupportDir.url) {
+        let url = pinnedMachinesURL(in: dir)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(keys.sorted())
+            try data.write(to: url, options: .atomic)
+        } catch {
+            // Non-fatal UI preference write failure.
+        }
+    }
+
+    func isPinned(_ key: String) -> Bool {
+        pinnedMachineKeys.contains(key)
+    }
+
+    func setPinned(_ key: String, pinned: Bool) {
+        guard !key.isEmpty else { return }
+        var updated = pinnedMachineKeys
+        if pinned {
+            updated.insert(key)
+        } else {
+            updated.remove(key)
+        }
+        guard updated != pinnedMachineKeys else { return }
+        pinnedMachineKeys = updated
+        Self.savePinnedMachineKeys(updated)
+    }
+
+    func togglePin(_ key: String) {
+        setPinned(key, pinned: !isPinned(key))
+    }
+
+    func isDeleteProtected(_ disk: String) -> Bool {
+        if let machine = machines.first(where: { $0.disk == disk }) {
+            return machine.deleteProtected
+        }
+        return Worker.isDeleteProtected(disk: URL(fileURLWithPath: disk))
+    }
+
+    func setDeleteProtected(_ disk: String, protected: Bool) {
+        if let err = Worker.setDeleteProtected(disk: URL(fileURLWithPath: disk), protected: protected) {
+            deleteError = err
+        }
+        refresh()
+        NotificationCenter.default.post(name: .vmmDeleteProtectionChanged, object: disk)
+    }
+
+    func toggleDeleteProtected(_ disk: String) {
+        setDeleteProtected(disk, protected: !isDeleteProtected(disk))
+    }
+
+    init() {
+        pinnedMachineKeys = Self.loadPinnedMachineKeys()
+        libraryObserver = NotificationCenter.default.addObserver(
+            forName: .libraryDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, let disk = note.object as? String else { return }
+            self.refresh()
+            if disk == "prepare" {
+                // Pre-loads snapshotReady = true before transitioning into the workspace window.
+            } else if disk == "name" {
+                self.askFromWizard()
+            } else {
+                self.selected = disk
+            }
+        }
+        deleteProtectionObserver = NotificationCenter.default.addObserver(
+            forName: .vmmDeleteProtectionChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refresh()
+        }
+    }
+
+    deinit {
+        if let libraryObserver {
+            NotificationCenter.default.removeObserver(libraryObserver)
+        }
+        if let deleteProtectionObserver {
+            NotificationCenter.default.removeObserver(deleteProtectionObserver)
+        }
+    }
+
+    func appear() {
+        refresh()
+    }
+
+    func offerFirstName() {
+        appear()
+        guard Self.pendingFirstName else { return }
+        askFromWizard()
+    }
+
+    func noteBlankMachine(_: Bool) {}
+
+    func askFromWizard() {
+        Self.pendingFirstName = false
+        guard machines.isEmpty else { return }
+        askName()
+    }
+
+    static func noteWizardAsk() {
+        pendingFirstName = true
+    }
+
+    /// Formats a search query (e.g. `anki`) as `My Debian anki`, avoiding double prefixes.
+    static func prefilledName(from query: String) -> String {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return Worker.suggestName() }
+        if trimmed.lowercased().hasPrefix("my debian") {
+            return trimmed
+        }
+        return "My Debian \(trimmed)"
+    }
+
+    /// Live client-side validation for New Virtual Machine and Rename Virtual Machine sheets.
+    func validateCandidateName(_ raw: String, excludingDisk: String? = nil) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed == "." || trimmed == ".." || trimmed.contains("/") || trimmed.contains("\\") {
+            return "Name cannot contain slashes or be a relative dot path."
+        }
+        let conflict = machines.contains { machine in
+            if let excludingDisk, machine.disk == excludingDisk { return false }
+            return machine.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }
+        if conflict {
+            return "A virtual machine named “\(trimmed)” already exists."
+        }
+        return nil
+    }
+
+    /// Opens the New Virtual Machine sheet with clean defaults.
+    func askName() {
+        guard !cloning, !naming, !renaming, !deleting, snapshotReady else { return }
+        let clamped = GuestHardware.clamp(
+            cpuCount: GuestHardware.defaultCPU,
+            memoryGB: GuestHardware.defaultMemoryGB
+        )
+        naming = true
+        draftName = Worker.suggestName()
+        draftCPU = clamped.cpu
+        draftMemoryGB = clamped.memoryGB
+        draftDiskGB = Self.defaultMinDiskGB
+        draftAutoStart = true
+        draftDeleteProtected = true
+        error = nil
+    }
+
+    /// Opens the New Virtual Machine sheet, optionally pre-filling the name from a search query.
+    func cloneNew(prefillName: String? = nil) {
+        guard !cloning, !renaming, !deleting, snapshotReady else { return }
+        if !naming {
+            askName()
+        }
+        if let prefill = prefillName?.trimmingCharacters(in: .whitespacesAndNewlines), !prefill.isEmpty {
+            draftName = Self.prefilledName(from: prefill)
+        }
+    }
+
+    func cancelName() {
+        naming = false
+        renaming = false
+        renamingDisk = nil
+        error = nil
+    }
+
+    func cancelDelete() {
+        deleting = false
+        deletingDisk = nil
+        error = nil
+    }
+
+    func askDelete(_ disk: String) {
+        guard !cloning, !naming, !renaming, !deleting else { return }
+        guard let machine = machines.first(where: { $0.disk == disk }) else { return }
+        if machine.deleteProtected {
+            deleteProtectedAlertDisk = disk
+            return
+        }
+        deleteProtectedAlertDisk = nil
+        deletingDisk = disk
+        deleting = true
+        error = nil
+    }
+
+    func dismissDeleteProtectedAlert() {
+        deleteProtectedAlertDisk = nil
+    }
+
+    func askRename(_ disk: String) {
+        guard !cloning, !naming, !renaming, !deleting else { return }
+        guard let machine = machines.first(where: { $0.disk == disk }) else { return }
+        renamingDisk = disk
+        renaming = true
+        draftName = machine.name
+        error = nil
+    }
+
+    func createNamed() {
+        let typed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if typed.isEmpty { return }
+        if let validationError = validateCandidateName(typed, excludingDisk: renaming ? renamingDisk : nil) {
+            error = validationError
+            return
+        }
+        if renaming {
+            rename(to: typed)
+        } else {
+            create(name: typed)
+        }
+    }
+
+    private func rename(to name: String) {
+        guard let disk = renamingDisk, !cloning else { return }
+        if let current = machines.first(where: { $0.disk == disk }), current.name == name {
+            renaming = false
+            renamingDisk = nil
+            error = nil
+            return
+        }
+        cloning = true
+        error = nil
+        let dir = SupportDir.url
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = Worker.renameMachine(dir: dir, disk: disk, name: name)
+            DispatchQueue.main.async {
+                self.cloning = false
+                switch result {
+                case .success(let next):
+                    self.renaming = false
+                    self.renamingDisk = nil
+                    self.refresh()
+                    self.selected = next
+                case .failure(let message):
+                    self.error = message
+                }
+            }
+        }
+    }
+
+    func confirmDelete() {
+        guard let disk = deletingDisk ?? selected, !cloning, deleting else { return }
+        guard machines.contains(where: { $0.disk == disk }) else {
+            deleting = false
+            deletingDisk = nil
+            return
+        }
+        cloning = true
+        error = nil
+        let dir = SupportDir.url
+        release(disk) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Worker.deleteMachine(dir: dir, disk: disk)
+                DispatchQueue.main.async {
+                    self.cloning = false
+                    self.deleting = false
+                    self.deletingDisk = nil
+                    switch result {
+                    case .success: self.refresh()
+                    case .failure(let message): self.deleteError = message
+                    }
+                }
+            }
+        }
+    }
+
+    private func sessionKey(for disk: String) -> String {
+        if let key = machines.first(where: { $0.disk == disk })?.key {
+            return key
+        }
+        let vmDir = URL(fileURLWithPath: disk).deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath: vmDir.path) else {
+            return disk
+        }
+        return Worker.status(disk: URL(fileURLWithPath: disk)).key ?? disk
+    }
+
+    private func release(_ disk: String, completion: (() -> Void)? = nil) {
+        let key = sessionKey(for: disk)
+        windowSlots.removeValue(forKey: key)
+        windowSideTabsSlots.removeValue(forKey: key)
+        sessionStateCancellables.removeValue(forKey: key)
+        sideTabsByMachine.removeValue(forKey: key)?.disconnectAll()
+        guard let session = sessions.removeValue(forKey: key) else {
+            completion?()
+            return
+        }
+        session.releaseScreen()
+        session.stop(completion: completion)
+    }
+
+    func setDedicatedWindow(_ disk: String, open: Bool) {
+        let key = sessionKey(for: disk)
+        sessions[key]?.inDedicatedWindow = open
+    }
+
+    private func create(name: String?) {
+        if let name, name.isEmpty { return }
+        guard !cloning, snapshotReady else { return }
+        cloning = true
+        error = nil
+        let dir = SupportDir.url
+        let hardware = GuestHardware.clamp(cpuCount: draftCPU, memoryGB: draftMemoryGB)
+        let diskGB = min(max(draftDiskGB, Self.defaultMinDiskGB), Self.defaultMaxDiskGB)
+        let autoStart = draftAutoStart
+        let deleteProtected = draftDeleteProtected
+        DispatchQueue.global(qos: .userInitiated).async {
+            self.create(
+                name: name,
+                dir: dir,
+                cpu: hardware.cpu,
+                memoryGB: hardware.memoryGB,
+                diskGB: diskGB,
+                autoStart: autoStart,
+                deleteProtected: deleteProtected
+            )
+        }
+    }
+
+    private func create(
+        name: String?,
+        dir: URL,
+        cpu: Int,
+        memoryGB: Int,
+        diskGB: Int,
+        autoStart: Bool,
+        deleteProtected: Bool
+    ) {
+        let result = Worker.cloneMachine(dir: dir, name: name)
+        if case .success(let disk) = result {
+            let diskURL = URL(fileURLWithPath: disk)
+            if cpu != GuestHardware.defaultCPU || memoryGB != GuestHardware.defaultMemoryGB {
+                _ = Worker.hardware(disk: diskURL, cpu: cpu, memoryGB: memoryGB)
+            }
+            if diskGB > Self.defaultMinDiskGB {
+                _ = Worker.resizeDisk(disk: diskURL, gb: diskGB)
+            }
+            if deleteProtected {
+                _ = Worker.setDeleteProtected(disk: diskURL, protected: true)
+            }
+        }
+        DispatchQueue.main.async {
+            self.cloning = false
+            switch result {
+            case .success(let disk):
+                self.refresh()
+                self.selected = disk
+                self.naming = false
+                if autoStart {
+                    self.session(for: disk).bootDisk(disk, pointer: true)
+                }
+            case .failure(let message):
+                self.naming = name != nil
+                self.error = message
+            }
+        }
+    }
+
+    func refresh() {
+        let status = Worker.status(dir: SupportDir.url)
+        snapshotReady = status.goldenReady
+        let found = status.machines.map { item in
+            Machine(
+                name: item.name,
+                disk: item.disk,
+                key: item.key ?? item.disk,
+                deleteProtected: item.deleteProtected ?? false
+            )
+        }
+        let liveKeys = Set(found.map(\.key))
+        if machines != found {
+            machines = found
+        }
+        let prunedPins = pinnedMachineKeys.intersection(liveKeys)
+        if prunedPins != pinnedMachineKeys {
+            pinnedMachineKeys = prunedPins
+            Self.savePinnedMachineKeys(prunedPins)
+        }
+        for key in sessions.keys.filter({ !liveKeys.contains($0) }) {
+            sessions[key]?.stop()
+            sessions.removeValue(forKey: key)
+            sessionStateCancellables.removeValue(forKey: key)
+            windowSlots.removeValue(forKey: key)
+        }
+        for key in sideTabsByMachine.keys.filter({ !liveKeys.contains($0) }) {
+            sideTabsByMachine[key]?.disconnectAll()
+            sideTabsByMachine.removeValue(forKey: key)
+            windowSideTabsSlots.removeValue(forKey: key)
+        }
+        for item in status.machines {
+            let key = item.key ?? item.disk
+            sideTabsByMachine[key]?.retarget(item.disk)
+            if let existing = sessions[key] {
+                existing.retarget(item.disk)
+                existing.syncIdleFromWorker(
+                    disk: item.disk,
+                    paused: item.paused ?? false,
+                    previewPath: item.preview
+                )
+            } else {
+                let created = GuestSession(
+                    disk: item.disk,
+                    paused: item.paused ?? false,
+                    previewPath: item.preview
+                )
+                bindGuestCallbacks(created, key: key)
+                sessions[key] = created
+            }
+        }
+        if let current = selected {
+            if !found.contains(where: { $0.disk == current }) {
+                selected = found.first?.disk
+            } else {
+                detailSlot.select(session(for: current))
+                detailSideTabsSlot.select(sideTabs(for: current))
+            }
+        }
+    }
+
+    func windowSlot(for machineKey: String, disk: String) -> GuestSlot {
+        let current = session(for: disk)
+        if let slot = windowSlots[machineKey] {
+            slot.select(current)
+            return slot
+        }
+        let slot = GuestSlot(current)
+        windowSlots[machineKey] = slot
+        return slot
+    }
+
+    func windowSideTabsSlot(for machineKey: String, disk: String) -> SideTabsSlot {
+        let current = sideTabs(for: disk)
+        if let slot = windowSideTabsSlots[machineKey] {
+            slot.select(current)
+            return slot
+        }
+        let slot = SideTabsSlot(current)
+        windowSideTabsSlots[machineKey] = slot
+        return slot
+    }
+
+    private func bindGuestCallbacks(_ guest: GuestSession, key: String) {
+        guest.onStopOrPause = { [weak self] isPaused in
+            self?.sideTabsByMachine[key]?.stopAllForGuestHalt(paused: isPaused)
+        }
+        sessionStateCancellables[key] = Publishers.MergeMany(
+            guest.$stopped.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            guest.$paused.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            guest.$starting.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            guest.$pausing.dropFirst().map { _ in () }.eraseToAnyPublisher(),
+            guest.$stopping.dropFirst().map { _ in () }.eraseToAnyPublisher()
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
+    }
+
+    func session(for disk: String) -> GuestSession {
+        let key = sessionKey(for: disk)
+        if let existing = sessions[key] {
+            existing.retarget(disk)
+            return existing
+        }
+        let created = GuestSession(disk: disk)
+        bindGuestCallbacks(created, key: key)
+        sessions[key] = created
+        return created
+    }
+
+    func sideTabs(for disk: String) -> MachineSideTabs {
+        let key = sessionKey(for: disk)
+        if let existing = sideTabsByMachine[key] {
+            existing.retarget(disk)
+            return existing
+        }
+        let created = MachineSideTabs(disk: disk)
+        sideTabsByMachine[key] = created
+        return created
+    }
+
+    func shellSession(for disk: String) -> ShellSession {
+        sideTabs(for: disk).ensureTerminalSession()
+    }
+
+    var hasRunningMachinesToPause: Bool {
+        sessions.values.contains(where: \.needsPauseOnQuit)
+    }
+
+    @discardableResult
+    func pauseRunningMachines(completion: @escaping () -> Void) -> Bool {
+        let targets = sessions.values.filter(\.needsPauseOnQuit)
+        guard !targets.isEmpty else { return false }
+        var remaining = targets.count
+        var done = false
+        let oneFinished: () -> Void = {
+            guard !done else { return }
+            remaining -= 1
+            if remaining <= 0 {
+                done = true
+                completion()
+            }
+        }
+        for session in targets {
+            session.pauseGuest {
+                if Thread.isMainThread {
+                    oneFinished()
+                } else {
+                    DispatchQueue.main.async(execute: oneFinished)
+                }
+            }
+        }
+        return true
+    }
+
+    func resolveMachine(_ query: String) -> Machine? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return nil }
+        if let exact = machines.first(where: { $0.name == q || $0.key == q || $0.disk == q }) {
+            return exact
+        }
+        let ci = machines.filter { $0.name.caseInsensitiveCompare(q) == .orderedSame }
+        return ci.count == 1 ? ci.first : nil
+    }
+
+    func machineState(for disk: String) -> String {
+        let s = session(for: disk)
+        if s.pausing { return "pausing" }
+        if s.stopping { return "stopping" }
+        if s.starting { return "starting" }
+        if s.paused { return "paused" }
+        if !s.stopped { return "running" }
+        return GuestPause.isPaused(beside: URL(fileURLWithPath: disk)) ? "paused" : "stopped"
+    }
+
+    func removeHeadless(_ disk: String) -> String? {
+        release(disk)
+        let result = Worker.deleteMachine(dir: SupportDir.url, disk: disk)
+        switch result {
+        case .success:
+            refresh()
+            return nil
+        case .failure(let message):
+            refresh()
+            return message
+        }
+    }
+
+    func renameHeadless(_ disk: String, to name: String) -> ClonedDisk {
+        let wasSelected = (selected == disk)
+        let result = Worker.renameMachine(dir: SupportDir.url, disk: disk, name: name)
+        if case .success(let next) = result {
+            refresh()
+            if wasSelected { selected = next }
+        }
+        return result
+    }
+}
+
+/// Defers app termination while running virtual machines save their paused state to disk.
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var library: LibraryModel?
+    private var controlServer: ControlServer?
+    private var terminating = false
+    var replyToTerminate: ((NSApplication, Bool) -> Void)?
+    var terminationTimeout: TimeInterval = 60
+
+    func bind(_ model: LibraryModel) {
+        if library !== model {
+            library = model
+            controlServer?.stop()
+            if ProcessInfo.processInfo.environment["VMM_DISABLE_CONTROL_SERVER"] != "1" {
+                controlServer = ControlServer(library: model)
+            }
+        }
+    }
+
+    func applicationWillTerminate(_: Notification) {
+        controlServer?.stop()
+        controlServer = nil
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminating {
+            return .terminateLater
+        }
+        guard let library, library.hasRunningMachinesToPause else {
+            return .terminateNow
+        }
+        terminating = true
+        var replied = false
+        let finish: () -> Void = { [weak self] in
+            guard !replied else { return }
+            replied = true
+            DispatchQueue.main.async {
+                if let custom = self?.replyToTerminate {
+                    self?.terminating = false
+                    custom(sender, true)
+                } else {
+                    sender.reply(toApplicationShouldTerminate: true)
+                }
+            }
+        }
+        let started = library.pauseRunningMachines {
+            finish()
+        }
+        if !started {
+            terminating = false
+            return .terminateNow
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + terminationTimeout) {
+            finish()
+        }
+        return .terminateLater
+    }
+}
+
+enum AppWindow {
+    static func closeMain() {
+        for window in NSApp.windows where isMain(window) && window.isVisible { window.close() }
+    }
+
+    static func closeQuickStart() {
+        for window in NSApp.windows where isQuickStart(window) && window.isVisible { window.close() }
+    }
+
+    static func isMain(_ window: NSWindow) -> Bool {
+        let id = window.identifier?.rawValue ?? ""
+        return id == "main"
+            || id.hasPrefix("main-")
+            || window.title == "Virtual Machine Manager"
+            || window.title == "Set Up Debian 13"
+            || window.title == "Welcome"
+    }
+
+    static func isQuickStart(_ window: NSWindow) -> Bool {
+        let id = window.identifier?.rawValue ?? ""
+        return id == "quick-start"
+            || id.hasPrefix("quick-start-")
+            || window.title == "Quick Start"
+    }
+
+    static func lockIconOnlyToolbar(_ window: NSWindow) {
+        if window.toolbarStyle != .unified {
+            window.toolbarStyle = .unified
+        }
+        guard let toolbar = window.toolbar else { return }
+        if toolbar.autosavesConfiguration {
+            toolbar.autosavesConfiguration = false
+        }
+        if toolbar.displayMode != .iconOnly {
+            toolbar.displayMode = .iconOnly
+        }
+        if toolbar.allowsUserCustomization {
+            toolbar.allowsUserCustomization = false
+        }
+        if #available(macOS 15.0, *), toolbar.allowsDisplayModeCustomization {
+            toolbar.allowsDisplayModeCustomization = false
+        }
+        prioritizePanelToggle(in: toolbar)
+    }
+
+    static func prioritizePanelToggle(in toolbar: NSToolbar) {
+        for item in toolbar.items {
+            if item.toolTip == "Hide Inspector" || item.toolTip == "Show Inspector"
+                || item.toolTip == "Hide Right Panel" || item.toolTip == "Show Right Panel" {
+                if item.visibilityPriority != .high {
+                    item.visibilityPriority = .high
+                }
+            }
+        }
+    }
+
+    static func prepareSplashFrame(_ window: NSWindow, recenter: Bool = true) {
+        window.title = "Set Up Debian 13"
+        window.titleVisibility = .visible
+        window.styleMask.remove(.resizable)
+        window.isRestorable = false
+        window.contentView?.layoutSubtreeIfNeeded()
+        let height = max(window.contentView?.fittingSize.height ?? 0, 260)
+        let contentSize = NSSize(width: WindowMetrics.splashWidth, height: height)
+        let frameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+        if recenter {
+            let screen = WindowMetrics.visibleFrame(for: window)
+            let frame = NSRect(
+                x: round(screen.minX + (screen.width - frameSize.width) / 2),
+                y: round(screen.minY + (screen.height - frameSize.height) / 2),
+                width: frameSize.width,
+                height: frameSize.height
+            )
+            if window.frame != frame {
+                window.setFrame(frame, display: window.isVisible)
+            }
+        } else if abs(window.frame.width - frameSize.width) > 0.5 || abs(window.frame.height - frameSize.height) > 0.5 {
+            let screen = WindowMetrics.visibleFrame(for: window)
+            var frame = NSRect(
+                x: round(window.frame.midX - frameSize.width / 2),
+                y: round(window.frame.maxY - frameSize.height),
+                width: frameSize.width,
+                height: frameSize.height
+            )
+            if frame.minY < screen.minY { frame.origin.y = screen.minY }
+            if frame.maxY > screen.maxY { frame.origin.y = screen.maxY - frameSize.height }
+            window.setFrame(frame, display: window.isVisible)
+        }
+    }
+
+    static func prepareLibraryFrame(_ window: NSWindow, fillScreen: Bool = false) {
+        window.title = "Virtual Machine Manager"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.styleMask.insert([.resizable, .fullSizeContentView])
+        window.isRestorable = false
+        if window.toolbar == nil {
+            let emptyToolbar = NSToolbar(identifier: "VMMStationaryWindowToolbar")
+            emptyToolbar.showsBaselineSeparator = false
+            emptyToolbar.allowsUserCustomization = false
+            emptyToolbar.autosavesConfiguration = false
+            emptyToolbar.displayMode = .iconOnly
+            window.toolbar = emptyToolbar
+        }
+        window.toolbar?.showsBaselineSeparator = false
+        if window.toolbarStyle != .unified {
+            window.toolbarStyle = .unified
+        }
+        let minSize = NSSize(width: WindowMetrics.libraryMin.width, height: WindowMetrics.libraryMin.height)
+        if window.contentMinSize != minSize {
+            window.contentMinSize = minSize
+        }
+        let screen = WindowMetrics.visibleFrame(for: window)
+        let minW = min(WindowMetrics.libraryMin.width, screen.width)
+        let minH = min(WindowMetrics.libraryMin.height, screen.height)
+        let tooSmall = window.frame.width < minW || window.frame.height < minH
+        guard (fillScreen && window.attachedSheet == nil) || tooSmall else { return }
+        if window.frame != screen {
+            window.setFrame(screen, display: window.isVisible)
+        }
+    }
+
+    static func prepareQuickStartFrame(_ window: NSWindow, fillScreen: Bool = false) {
+        window.title = "Quick Start"
+        window.titleVisibility = .visible
+        window.styleMask.insert(.resizable)
+        window.isRestorable = false
+        window.tabbingMode = .disallowed
+        let visible = WindowMetrics.visibleFrame(for: window)
+        let contentRect = window.contentRect(forFrameRect: visible)
+        let minSize = NSSize(
+            width: min(WindowMetrics.quickStartWidth, visible.width),
+            height: min(WindowMetrics.quickStartMinHeight, visible.height)
+        )
+        let maxSize = NSSize(
+            width: max(minSize.width, visible.width),
+            height: max(minSize.height, contentRect.height)
+        )
+        if window.contentMinSize != minSize { window.contentMinSize = minSize }
+        if window.contentMaxSize != maxSize { window.contentMaxSize = maxSize }
+        if fillScreen {
+            if window.frame != visible {
+                window.setFrame(visible, display: window.isVisible)
+            }
+            return
+        }
+        var frame = window.frame
+        if frame.height > visible.height { frame.size.height = visible.height }
+        if frame.width > visible.width { frame.size.width = visible.width }
+        if frame.maxY > visible.maxY { frame.origin.y -= frame.maxY - visible.maxY }
+        if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        if frame.maxX > visible.maxX { frame.origin.x -= frame.maxX - visible.maxX }
+        if frame != window.frame {
+            window.setFrame(frame, display: window.isVisible)
+        }
+    }
+}
+

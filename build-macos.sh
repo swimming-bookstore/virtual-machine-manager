@@ -45,14 +45,13 @@ if [ -d Resources/AppIcon.icon ] && xcrun --find actool >/dev/null 2>&1; then
 fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 WORKER=""
-MEM_PLUGIN_BIN=""
 STATICLIB=""
 if command -v cargo >/dev/null 2>&1; then
   NEED_CARGO=0
-  if [ ! -x target/release/virtual-machine-worker ] || [ ! -x target/release/vmm-memory ] || [ ! -f target/release/libvirtual_machine_worker.a ]; then
+  if [ ! -x target/release/virtual-machine-worker ] || [ ! -f target/release/libvirtual_machine_worker.a ]; then
     NEED_CARGO=1
   else
-    for src in Cargo.toml Cargo.lock debian.cfg src/*.rs plugins/*/src/*.rs; do
+    for src in Cargo.toml Cargo.lock debian.cfg src/*.rs src/*.py; do
       if [ -f "$src" ] && [ "$src" -nt target/release/libvirtual_machine_worker.a ]; then
         NEED_CARGO=1
         break
@@ -68,9 +67,6 @@ for profile in release debug; do
     STATICLIB="target/$profile/libvirtual_machine_worker.a"
     if [ -x "target/$profile/virtual-machine-worker" ]; then
       WORKER="target/$profile/virtual-machine-worker"
-    fi
-    if [ -x "target/$profile/vmm-memory" ]; then
-      MEM_PLUGIN_BIN="target/$profile/vmm-memory"
     fi
     break
   fi
@@ -89,8 +85,9 @@ swiftc -parse-as-library -O -warnings-as-errors -disable-sandbox \
   -framework Combine \
   -framework AppKit \
   -framework Virtualization \
+  -lsqlite3 \
   -o "$APP/Contents/MacOS/virtual-machine-manager" \
-  Sources/App.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/Install.swift Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/SidePanel.swift Sources/ControlServer.swift \
+  Sources/App.swift Sources/LibraryModel.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/GuestSession.swift Sources/Install.swift Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/GlassComponents.swift Sources/SidePanel.swift Sources/InspectorPanes.swift Sources/ControlServer.swift \
   "$STATICLIB"
 chmod +x "$APP/Contents/MacOS/virtual-machine-manager"
 if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then
@@ -98,10 +95,6 @@ if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then
   chmod +x "$APP/Contents/MacOS/virtual-machine-worker"
 else
   echo "No virtual-machine-worker binary. Quick start cannot download until: cargo build --release" >&2
-fi
-if [ -n "$MEM_PLUGIN_BIN" ] && [ -x "$MEM_PLUGIN_BIN" ]; then
-  cp "$MEM_PLUGIN_BIN" "$APP/Contents/MacOS/vmm-memory"
-  chmod +x "$APP/Contents/MacOS/vmm-memory"
 fi
 if [ -d plugins ]; then
   mkdir -p "$APP/Contents/Resources/plugins"
@@ -117,6 +110,11 @@ if [ -d plugins ]; then
       done
     fi
   done
+fi
+if [ -d integrations/antigravity/virtual-machine-manager ]; then
+  mkdir -p "$APP/Contents/Resources/antigravity"
+  cp -R integrations/antigravity/virtual-machine-manager "$APP/Contents/Resources/antigravity/virtual-machine-manager"
+  chmod +x "$APP/Contents/Resources/antigravity/virtual-machine-manager/bin/virtual-machine-worker"
 fi
 codesign --force --deep --sign - --entitlements virtual-machine-manager.entitlements "$APP"
 echo "Built $APP. Open it with: open $APP"

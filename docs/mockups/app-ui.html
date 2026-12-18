@@ -1,0 +1,2311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Virtual Machine Manager — Complete Assembled Master Mockup</title>
+<script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+<style>
+  /* ---------- Scoped macOS Tahoe Liquid Glass Simulation (.mac) ---------- */
+  .mac {
+    --win: #f5f5f7;
+    --sidebar-bg: rgba(238, 238, 243, 0.92);
+    --sheet-bg: rgba(246, 246, 249, 0.97);
+    --ink: rgba(0, 0, 0, 0.88);
+    --ink-2: rgba(0, 0, 0, 0.54);
+    --ink-3: rgba(0, 0, 0, 0.30);
+    --sep: rgba(0, 0, 0, 0.085);
+    --group-bg: rgba(0, 0, 0, 0.038);
+    --group-hi: rgba(255, 255, 255, 0.88);
+    --row-hover: rgba(0, 0, 0, 0.055);
+    --accent: #007aff;
+    --green: #28c840;
+    --orange: #ff9f0a;
+    --red: #ff3b30;
+    --glass-bg: rgba(255, 255, 255, 0.68);
+    --glass-hi: rgba(255, 255, 255, 0.96);
+    --glass-edge: rgba(0, 0, 0, 0.085);
+    --glass-shadow: rgba(0, 0, 0, 0.10);
+    --glass-hover: rgba(255, 255, 255, 0.88);
+    --field-bg: rgba(255, 255, 255, 0.92);
+    --field-edge: rgba(0, 0, 0, 0.14);
+    --pill-rail: rgba(0, 0, 0, 0.055);
+    --menu-bg: rgba(248, 248, 250, 0.96);
+    --editor-bg: rgba(255, 255, 255, 0.72);
+    --log-bg: rgba(0, 0, 0, 0.045);
+    --term-bg: #111216;
+    --term-bar: #181a20;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  .mac.dark {
+    --win: #1c1c1e;
+    --sidebar-bg: rgba(31, 31, 35, 0.94);
+    --sheet-bg: rgba(38, 38, 42, 0.97);
+    --ink: rgba(255, 255, 255, 0.90);
+    --ink-2: rgba(255, 255, 255, 0.55);
+    --ink-3: rgba(255, 255, 255, 0.28);
+    --sep: rgba(255, 255, 255, 0.085);
+    --group-bg: rgba(255, 255, 255, 0.056);
+    --group-hi: rgba(255, 255, 255, 0.14);
+    --row-hover: rgba(255, 255, 255, 0.08);
+    --accent: #0a84ff;
+    --green: #30d158;
+    --orange: #ff9f0a;
+    --red: #ff453a;
+    --glass-bg: rgba(58, 58, 64, 0.62);
+    --glass-hi: rgba(255, 255, 255, 0.22);
+    --glass-edge: rgba(255, 255, 255, 0.11);
+    --glass-shadow: rgba(0, 0, 0, 0.44);
+    --glass-hover: rgba(80, 80, 88, 0.74);
+    --field-bg: rgba(255, 255, 255, 0.08);
+    --field-edge: rgba(255, 255, 255, 0.15);
+    --pill-rail: rgba(255, 255, 255, 0.065);
+    --menu-bg: rgba(38, 38, 42, 0.96);
+    --editor-bg: rgba(255, 255, 255, 0.048);
+    --log-bg: rgba(0, 0, 0, 0.30);
+    --term-bg: #0f1013;
+    --term-bar: #17191e;
+  }
+
+  .mac .mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+  .mac .num { font-variant-numeric: tabular-nums; }
+
+  .mac-wall {
+    background:
+      radial-gradient(900px 480px at 12% 0%, rgba(120, 185, 255, 0.65) 0%, transparent 60%),
+      radial-gradient(750px 520px at 95% 25%, rgba(244, 165, 206, 0.55) 0%, transparent 55%),
+      linear-gradient(135deg, #7fb5ff, #c59bff);
+  }
+  .mac.dark.mac-wall {
+    background:
+      radial-gradient(900px 480px at 12% 0%, rgba(30, 64, 130, 0.75) 0%, transparent 60%),
+      radial-gradient(750px 520px at 95% 25%, rgba(92, 34, 76, 0.65) 0%, transparent 55%),
+      linear-gradient(135deg, #0d172c, #241538);
+  }
+
+  .mac-win {
+    position: relative;
+    background: var(--win);
+    border-radius: 22px;
+    overflow: hidden;
+    box-shadow: 0 0 0 0.5px rgba(0,0,0,0.24), 0 26px 70px rgba(0,0,0,0.36);
+  }
+
+  .mac-float-win {
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    border-radius: 20px;
+    overflow: hidden;
+    box-shadow: inset 0 0.5px 0 var(--glass-hi), inset 0 0 0 0.5px var(--glass-edge), 0 24px 64px rgba(0,0,0,0.48);
+  }
+
+  .lights { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
+  .lights span { width: 12px; height: 12px; border-radius: 999px; display: block; box-shadow: inset 0 0 0 0.5px rgba(0,0,0,0.16); }
+  .lights span:nth-child(1) { background: #ff5f57; }
+  .lights span:nth-child(2) { background: #febc2e; }
+  .lights span:nth-child(3) { background: #28c840; }
+
+  .glass {
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: blur(18px) saturate(180%);
+    backdrop-filter: blur(18px) saturate(180%);
+    box-shadow: inset 0 0.5px 0 var(--glass-hi), inset 0 0 0 0.5px var(--glass-edge), 0 3px 10px var(--glass-shadow);
+  }
+
+  .gbtn {
+    height: 30px;
+    min-width: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--ink);
+    cursor: pointer;
+    transition: background 0.14s ease, opacity 0.14s ease;
+  }
+  .gbtn:hover { background: var(--glass-hover); }
+  .gbtn.disabled { opacity: 0.36; pointer-events: none; cursor: default; }
+  .gbtn.circle { width: 30px; padding: 0; }
+  .gbtn.sm { height: 24px; min-width: 24px; padding: 0 8.5px; font-size: 11.5px; }
+  .gbtn.sm.circle { width: 24px; padding: 0; }
+  .gbtn.lg { height: 36px; padding: 0 18px; font-size: 13.5px; font-weight: 600; }
+  .gbtn.prominent {
+    background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 88%, white), var(--accent));
+    color: #ffffff;
+    box-shadow: inset 0 0.5px 0 rgba(255,255,255,0.52), 0 3px 10px color-mix(in srgb, var(--accent) 34%, transparent);
+  }
+  .gbtn.destructive {
+    background: linear-gradient(180deg, color-mix(in srgb, var(--red) 88%, white), var(--red));
+    color: #ffffff;
+    box-shadow: inset 0 0.5px 0 rgba(255,255,255,0.45), 0 3px 10px color-mix(in srgb, var(--red) 34%, transparent);
+  }
+
+  .vmm-card {
+    background: var(--group-bg);
+    border-radius: 16px;
+    box-shadow: inset 0 0.5px 0 var(--group-hi), inset 0 0 0 0.5px var(--sep);
+    transition: background 0.14s ease, box-shadow 0.14s ease;
+  }
+  .vmm-card:hover { background: var(--row-hover); }
+  .vmm-card.selected-ring {
+    box-shadow: 0 0 0 2px var(--accent), inset 0 0.5px 0 var(--group-hi);
+  }
+
+  .vmm-sec-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-2);
+    padding: 0 8px 5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 22px;
+  }
+  .vmm-group {
+    background: var(--group-bg);
+    border-radius: 16px;
+    overflow: hidden;
+    box-shadow: inset 0 0.5px 0 var(--group-hi), inset 0 0 0 0.5px var(--sep);
+  }
+  .vmm-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8.5px 12px;
+    min-height: 38px;
+    position: relative;
+  }
+  .vmm-row + .vmm-row::before {
+    content: "";
+    position: absolute;
+    top: 0; left: 12px; right: 12px;
+    border-top: 0.5px solid var(--sep);
+  }
+  .composer-tint {
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
+  }
+
+  .vmm-field {
+    background: var(--field-bg);
+    border-radius: 9px;
+    box-shadow: inset 0 0 0 0.5px var(--field-edge);
+    padding: 0 8px;
+    height: 26px;
+    font-size: 12px;
+    color: var(--ink);
+    outline: none;
+    width: 100%;
+  }
+  .vmm-field:focus {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent), inset 0 0 0 1px var(--accent);
+  }
+
+  .md-editor {
+    background: var(--editor-bg);
+    border-radius: 11px;
+    box-shadow: inset 0 0 0 0.5px var(--sep);
+    padding: 10px 11px;
+    font-size: 11.5px;
+    line-height: 1.55;
+    color: var(--ink);
+    outline: none;
+    width: 100%;
+    resize: none;
+    user-select: text;
+  }
+  .md-editor:focus {
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent) 28%, transparent), inset 0 0 0 1px var(--accent);
+  }
+
+  .log-box {
+    background: var(--log-bg);
+    border-radius: 15px;
+    box-shadow: inset 0 0 0 0.5px var(--sep);
+    padding: 10px 11px;
+    font-size: 11px;
+    line-height: 1.5;
+  }
+
+  .seg-rail {
+    background: var(--pill-rail);
+    border-radius: 999px;
+    padding: 2.5px;
+    display: flex;
+    align-items: center;
+    box-shadow: inset 0 0 0 0.5px var(--sep);
+  }
+  .seg-btn {
+    flex: 1;
+    height: 23px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--ink-2);
+    cursor: pointer;
+    transition: all 0.12s ease;
+  }
+  .seg-btn.active {
+    color: var(--ink);
+    font-weight: 600;
+    background: var(--glass-bg);
+    box-shadow: inset 0 0.5px 0 var(--glass-hi), inset 0 0 0 0.5px var(--glass-edge), 0 1px 4px var(--glass-shadow);
+  }
+
+  .term-rail {
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 999px;
+    padding: 2.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.09);
+  }
+  .term-tab {
+    height: 22px;
+    padding: 0 9px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: rgba(255, 255, 255, 0.62);
+    cursor: pointer;
+  }
+  .term-tab.active {
+    color: #ffffff;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.16);
+  }
+
+  .mac-slider {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--ink) 16%, transparent);
+    outline: none;
+  }
+  .mac-slider:disabled { opacity: 0.38; cursor: not-allowed; }
+  .mac-slider::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 18px;
+    height: 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.94);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.32), inset 0 0 0 0.5px rgba(0,0,0,0.18);
+    cursor: pointer;
+  }
+
+  .mac-menu {
+    background: var(--menu-bg);
+    -webkit-backdrop-filter: blur(28px) saturate(180%);
+    backdrop-filter: blur(28px) saturate(180%);
+    border-radius: 14px;
+    padding: 5px;
+    box-shadow: inset 0 0 0 0.5px var(--glass-edge), 0 16px 42px rgba(0,0,0,0.38);
+  }
+  .mac-mi {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 10px; border-radius: 8px; font-size: 12.5px; cursor: pointer;
+    color: var(--ink); gap: 12px; white-space: nowrap;
+  }
+  .mac-mi:hover { background: var(--accent); color: #fff; }
+  .mac-mi:hover .mi-sub { color: rgba(255,255,255,0.85); }
+  .mac-mi.danger { color: var(--red); }
+  .mac-mi.danger:hover { background: var(--red); color: #fff; }
+  .mi-sub { font-size: 11px; color: var(--ink-2); }
+  .mac-sep { height: 0.5px; background: var(--sep); margin: 4px 6px; }
+
+  .sb-sec-header {
+    padding: 0 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .sb-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5.5px 8px;
+    border-radius: 10px;
+    cursor: pointer;
+    transition: background 0.12s ease;
+  }
+  .sb-row:hover { background: var(--row-hover); }
+  .sb-row.active { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+
+  .row-ibtn {
+    width: 23px; height: 23px; border-radius: 999px;
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--ink-2); cursor: pointer; transition: all 0.12s ease; flex-shrink: 0;
+  }
+  .row-ibtn:hover { background: var(--row-hover); color: var(--ink); }
+  .row-ibtn.danger:hover { background: rgba(255, 59, 48, 0.15); color: var(--red); }
+
+  .mac-switch {
+    width: 30px; height: 17px; border-radius: 999px; padding: 2px;
+    display: inline-flex; align-items: center; cursor: pointer;
+    transition: background 0.16s ease; flex-shrink: 0;
+  }
+  .mac-switch.on { background: var(--accent); justify-content: flex-end; }
+  .mac-switch.off { background: var(--ink-3); justify-content: flex-start; }
+  .mac-switch span {
+    width: 13px; height: 13px; border-radius: 999px; background: #fff;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.28);
+  }
+
+  .port-chip {
+    padding: 1px 5px; border-radius: 5px;
+    background: var(--row-hover); cursor: pointer;
+  }
+  .port-chip:hover { text-decoration: underline; }
+
+  .pfx-badge {
+    width: 19px; height: 19px; border-radius: 6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; flex-shrink: 0;
+  }
+
+  .prog-bar {
+    height: 4px; border-radius: 999px; overflow: hidden;
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+  }
+  .prog-fill {
+    height: 100%; border-radius: 999px;
+    background: var(--accent);
+  }
+
+  .app-icon-sim {
+    width: 72px; height: 72px; border-radius: 18px;
+    background: linear-gradient(155deg, #2b65e8, #14368a);
+    box-shadow: inset 0 1px 1px rgba(255,255,255,0.42), 0 10px 24px rgba(0,0,0,0.28);
+    display: flex; align-items: center; justify-content: center; color: #fff;
+  }
+
+  .dot { width: 7px; height: 7px; border-radius: 999px; flex-shrink: 0; display: inline-block; }
+  .dot.green { background: var(--green); box-shadow: 0 0 6px color-mix(in srgb, var(--green) 55%, transparent); }
+  .dot.orange { background: var(--orange); }
+  .dot.off { background: var(--ink-3); }
+</style>
+</head>
+<body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
+
+<div class="max-w-6xl mx-auto p-3 sm:p-6 space-y-4">
+
+  <!-- Master Quick-Jump Bar (Outside the Simulated macOS Window) -->
+  <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <div class="text-xs font-semibold uppercase tracking-wider text-[var(--muted-foreground)]">All Approved Pieces Assembled · 100% Complete Functionality</div>
+        <h1 class="text-base sm:text-lg font-semibold">Virtual Machine Manager — Master Interactive UI Specification</h1>
+      </div>
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <button id="sceneBtn" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)] font-medium transition">
+          Scene: Main Workspace
+        </button>
+        <button id="pluginsJumpBtn" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)] font-medium transition">
+          Plugins Window (⌘,)
+        </button>
+        <button id="newVmJumpBtn" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)] font-medium transition">
+          + New VM Sheet
+        </button>
+        <button id="themeBtn" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)] font-medium transition">
+          macOS: Dark
+        </button>
+      </div>
+    </div>
+
+    <!-- 1-Click Tool Jumps for Fast Final Review -->
+    <div class="flex flex-wrap items-center gap-1.5 text-xs" id="toolJumpBar"></div>
+  </div>
+
+  <!-- Live Interactive macOS Tahoe Master Window -->
+  <div class="rounded-2xl overflow-x-auto border border-[var(--border)]">
+    <div id="macStage" class="mac dark mac-wall p-4 sm:p-7 min-w-[900px] min-h-[560px] flex items-center justify-center"></div>
+  </div>
+
+  <!-- Concise Summary of Approved Architecture -->
+  <div class="bg-[var(--card)] border border-[var(--border)] rounded-2xl p-4 grid grid-cols-1 md:grid-cols-3 gap-4 text-xs leading-relaxed">
+    <div>
+      <div class="font-semibold text-[var(--foreground)] mb-1">Workspace &amp; VM Switching</div>
+      <p class="text-[var(--muted-foreground)]">Full-width 50pt stationary top bar (<code>0px</code> right-control shift), collapsible Left Sidebar (<code>Active (n)</code> 16:10 previews + <code>Stopped (n)</code> rows + fuzzy Search + <code>⋯</code> actions), and compact progressive <code>+ New</code> sheet.</p>
+    </div>
+    <div>
+      <div class="font-semibold text-[var(--foreground)] mb-1">Unified Plugin Architecture</div>
+      <p class="text-[var(--muted-foreground)]">Only <code>Settings</code> is built-in; all 7 tools (<code>Terminal</code>, <code>Backups</code>, <code>Checkpoints</code>, <code>Updates</code>, <code>Port Forwards</code>, <code>Shared Folders</code>, <code>Memory</code>) + user plugins share the <code>[ Tool ▾ ]</code> Jump-Bar, stationary per-VM bar switch, 1-click <code>[&gt;_]</code> return, and <code>⌘,</code> Plugins window.</p>
+    </div>
+    <div>
+      <div class="font-semibold text-[var(--foreground)] mb-1">Consistent Embedded Forms</div>
+      <p class="text-[var(--muted-foreground)]">Zero floating top forms or gatekeeper cards: single-card panes (<code>Checkpoints</code>, <code>Shared Folders</code>, <code>Settings</code>) drop redundant titles and put <code>+</code> / <code>📁</code> on the 42pt bar; <code>+</code> always opens an embedded Row 1 composer inside the card.</p>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const IC = {
+  search: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="7" cy="7" r="4.4"/><path d="M10.4 10.4L13.8 13.8"/></svg>`,
+  plus: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>`,
+  x: `<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>`,
+  minus: `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 8h8"/></svg>`,
+  play: `<svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8a1 1 0 0 1 1.5-.86l8 4.7a1 1 0 0 1 0 1.72l-8 4.7a1 1 0 0 1-1.5-.86V2.8z"/></svg>`,
+  playLg: `<svg width="20" height="20" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8a1 1 0 0 1 1.5-.86l8 4.7a1 1 0 0 1 0 1.72l-8 4.7a1 1 0 0 1-1.5-.86V2.8z"/></svg>`,
+  pause: `<svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="currentColor"><rect x="3.5" y="2.5" width="3.2" height="11" rx="1"/><rect x="9.3" y="2.5" width="3.2" height="11" rx="1"/></svg>`,
+  stop: `<svg width="11" height="11" viewBox="0 0 16 16" fill="currentColor"><rect x="3" y="3" width="10" height="10" rx="2"/></svg>`,
+  sidebarLeft: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2.2"/><path d="M6 2.5v11"/></svg>`,
+  sidebarRight: `<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2.2"/><path d="M10 2.5v11"/></svg>`,
+  chevDown: `<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6l4 4 4-4"/></svg>`,
+  chevRight: `<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 4l4 4-4 4"/></svg>`,
+  chevLeft: `<svg width="10.5" height="10.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8l4.5 4.5"/></svg>`,
+  arrowRight: `<svg width="10.5" height="10.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8h10M9.5 4.5L13 8l-3.5 3.5"/></svg>`,
+  check: `<svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3.2L13 4.5"/></svg>`,
+  copy: `<svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="5.2" y="5.2" width="8" height="8.5" rx="1.5"/><path d="M3.2 10.5H2.8a1.3 1.3 0 0 1-1.3-1.3V3a1.3 1.3 0 0 1 1.3-1.3h6a1.3 1.3 0 0 1 1.3 1.3v.5"/></svg>`,
+  dots: `<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="12.5" cy="8" r="1.25"/></svg>`,
+  puzzle: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"><path d="M6.2 3.5a1.6 1.6 0 1 1 3.2 0h2.4a1 1 0 0 1 1 1v2.3a1.5 1.5 0 1 0 0 2.9V12a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1h2.7z"/></svg>`,
+  terminal: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2"/><path d="M4.5 6l2.5 2-2.5 2M8.5 10h3"/></svg>`,
+  backups: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.2a1.3 1.3 0 0 0 1.3 1.3h7.4A1.3 1.3 0 0 0 13 12.2V6"/><path d="M6.5 9h3" stroke-linecap="round"/></svg>`,
+  checkpoints: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8a5 5 0 1 0 1.5-3.6L3 6"/><path d="M3 3v3h3"/><path d="M8 5.4v2.8l2 1.2"/></svg>`,
+  updates: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 8A5 5 0 0 1 4.3 11.4M3 8a5 5 0 0 1 8.7-3.4"/><path d="M12 2.5v2.4H9.6M4 13.5v-2.4h2.4"/></svg>`,
+  ports: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M6.5 9.5l3-3"/><path d="M5.5 7L4 8.5a2.5 2.5 0 0 0 3.5 3.5L9 10.5M10.5 9L12 7.5A2.5 2.5 0 0 0 8.5 4L7 5.5"/></svg>`,
+  folder: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h3l1.4 1.5h5.2A1.2 1.2 0 0 1 14 5.7v6.6a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 12.3V4.2z"/></svg>`,
+  memory: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 3a2.2 2.2 0 0 0-2.2 2.2v.3A2.1 2.1 0 0 0 2.8 7.5a2.2 2.2 0 0 0 1.2 2v1.2A2.3 2.3 0 0 0 6.3 13h.7V3h-.8z"/><path d="M9.8 3a2.2 2.2 0 0 1 2.2 2.2v.3a2.1 2.1 0 0 1 1.2 2 2.2 2.2 0 0 1-1.2 2v1.2A2.3 2.3 0 0 1 9.7 13H9V3h.8z"/></svg>`,
+  settings: `<svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" stroke-linecap="round"/></svg>`,
+  doc: `<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="2" width="10" height="12" rx="1.8"/><path d="M5.5 5.5h5M5.5 8.2h5M5.5 10.8h3"/></svg>`,
+  restore: `<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 8a4.8 4.8 0 1 0 1.4-3.4L3 6.2"/><path d="M3 2.8v3.4h3.4"/></svg>`,
+  trash: `<svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6.2 4.5V3.2c0-.4.3-.7.7-.7h2.2c.4 0 .7.3.7.7v1.3M4.4 4.5l.6 8.3c0 .6.5 1 1.1 1h3.8c.6 0 1-.4 1.1-1l.6-8.3"/></svg>`,
+  ext: `<svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 11L11 5M6.5 5H11v4.5"/></svg>`,
+  lock: `<svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><rect x="3.5" y="7" width="9" height="6.5" rx="1.6"/><path d="M5.4 7V5a2.6 2.6 0 0 1 5.2 0v2"/></svg>`,
+  cpu: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="4" y="4" width="8" height="8" rx="1.5"/><path d="M6 1.8v2.2M10 1.8v2.2M6 12v2.2M10 12v2.2M1.8 6H4M1.8 10H4M12 6h2.2M12 10h2.2" stroke-linecap="round"/></svg>`,
+  ram: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2" y="4.5" width="12" height="7" rx="1.3"/><path d="M5 7v2M8 7v2M11 7v2M4.5 11.5v1.5M8 11.5v1.5M11.5 11.5v1.5" stroke-linecap="round"/></svg>`,
+  disk: `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="2.2" y="3" width="11.6" height="10" rx="2"/><path d="M2.5 10h11"/><circle cx="11.2" cy="11.5" r="0.7" fill="currentColor"/></svg>`,
+  vmBox: `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/><path d="M7.5 8.5l2.5 2-2.5 2M12 12.5h3.5"/></svg>`,
+  checkCircle: `<svg width="15" height="15" viewBox="0 0 16 16" fill="var(--green)"><circle cx="8" cy="8" r="7"/><path d="M4.8 8.2l2.1 2.1L11.3 6" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  emptyCircle: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" opacity="0.32"><circle cx="8" cy="8" r="6.4"/></svg>`,
+  spinCircle: `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round"><path d="M8 1.8A6.2 6.2 0 1 1 2.4 5.3"/></svg>`
+};
+
+/* Only Settings is built-in; all others are Plugins */
+const TOOLS = [
+  { id: "shell",       title: "Terminal",       icon: "terminal",    shortcut: "⌥⌘1", isPlugin: true,  bundled: true },
+  { id: "backups",     title: "Backups",        icon: "backups",     shortcut: "⌥⌘2", isPlugin: true,  bundled: true },
+  { id: "checkpoints", title: "Checkpoints",    icon: "checkpoints", shortcut: "⌥⌘3", isPlugin: true,  bundled: true },
+  { id: "updates",     title: "Updates",        icon: "updates",     shortcut: "⌥⌘4", isPlugin: true,  bundled: true },
+  { id: "ports",       title: "Port Forwards",  icon: "ports",       shortcut: "⌥⌘5", isPlugin: true,  bundled: true },
+  { id: "shares",      title: "Shared Folders", icon: "folder",      shortcut: "⌥⌘6", isPlugin: true,  bundled: true },
+  { id: "memory",      title: "Memory",         icon: "memory",      shortcut: "⌥⌘7", isPlugin: true,  bundled: true },
+  { id: "settings",    title: "Settings",       icon: "settings",    shortcut: "⌥⌘8", isPlugin: false, bundled: true }
+];
+
+const state = {
+  dark: true,
+  scene: "workspace", // "workspace" | "setup"
+  setupStarted: false,
+
+  vms: [
+    { key: "anki",    name: "Anki",        status: "running", cpu: 2, ram: 4, disk: 32, bg: "linear-gradient(145deg, #1b3b6f, #285699 55%, #1d2847)", winTitle: "Anki",     winBody: "Kaishi 1.5k · 24 due" },
+    { key: "vault",   name: "Vaultwarden", status: "running", cpu: 2, ram: 2, disk: 16, bg: "linear-gradient(145deg, #133c3e, #1d6463 55%, #172a3a)", winTitle: "Terminal", winBody: "vaultwarden :8080" },
+    { key: "gnucash", name: "GnuCash",     status: "paused",  cpu: 2, ram: 4, disk: 32, bg: "linear-gradient(145deg, #473522, #7a5833 55%, #292019)", winTitle: "GnuCash",  winBody: "Personal.gnucash" },
+    { key: "calibre", name: "Calibre",     status: "stopped", cpu: 4, ram: 4, disk: 64, bg: "linear-gradient(145deg, #3b264a, #633d7d 55%, #24192e)", winTitle: "Calibre",  winBody: "412 books" },
+    { key: "sandbox", name: "Sandbox",     status: "stopped", cpu: 2, ram: 2, disk: 16, bg: "linear-gradient(145deg, #273047, #3d4c70 55%, #191e2b)", winTitle: "Debian",   winBody: "" }
+  ],
+  activeVm: "anki",
+  leftOpen: true,
+  rightOpen: true,
+  searchQuery: "",
+  vmActionMenuId: null,
+
+  // Inspector & Plugin state
+  selectedTool: "shell",
+  inspMenuOpen: false,
+  globalPlugins: { shell: true, backups: true, checkpoints: true, updates: true, ports: true, shares: true, memory: true },
+  vmPlugins:     { shell: true, backups: true, checkpoints: true, updates: true, ports: true, shares: true, memory: true },
+  pluginsWindowOpen: false,
+
+  // Create / Rename / Alert Modals
+  createOpen: false,
+  createHwExpanded: false,
+  draftName: "Obsidian",
+  draftCpu: 2,
+  draftRam: 4,
+  draftDisk: 32,
+  draftAutoStart: true,
+
+  renameTargetKey: null,
+  renameDraft: "",
+  confirmAlert: null, // { title, body, cta, act, key }
+
+  // 1. Terminal (Option 1: Auto-Hiding Top Sub-Tab Bar)
+  shells: [{ id: 1, title: "bash", out: "● anki-sync.service - active (running) on :8765" }],
+  activeShellId: 1,
+  nextShellIdx: 2,
+
+  // 2. Backups (Option 3: History | Configure + embedded 2-line composers)
+  bkTab: "history", // "history" | "configure"
+  bkShowAll: false,
+  bkSnaps: [
+    { id: "b1", date: "Today, 14:10",     size: "1.42 GB" },
+    { id: "b2", date: "Yesterday, 18:05", size: "1.41 GB" },
+    { id: "b3", date: "Dec 15, 09:30",    size: "1.39 GB" },
+    { id: "b4", date: "Dec 12, 20:15",    size: "1.34 GB" }
+  ],
+  bkSrcMode: "directories", // "directories" | "patterns"
+  bkAddSrc: false,
+  bkSrcDraft: "",
+  bkPfx: "R",
+  bkPaths: ["~/.local/share/Anki2"],
+  bkPatterns: ["R /home/debian/.local/share/Anki2", "- *.tmp"],
+  bkAddSql: false,
+  bkSqlName: "",
+  bkSqlPath: "",
+  bkSqls: [{ name: "anki_collection", path: "~/.local/share/Anki2/User 1/collection.anki2" }],
+  bkAddExcl: false,
+  bkExclDraft: "",
+  bkExcls: ["*.log"],
+  bkHasToolUpdate: true,
+  bkBorgVer: "1.4.0",
+  bkBorgmaticVer: "1.9.3",
+
+  // 3. Checkpoints (Option 1 + Embedded Row 1 Composer, no "History" header)
+  chkAdding: false,
+  chkDraft: "",
+  checkpoints: [
+    { id: "c1", name: "Before Add-on Upgrade", date: "Today, 14:00" },
+    { id: "c2", name: "Kaishi Deck Imported",  date: "Yesterday, 19:20" }
+  ],
+
+  // 4. Updates (Option 1: Auto-Collapsing Inline Activity Log)
+  updBusy: false,
+  updLogOpen: false,
+  updCopied: false,
+  updPkgs: [
+    { name: "openssl", ver: "3.5.1" },
+    { name: "libc6",   ver: "2.40.4" },
+    { name: "systemd", ver: "257.2" }
+  ],
+
+  // 5. Port Forwards (Option 1: Forwards + Detected, direct-click Mac & VM port edit)
+  ptAdding: false,
+  ptMacDraft: "8080",
+  ptVmDraft: "80",
+  ptEditId: null,
+  ptEditSide: null,
+  ports: [
+    { id: 1, mac: 8765, vm: 8765, enabled: true },
+    { id: 2, mac: 3000, vm: 80,   enabled: false }
+  ],
+  detectedPorts: [8000, 5432],
+
+  // 6. Shared Folders (Option 2 Refined: Single Headerless Card, no preset buttons)
+  shAdding: false,
+  shHostDraft: "",
+  shGuestDraft: "",
+  shRwDraft: false,
+  shEditId: null,
+  shares: [
+    { id: 1, host: "~/Documents/Decks", guest: "/mnt/decks", rw: false, enabled: true }
+  ],
+
+  // 7. Memory (Option 2: 4-Segment Bar + Embedded '+' Skill Row + Full-Height Drill-In)
+  memTab: "MEMORY.md",
+  memDrilled: null,
+  memAddingSkill: false,
+  memSkillDraft: "",
+  memFiles: {
+    "MEMORY.md": "# VM Maintenance Notes\n\n- Anki 25.02 with AnkiConnect on :8765\n- Collection: ~/.local/share/Anki2/User 1/collection.anki2",
+    "SOUL.md": "# Maintenance Rules\n\n- Create a Borg backup before upgrading Anki or add-ons.",
+    "skills/sync-deck.md": "# sync-deck\n\n1. Check AnkiConnect on 127.0.0.1:8765\n2. Import deck from /mnt/decks",
+    "daily/2026-12-17.md": "## 14:20\n- Installed Anki 25.02 and AnkiConnect (2055492159)"
+  },
+  memSaved: {}
+};
+state.memSaved = Object.assign({}, state.memFiles);
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function getVm(key) {
+  return state.vms.find(v => v.key === (key || state.activeVm)) || state.vms[0];
+}
+
+function coresText(n) {
+  return n === 1 ? "1 core" : `${n} cores`;
+}
+
+function fuzzyMatch(name, query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  const n = name.toLowerCase();
+  let qi = 0;
+  for (let i = 0; i < n.length && qi < q.length; i++) {
+    if (n[i] === q[qi]) qi++;
+  }
+  return qi === q.length;
+}
+
+function visibleInspectorTools() {
+  return TOOLS.filter(t => !t.isPlugin || state.globalPlugins[t.id] !== false);
+}
+
+function activeInspectorToolMeta() {
+  const vis = visibleInspectorTools();
+  return vis.find(t => t.id === state.selectedTool) || vis.find(t => t.id === "settings") || vis[0];
+}
+
+/* ---------- LEFT SIDEBAR (STEP 1 -> OPTION 1) ---------- */
+function renderMiniScreen(v) {
+  return `
+    <div class="aspect-[16/10] w-full rounded-[10px] overflow-hidden relative flex flex-col justify-between"
+         style="background: ${v.bg}; box-shadow: inset 0 0 0 0.5px var(--sep);">
+      <div class="h-3.5 px-2 flex items-center justify-between text-[8px]" style="background: rgba(0,0,0,0.45); color: rgba(255,255,255,0.82);">
+        <span>Debian</span><span>19:27</span>
+      </div>
+      <div class="mx-auto my-auto w-[80%] rounded overflow-hidden border border-white/15"
+           style="background: rgba(17, 20, 28, 0.88); opacity: ${v.status === "paused" ? 0.72 : 1};">
+        <div class="px-1.5 py-0.5 border-b border-white/10 text-[8px] text-white/70 truncate">${escapeHtml(v.winTitle)}</div>
+        <div class="p-1.5 text-[9px] text-white/95 truncate">${escapeHtml(v.winBody || v.name)}</div>
+      </div>
+      <div class="h-0.5"></div>
+    </div>
+  `;
+}
+
+function renderVmMenu(v, menuId, alignRight) {
+  if (state.vmActionMenuId !== menuId) return "";
+  const toggleLbl = v.status === "running" ? "Pause" : (v.status === "paused" ? "Resume" : "Start");
+  return `
+    <div class="mac-menu absolute ${alignRight ? "right-0" : "left-0"} top-[27px] z-50 w-[176px]" onclick="event.stopPropagation()">
+      <div data-vm-act="toggle:${v.key}" class="mac-mi"><span>${toggleLbl}</span></div>
+      ${v.status !== "stopped" ? `<div data-vm-act="stop:${v.key}" class="mac-mi"><span>Stop…</span></div>` : ``}
+      <div class="mac-sep"></div>
+      <div data-vm-act="newwin:${v.key}" class="mac-mi"><span>Open in New Window</span></div>
+      <div data-vm-act="rename:${v.key}" class="mac-mi"><span>Rename…</span></div>
+      <div class="mac-sep"></div>
+      <div data-vm-act="delete:${v.key}" class="mac-mi danger"><span>Delete…</span></div>
+    </div>
+  `;
+}
+
+function renderLeftSidebar() {
+  const filtered = state.vms.filter(v => fuzzyMatch(v.name, state.searchQuery));
+  const activeVms = filtered.filter(v => v.status !== "stopped");
+  const stoppedVms = filtered.filter(v => v.status === "stopped");
+
+  return `
+    <div class="w-[216px] shrink-0 border-r flex flex-col" style="border-color: var(--sep); background: var(--sidebar-bg);">
+      <div class="p-2.5 border-b" style="border-color: var(--sep);">
+        <div class="glass h-[30px] rounded-full px-3 flex items-center gap-2">
+          <span style="color: var(--ink-2);">${IC.search}</span>
+          <input id="vmSearchIn" value="${escapeHtml(state.searchQuery)}" placeholder="Search"
+                 class="bg-transparent outline-none text-[12.5px] w-full" style="color: var(--ink);" />
+          ${state.searchQuery ? `<button id="clrSearchBtn" class="row-ibtn" style="width:18px;height:18px;">${IC.x}</button>` : ``}
+        </div>
+      </div>
+
+      <div class="flex-1 overflow-y-auto p-2.5 space-y-3.5">
+        ${filtered.length === 0 ? `
+          <div class="vmm-card p-3 text-center space-y-2.5 mt-2">
+            <div class="text-[12px] font-medium">No matching virtual machines</div>
+            <button id="createFromSearchBtn" class="gbtn sm prominent w-full justify-center">
+              Create “${escapeHtml(state.searchQuery.trim())}”
+            </button>
+          </div>
+        ` : `
+          ${activeVms.length > 0 ? `
+            <div class="space-y-2">
+              <div class="sb-sec-header">Active (${activeVms.length})</div>
+              ${activeVms.map(v => {
+                const on = v.key === state.activeVm;
+                const mId = "sb:" + v.key;
+                return `
+                  <div data-pick-vm="${v.key}" class="vmm-card p-1.5 cursor-pointer relative ${on ? "selected-ring" : ""}">
+                    ${renderMiniScreen(v)}
+                    <div class="flex items-center justify-between px-1 pt-1.5 pb-0.5 gap-1">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="dot ${v.status === "running" ? "green" : "orange"}"></span>
+                        <span class="text-[12px] ${on ? "font-semibold" : "font-medium"} truncate">${escapeHtml(v.name)}</span>
+                      </div>
+                      <div class="flex items-center shrink-0 relative">
+                        <button data-quick-vm="${v.key}" class="row-ibtn">${v.status === "running" ? IC.pause : IC.play}</button>
+                        <button data-vm-menu="${mId}" class="row-ibtn">${IC.dots}</button>
+                        ${renderVmMenu(v, mId, true)}
+                      </div>
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          ` : ``}
+
+          ${stoppedVms.length > 0 ? `
+            <div class="space-y-1">
+              <div class="sb-sec-header">Stopped (${stoppedVms.length})</div>
+              ${stoppedVms.map(v => {
+                const on = v.key === state.activeVm;
+                const mId = "sb:" + v.key;
+                return `
+                  <div data-pick-vm="${v.key}" class="sb-row relative ${on ? "active" : ""}">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span class="dot off"></span>
+                      <span class="text-[12.5px] ${on ? "font-semibold" : ""} truncate">${escapeHtml(v.name)}</span>
+                    </div>
+                    <div class="flex items-center shrink-0 relative">
+                      <button data-quick-vm="${v.key}" class="row-ibtn">${IC.play}</button>
+                      <button data-vm-menu="${mId}" class="row-ibtn">${IC.dots}</button>
+                      ${renderVmMenu(v, mId, true)}
+                    </div>
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          ` : ``}
+        `}
+      </div>
+
+      <div class="p-2.5 border-t flex items-center gap-2" style="border-color: var(--sep);">
+        <button id="openNewVmBtn" class="gbtn sm glass flex-1 justify-center">${IC.plus} <span>New</span></button>
+        <button id="openPluginsBtn" class="gbtn sm circle glass" title="Plugins (⌘,)">${IC.puzzle}</button>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- INDIVIDUAL INSPECTOR PANES ---------- */
+function renderTerminalPane(vm) {
+  if (vm.status !== "running") {
+    return `
+      <div class="flex-1 flex flex-col items-center justify-center gap-3 p-4 text-center" style="background: var(--term-bg); color: #fff;">
+        <div class="text-[12px] text-white/55">${vm.status === "paused" ? "Virtual machine paused" : "Virtual machine stopped"}</div>
+        <button data-quick-vm="${vm.key}" class="gbtn sm prominent">${vm.status === "paused" ? "Resume" : "Start"}</button>
+      </div>
+    `;
+  }
+  const sh = state.shells.find(s => s.id === state.activeShellId) || state.shells[0];
+  return `
+    <div class="flex-1 flex flex-col" style="background: var(--term-bg); color: rgba(255,255,255,0.88);">
+      ${state.shells.length > 1 ? `
+        <div class="px-2.5 py-1.5 border-b flex items-center overflow-x-auto shrink-0" style="background: var(--term-bar); border-color: rgba(255,255,255,0.08);">
+          <div class="term-rail">
+            ${state.shells.map(s => {
+              const on = s.id === sh.id;
+              return `
+                <div data-pick-sh="${s.id}" class="term-tab ${on ? "active" : ""}">
+                  <span>${escapeHtml(s.title)}</span>
+                  ${on ? `<span data-close-sh="${s.id}" class="opacity-70 hover:opacity-100">${IC.x}</span>` : ``}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      ` : ``}
+      <div class="flex-1 p-3.5 mono text-[11.5px] leading-relaxed">
+        <div class="text-emerald-400">debian@${escapeHtml(vm.key)}:~$ <span class="text-white">systemctl status</span></div>
+        <div class="text-white/65 mt-1">${escapeHtml(sh.out)}</div>
+        <div class="text-emerald-400 mt-2">debian@${escapeHtml(vm.key)}:~$ <span class="inline-block w-2 h-3.5 bg-white/80 align-middle"></span></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderBackupsPane() {
+  const visSnaps = state.bkShowAll ? state.bkSnaps : state.bkSnaps.slice(0, 3);
+  const isDir = state.bkSrcMode === "directories";
+  const pfxColors = { R: "var(--accent)", "+": "var(--green)", "-": "var(--red)", "!": "var(--orange)" };
+
+  return `
+    <div class="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+      <div class="seg-rail">
+        <button data-bk-tab="history" class="seg-btn ${state.bkTab === "history" ? "active" : ""}">History</button>
+        <button data-bk-tab="configure" class="seg-btn ${state.bkTab === "configure" ? "active" : ""}">
+          <span>Configure</span>
+          ${state.bkHasToolUpdate ? `<span class="dot orange"></span>` : ``}
+        </button>
+      </div>
+
+      ${state.bkTab === "history" ? `
+        <div class="vmm-group p-3 flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5 font-semibold text-[13px]"><span class="dot green"></span><span>Last Backup</span></div>
+            <div class="text-[11.5px] num truncate mt-0.5" style="color: var(--ink-2);">${escapeHtml(state.bkSnaps[0]?.date || "None")}${state.bkSnaps[0] ? `, ${escapeHtml(state.bkSnaps[0].size)}` : ""}</div>
+          </div>
+          <button id="bkRunNowBtn" class="gbtn sm prominent shrink-0">Back Up Now</button>
+        </div>
+
+        <div>
+          <div class="vmm-sec-title"><span>History</span></div>
+          <div class="vmm-group">
+            ${visSnaps.length === 0 ? `
+              <div class="vmm-row text-[12px]" style="color: var(--ink-2);">None</div>
+            ` : visSnaps.map((s, idx) => `
+              <div class="vmm-row justify-between">
+                <span class="text-[12px] font-medium truncate">${escapeHtml(s.date)}</span>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="text-[11.5px] num" style="color: var(--ink-2);">${escapeHtml(s.size)}</span>
+                  <button data-bk-rest="${idx}" class="row-ibtn" title="Restore…">${IC.restore}</button>
+                  <button data-bk-del="${idx}" class="row-ibtn danger" title="Delete…">${IC.trash}</button>
+                </div>
+              </div>
+            `).join("")}
+            ${state.bkSnaps.length > 3 ? `
+              <div id="bkShowAllBtn" class="vmm-row cursor-pointer text-[12px] font-medium" style="color: var(--accent);">
+                ${state.bkShowAll ? "Show Less" : `Show All (${state.bkSnaps.length})`}
+              </div>
+            ` : ``}
+          </div>
+        </div>
+      ` : `
+        <div>
+          <div class="vmm-sec-title">
+            <button id="bkModeBtn" class="gbtn sm glass gap-1.5 font-semibold text-[11.5px] -ml-1">
+              <span>${isDir ? "Source Directories" : "Patterns"}</span>
+              <span style="color: var(--ink-2);">${IC.chevDown}</span>
+            </button>
+            <button id="bkTogSrcBtn" class="row-ibtn">${state.bkAddSrc ? IC.x : IC.plus}</button>
+          </div>
+          <div class="vmm-group">
+            ${state.bkAddSrc ? `
+              <div class="vmm-row composer-tint flex-col items-stretch gap-2">
+                <div class="flex items-center gap-1.5">
+                  ${!isDir ? `<button id="bkPfxBtn" class="gbtn sm glass mono font-bold shrink-0">${state.bkPfx} ▾</button>` : ``}
+                  <input id="bkSrcIn" value="${escapeHtml(state.bkSrcDraft)}" placeholder="${isDir ? "Path" : "Pattern"}" class="vmm-field mono" />
+                </div>
+                <div class="flex justify-end gap-1.5">
+                  <button id="bkChooseSrcBtn" class="gbtn sm glass">Choose…</button>
+                  <button id="bkCommitSrcBtn" class="gbtn sm prominent">Add</button>
+                </div>
+              </div>
+            ` : ``}
+            ${isDir ? state.bkPaths.map((p, idx) => `
+              <div class="vmm-row justify-between">
+                <span class="mono text-[11.5px] truncate">${escapeHtml(p)}</span>
+                <button data-bk-rmpath="${idx}" class="row-ibtn danger">${IC.minus}</button>
+              </div>
+            `).join("") : state.bkPatterns.map((raw, idx) => {
+              const pfx = raw.slice(0, 1);
+              const c = pfxColors[pfx] || "var(--accent)";
+              return `
+                <div class="vmm-row justify-between">
+                  <span class="flex items-center gap-2 min-w-0">
+                    <span class="pfx-badge mono" style="background: color-mix(in srgb, ${c} 18%, transparent); color: ${c};">${pfx}</span>
+                    <span class="mono text-[11.5px] truncate">${escapeHtml(raw.slice(2))}</span>
+                  </span>
+                  <button data-bk-rmpat="${idx}" class="row-ibtn danger">${IC.minus}</button>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+
+        <div>
+          <div class="vmm-sec-title">
+            <span>SQLite Databases</span>
+            <button id="bkTogSqlBtn" class="row-ibtn">${state.bkAddSql ? IC.x : IC.plus}</button>
+          </div>
+          <div class="vmm-group">
+            ${state.bkAddSql ? `
+              <div class="vmm-row composer-tint flex-col items-stretch gap-1.5">
+                <input id="bkSqlNameIn" value="${escapeHtml(state.bkSqlName)}" placeholder="Name" class="vmm-field" />
+                <div class="flex items-center gap-1.5">
+                  <input id="bkSqlPathIn" value="${escapeHtml(state.bkSqlPath)}" placeholder="Path" class="vmm-field mono" />
+                  <button id="bkChooseSqlBtn" class="gbtn sm glass shrink-0">Choose…</button>
+                  <button id="bkCommitSqlBtn" class="gbtn sm prominent shrink-0">Add</button>
+                </div>
+              </div>
+            ` : ``}
+            ${state.bkSqls.map((db, idx) => `
+              <div class="vmm-row justify-between">
+                <div class="min-w-0">
+                  <div class="text-[12px] font-medium truncate">${escapeHtml(db.name)}</div>
+                  <div class="mono text-[10.5px] truncate" style="color: var(--ink-2);">${escapeHtml(db.path)}</div>
+                </div>
+                <button data-bk-rmsql="${idx}" class="row-ibtn danger">${IC.minus}</button>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+
+        <div>
+          <div class="vmm-sec-title">
+            <span>Exclude Patterns</span>
+            <button id="bkTogExclBtn" class="row-ibtn">${state.bkAddExcl ? IC.x : IC.plus}</button>
+          </div>
+          <div class="vmm-group">
+            ${state.bkAddExcl ? `
+              <div class="vmm-row composer-tint gap-1.5">
+                <input id="bkExclIn" value="${escapeHtml(state.bkExclDraft)}" placeholder="Pattern" class="vmm-field mono" />
+                <button id="bkCommitExclBtn" class="gbtn sm prominent shrink-0">Add</button>
+              </div>
+            ` : ``}
+            ${state.bkExcls.map((ex, idx) => `
+              <div class="vmm-row justify-between">
+                <span class="mono text-[11.5px] truncate">${escapeHtml(ex)}</span>
+                <button data-bk-rmexcl="${idx}" class="row-ibtn danger">${IC.minus}</button>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+
+        <div>
+          <div class="vmm-sec-title">
+            <span>Tools</span>
+            ${state.bkHasToolUpdate ? `<button id="bkUpdToolsBtn" class="gbtn sm glass">Update</button>` : ``}
+          </div>
+          <div class="vmm-group">
+            <div class="vmm-row justify-between text-[12px]"><span>Borg</span><span class="mono num" style="color: var(--ink-2);">${escapeHtml(state.bkBorgVer)}</span></div>
+            <div class="vmm-row justify-between text-[12px]"><span>Borgmatic</span><span class="mono num" style="color: var(--ink-2);">${escapeHtml(state.bkBorgmaticVer)}</span></div>
+          </div>
+          ${state.bkHasToolUpdate ? `<div class="text-[11px] px-2 pt-1 num" style="color: var(--ink-2);">Borg 1.4.2 is available.</div>` : ``}
+        </div>
+      `}
+    </div>
+  `;
+}
+
+function renderCheckpointsPane() {
+  return `
+    <div class="flex-1 overflow-y-auto p-3.5">
+      <div class="vmm-group">
+        ${state.chkAdding ? `
+          <div class="vmm-row composer-tint gap-2">
+            <input id="chkNameIn" value="${escapeHtml(state.chkDraft)}" placeholder="Name (optional)" class="vmm-field" />
+            <button id="chkCommitBtn" class="gbtn sm prominent shrink-0">Create</button>
+          </div>
+        ` : ``}
+        ${state.checkpoints.length === 0 && !state.chkAdding ? `
+          <div class="vmm-row text-[12.5px]" style="color: var(--ink-2);">None</div>
+        ` : state.checkpoints.map((c, idx) => `
+          <div class="vmm-row justify-between">
+            <div class="min-w-0">
+              <div class="text-[12.5px] font-medium truncate">${escapeHtml(c.name)}</div>
+              <div class="text-[11px] num" style="color: var(--ink-2);">${escapeHtml(c.date)}</div>
+            </div>
+            <div class="flex items-center gap-1 shrink-0">
+              <button data-chk-rest="${idx}" class="row-ibtn" title="Restore…">${IC.restore}</button>
+              <button data-chk-del="${idx}" class="row-ibtn danger" title="Delete…">${IC.trash}</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderUpdatesPane() {
+  const logOpen = state.updBusy || state.updLogOpen;
+  return `
+    <div class="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+      <div class="vmm-group p-3 space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-1.5 font-semibold text-[13px]">
+              ${!state.updBusy ? `<span class="dot green"></span>` : ``}
+              <span>${state.updBusy ? "Updating…" : "3 Packages Updated"}</span>
+            </div>
+            <div class="text-[11.5px] num truncate mt-0.5" style="color: var(--ink-2);">
+              ${state.updBusy ? "Unpacking openssl (3.5.1)…" : "Today at 19:10, 14.2s"}
+            </div>
+          </div>
+          <button id="updToggleRunBtn" class="gbtn sm ${state.updBusy ? "glass" : "prominent"} shrink-0">
+            ${state.updBusy ? "Stop" : "Update"}
+          </button>
+        </div>
+        ${state.updBusy ? `<div class="prog-bar"><div class="prog-fill" style="width:62%;"></div></div>` : ``}
+      </div>
+
+      ${!state.updBusy ? `
+        <div>
+          <div class="vmm-sec-title"><span>Updated</span></div>
+          <div class="vmm-group">
+            ${state.updPkgs.map(p => `
+              <div class="vmm-row justify-between text-[12.5px]">
+                <span class="font-medium">${escapeHtml(p.name)}</span>
+                <span class="mono num text-[11.5px]" style="color: var(--ink-2);">${escapeHtml(p.ver)}</span>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : ``}
+
+      <div>
+        <div class="vmm-sec-title">
+          <button id="updTogLogBtn" class="flex items-center gap-1 cursor-pointer">
+            <span>Activity Log (6)</span>
+            <span>${logOpen ? IC.chevDown : IC.chevRight}</span>
+          </button>
+          ${logOpen ? `<button id="updCopyBtn" class="row-ibtn">${state.updCopied ? IC.check : IC.copy}</button>` : ``}
+        </div>
+        ${logOpen ? `
+          <div class="log-box space-y-0.5 mono">
+            <div>$ sudo apt-get update</div>
+            <div style="color: var(--ink-2);">Hit:1 http://deb.debian.org/debian trixie InRelease</div>
+            <div>$ sudo apt-get -y upgrade</div>
+            <div style="color: var(--ink-2);">Setting up openssl (3.5.1) ...</div>
+          </div>
+        ` : ``}
+      </div>
+    </div>
+  `;
+}
+
+function renderPortsPane() {
+  return `
+    <div class="flex-1 overflow-y-auto p-3.5 space-y-3.5">
+      <div>
+        <div class="vmm-sec-title">
+          <span>Forwards</span>
+          <button id="ptTogAddBtn" class="row-ibtn">${state.ptAdding ? IC.x : IC.plus}</button>
+        </div>
+        <div class="vmm-group">
+          ${state.ptAdding ? `
+            <div class="vmm-row composer-tint gap-1.5">
+              <input id="ptMacIn" value="${escapeHtml(state.ptMacDraft)}" placeholder="Mac Port" class="vmm-field mono num text-center" />
+              <span style="color: var(--ink-2);">${IC.arrowRight}</span>
+              <input id="ptVmIn" value="${escapeHtml(state.ptVmDraft)}" placeholder="VM Port" class="vmm-field mono num text-center" />
+              <button id="ptCommitBtn" class="gbtn sm prominent shrink-0">Add</button>
+            </div>
+          ` : ``}
+          ${state.ports.length === 0 && !state.ptAdding ? `
+            <div class="vmm-row text-[12.5px]" style="color: var(--ink-2);">None</div>
+          ` : state.ports.map(r => `
+            <div class="vmm-row justify-between">
+              <div class="flex items-center gap-1 mono num text-[12px] font-medium min-w-0 ${r.enabled ? "" : "opacity-45"}">
+                <span>127.0.0.1:</span>
+                ${state.ptEditId === r.id && state.ptEditSide === "mac" ? `
+                  <input id="ptInlineIn" value="${r.mac}" class="vmm-field mono num" style="width:54px;height:22px;padding:0 5px;" />
+                ` : `
+                  <span data-pt-edit="${r.id}:mac" class="port-chip">${r.mac}</span>
+                `}
+                <span style="color: var(--ink-2);">${IC.arrowRight}</span>
+                ${state.ptEditId === r.id && state.ptEditSide === "vm" ? `
+                  <input id="ptInlineIn" value="${r.vm}" class="vmm-field mono num" style="width:54px;height:22px;padding:0 5px;" />
+                ` : `
+                  <span data-pt-edit="${r.id}:vm" class="port-chip" style="color: var(--ink-2);">${r.vm}</span>
+                `}
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button class="row-ibtn">${IC.ext}</button>
+                <div data-pt-tog="${r.id}" class="mac-switch ${r.enabled ? "on" : "off"}"><span></span></div>
+                <button data-pt-rm="${r.id}" class="row-ibtn danger">${IC.minus}</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+
+      ${state.detectedPorts.length > 0 ? `
+        <div>
+          <div class="vmm-sec-title"><span>Detected</span></div>
+          <div class="vmm-group">
+            ${state.detectedPorts.map((port, idx) => `
+              <div class="vmm-row justify-between">
+                <span class="mono num text-[12.5px] font-medium">:${port}</span>
+                <button data-pt-fwd="${idx}" class="gbtn sm glass">Forward</button>
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : ``}
+    </div>
+  `;
+}
+
+function renderSharesPane() {
+  return `
+    <div class="flex-1 overflow-y-auto p-3.5">
+      <div class="vmm-group">
+        ${state.shAdding ? `
+          <div class="vmm-row composer-tint flex-col items-stretch gap-2">
+            <div class="flex items-center gap-1.5">
+              <input id="shHostIn" value="${escapeHtml(state.shHostDraft)}" placeholder="Folder" class="vmm-field mono" />
+              <button id="shChooseBtn" class="gbtn sm glass shrink-0">Choose…</button>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <input id="shGuestIn" value="${escapeHtml(state.shGuestDraft)}" placeholder="Path" class="vmm-field mono" />
+              <button id="shRwBtn" class="gbtn sm glass shrink-0">${state.shRwDraft ? "Read & Write" : "Read Only"}</button>
+              <button id="shCommitBtn" class="gbtn sm prominent shrink-0">Add</button>
+            </div>
+          </div>
+        ` : ``}
+        ${state.shares.length === 0 && !state.shAdding ? `
+          <div class="vmm-row text-[12.5px]" style="color: var(--ink-2);">None</div>
+        ` : state.shares.map(sh => `
+          <div class="vmm-row justify-between">
+            <div class="min-w-0 flex-1 ${sh.enabled ? "" : "opacity-45"}">
+              ${state.shEditId === sh.id ? `
+                <input id="shInlineIn" value="${escapeHtml(sh.guest)}" class="vmm-field mono" style="height:22px;font-size:11.5px;" />
+              ` : `
+                <div data-sh-edit="${sh.id}" class="mono text-[12px] font-medium truncate cursor-pointer hover:underline">${escapeHtml(sh.guest)}</div>
+              `}
+              <div class="text-[11px] truncate mt-0.5" style="color: var(--ink-2);">
+                ${escapeHtml(sh.host)}, <button data-sh-rw="${sh.id}" class="underline cursor-pointer">${sh.rw ? "Read & Write" : "Read Only"}</button>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <div data-sh-tog="${sh.id}" class="mac-switch ${sh.enabled ? "on" : "off"}"><span></span></div>
+              <button data-sh-rm="${sh.id}" class="row-ibtn danger">${IC.minus}</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+function renderMemoryPane() {
+  const tabs = ["MEMORY.md", "SOUL.md", "skills/", "daily/"];
+  const skills = Object.keys(state.memFiles).filter(k => k.startsWith("skills/")).sort();
+  const dailies = Object.keys(state.memFiles).filter(k => k.startsWith("daily/")).sort().reverse();
+  const activeFile = (state.memTab === "MEMORY.md" || state.memTab === "SOUL.md") ? state.memTab : state.memDrilled;
+  const ro = activeFile ? activeFile.startsWith("daily/") : false;
+  const dirty = activeFile && !ro && state.memFiles[activeFile] !== state.memSaved[activeFile];
+
+  return `
+    <div class="flex-1 overflow-y-auto p-3.5 space-y-3">
+      <div class="seg-rail mono">
+        ${tabs.map(t => `<button data-mem-tab="${t}" class="seg-btn ${state.memTab === t ? "active" : ""}">${t}</button>`).join("")}
+      </div>
+
+      <div class="vmm-group">
+        ${state.memAddingSkill && state.memTab === "skills/" ? `
+          <div class="vmm-row composer-tint gap-1.5">
+            <input id="memSkillIn" value="${escapeHtml(state.memSkillDraft)}" placeholder="Name" class="vmm-field mono" />
+            <button id="memCommitSkillBtn" class="gbtn sm prominent shrink-0">Add</button>
+          </div>
+        ` : ``}
+
+        ${activeFile && state.memFiles[activeFile] !== undefined ? `
+          ${state.memTab === "skills/" || state.memTab === "daily/" ? `
+            <div class="vmm-row justify-between">
+              <button id="memBackBtn" class="gbtn sm glass mono gap-1.5"><span>${IC.chevLeft}</span><span>${escapeHtml(activeFile)}</span></button>
+              ${activeFile.startsWith("skills/") ? `<button data-mem-del="${escapeHtml(activeFile)}" class="row-ibtn danger">${IC.trash}</button>` : ``}
+            </div>
+          ` : ``}
+          <div class="p-2.5 space-y-2">
+            <textarea id="memEditor" ${ro ? "readonly" : ""} class="md-editor mono h-[310px]">${escapeHtml(state.memFiles[activeFile])}</textarea>
+            ${dirty ? `
+              <div class="flex justify-end gap-1.5">
+                <button id="memRevertBtn" class="gbtn sm glass">Revert</button>
+                <button id="memSaveBtn" class="gbtn sm prominent">Save</button>
+              </div>
+            ` : ``}
+          </div>
+        ` : state.memTab === "skills/" ? (
+          skills.length === 0 ? `<div class="vmm-row text-[12px]" style="color: var(--ink-2);">None</div>` : skills.map(f => `
+            <div data-mem-drill="${escapeHtml(f)}" class="vmm-row justify-between cursor-pointer hover:bg-[var(--row-hover)]">
+              <span class="flex items-center gap-2 mono text-[12px] truncate"><span>${IC.doc}</span><span>${escapeHtml(f)}</span></span>
+              <div class="flex items-center gap-1">
+                <button data-mem-del="${escapeHtml(f)}" class="row-ibtn danger">${IC.trash}</button>
+                <span style="color: var(--ink-2);">${IC.chevRight}</span>
+              </div>
+            </div>
+          `).join("")
+        ) : (
+          dailies.map(f => `
+            <div data-mem-drill="${escapeHtml(f)}" class="vmm-row justify-between cursor-pointer hover:bg-[var(--row-hover)]">
+              <span class="flex items-center gap-2 mono text-[12px] truncate"><span>${IC.doc}</span><span>${escapeHtml(f)}</span></span>
+              <span style="color: var(--ink-2);">${IC.chevRight}</span>
+            </div>
+          `).join("")
+        )}
+      </div>
+    </div>
+  `;
+}
+
+function renderSettingsPane(vm) {
+  const locked = vm.status !== "stopped";
+  return `
+    <div class="flex-1 overflow-y-auto p-3.5">
+      <div class="vmm-group">
+        <div class="vmm-row flex-col items-stretch gap-1.5">
+          <div class="flex items-center justify-between text-[12.5px]">
+            <span class="flex items-center gap-2 font-medium"><span style="color: var(--ink-2);">${IC.cpu}</span><span>CPU</span></span>
+            <span class="num text-[12px]" style="color: var(--ink-2);">${coresText(vm.cpu)}</span>
+          </div>
+          <input id="hwCpuS" type="range" min="1" max="12" value="${vm.cpu}" ${locked ? "disabled" : ""} class="mac-slider" />
+          <div class="flex justify-between text-[10.5px] num" style="color: var(--ink-2);"><span>1 core</span><span>12 cores</span></div>
+        </div>
+
+        <div class="vmm-row flex-col items-stretch gap-1.5">
+          <div class="flex items-center justify-between text-[12.5px]">
+            <span class="flex items-center gap-2 font-medium"><span style="color: var(--ink-2);">${IC.ram}</span><span>Memory</span></span>
+            <span class="num text-[12px]" style="color: var(--ink-2);">${vm.ram} GB</span>
+          </div>
+          <input id="hwRamS" type="range" min="1" max="32" value="${vm.ram}" ${locked ? "disabled" : ""} class="mac-slider" />
+          <div class="flex justify-between text-[10.5px] num" style="color: var(--ink-2);"><span>1 GB</span><span>32 GB</span></div>
+        </div>
+
+        <div class="vmm-row flex-col items-stretch gap-1.5">
+          <div class="flex items-center justify-between text-[12.5px]">
+            <span class="flex items-center gap-2 font-medium"><span style="color: var(--ink-2);">${IC.disk}</span><span>Storage</span></span>
+            <span class="flex items-center gap-1.5">
+              <input id="hwDiskIn" value="${vm.disk}" ${locked ? "disabled" : ""} class="vmm-field num text-right ${locked ? "opacity-45" : ""}" style="width:56px;" />
+              <span class="text-[12px]" style="color: var(--ink-2);">GB</span>
+            </span>
+          </div>
+          <input id="hwDiskS" type="range" min="8" max="510" value="${vm.disk}" ${locked ? "disabled" : ""} class="mac-slider" />
+          <div class="flex justify-between text-[10.5px] num" style="color: var(--ink-2);"><span>8 GB</span><span>510 GB</span></div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- RIGHT INSPECTOR SHELL (STEP 2 OPTION 1 + UNIFIED PLUGIN BAR TOGGLE) ---------- */
+function renderRightInspector(vm) {
+  const vis = visibleInspectorTools();
+  const tool = activeInspectorToolMeta();
+  const isOn = !tool.isPlugin || state.vmPlugins[tool.id] !== false;
+  const plugins = vis.filter(t => t.isPlugin);
+  const settings = vis.find(t => !t.isPlugin);
+
+  let body = "";
+  if (tool.isPlugin && !isOn) {
+    body = `<div class="flex-1 flex items-center justify-center p-6 text-center"><div class="text-[13px] font-medium" style="color: var(--ink-2);">${escapeHtml(tool.title)} Off</div></div>`;
+  } else if (tool.id === "shell") body = renderTerminalPane(vm);
+  else if (tool.id === "backups") body = renderBackupsPane();
+  else if (tool.id === "checkpoints") body = renderCheckpointsPane();
+  else if (tool.id === "updates") body = renderUpdatesPane();
+  else if (tool.id === "ports") body = renderPortsPane();
+  else if (tool.id === "shares") body = renderSharesPane();
+  else if (tool.id === "memory") body = renderMemoryPane();
+  else if (tool.id === "settings") body = renderSettingsPane(vm);
+  else body = `
+    <div class="flex-1 overflow-y-auto p-3.5">
+      <div class="vmm-group">
+        <div class="vmm-row justify-between text-[12.5px]"><span>${escapeHtml(tool.title)}</span><span class="mono" style="color: var(--ink-2);">${escapeHtml(tool.ver || "1.0.0")}</span></div>
+      </div>
+    </div>
+  `;
+
+  return `
+    <div class="w-[340px] shrink-0 border-l flex flex-col relative" style="border-color: var(--sep); background: var(--win);">
+      <div class="h-[42px] px-3 border-b flex items-center justify-between gap-2 relative shrink-0" style="border-color: var(--sep);">
+        <button id="inspMenuBtn" class="gbtn glass h-[28px] px-3 gap-2 font-semibold text-[12.5px]">
+          <span style="color: ${isOn ? "var(--accent)" : "var(--ink-2)"};">${IC[tool.icon]}</span>
+          <span>${escapeHtml(tool.title)}</span>
+          <span style="color: var(--ink-2);">${IC.chevDown}</span>
+        </button>
+
+        <div class="flex items-center gap-1.5 shrink-0">
+          ${tool.id === "shell" && isOn ? `
+            <button id="addTermTabBtn" class="gbtn sm circle glass" title="New Terminal Tab">${IC.plus}</button>
+            <button class="gbtn sm circle glass" title="Open in Terminal.app">${IC.ext}</button>
+          ` : ``}
+          ${tool.id === "checkpoints" && isOn ? `
+            <button id="barChkAddBtn" class="gbtn sm circle glass" title="New Checkpoint">${state.chkAdding ? IC.x : IC.plus}</button>
+          ` : ``}
+          ${tool.id === "shares" && isOn ? `
+            <button id="barShAddBtn" class="gbtn sm circle glass" title="Add Shared Folder">${state.shAdding ? IC.x : IC.plus}</button>
+          ` : ``}
+          ${tool.id === "memory" && isOn ? `
+            ${state.memTab === "skills/" ? `<button id="barMemAddBtn" class="gbtn sm circle glass" title="New Skill">${state.memAddingSkill ? IC.x : IC.plus}</button>` : ``}
+            <button class="gbtn sm circle glass" title="Show in Finder">${IC.folder}</button>
+          ` : ``}
+          ${tool.id === "settings" ? `
+            ${vm.status !== "stopped" ? `<span style="color: var(--ink-2);" title="Stop VM to edit hardware">${IC.lock}</span>` : ``}
+            <button class="gbtn sm circle glass" title="Show in Finder">${IC.folder}</button>
+          ` : ``}
+
+          ${tool.isPlugin ? `
+            <div id="barPluginSwitch" class="mac-switch ${isOn ? "on" : "off"}" title="Enable ${escapeHtml(tool.title)} for this VM"><span></span></div>
+          ` : ``}
+        </div>
+
+        ${state.inspMenuOpen ? `
+          <div class="mac-menu absolute left-3 top-[38px] z-40 w-[236px]" onclick="event.stopPropagation()">
+            ${plugins.map(p => {
+              const pOn = state.vmPlugins[p.id] !== false;
+              return `
+                <div data-select-tool="${p.id}" class="mac-mi">
+                  <span class="flex items-center gap-2 ${pOn ? "" : "opacity-55"}">
+                    <span class="w-3.5">${p.id === tool.id ? IC.check : ``}</span>
+                    <span>${IC[p.icon]}</span>
+                    <span class="${p.id === tool.id ? "font-semibold" : ""}">${escapeHtml(p.title)}</span>
+                  </span>
+                  <span class="mi-sub mono">${pOn ? escapeHtml(p.shortcut) : "Off"}</span>
+                </div>
+              `;
+            }).join("")}
+            <div class="mac-sep"></div>
+            <div data-select-tool="settings" class="mac-mi">
+              <span class="flex items-center gap-2">
+                <span class="w-3.5">${tool.id === "settings" ? IC.check : ``}</span>
+                <span>${IC[settings.icon]}</span>
+                <span class="${tool.id === "settings" ? "font-semibold" : ""}">Settings</span>
+              </span>
+              <span class="mi-sub mono">${settings.shortcut}</span>
+            </div>
+            <div id="menuPluginsBtn" class="mac-mi">
+              <span class="flex items-center gap-2">
+                <span class="w-3.5"></span>
+                <span>${IC.puzzle}</span>
+                <span>Plugins…</span>
+              </span>
+              <span class="mi-sub mono">⌘,</span>
+            </div>
+          </div>
+        ` : ``}
+      </div>
+
+      ${body}
+    </div>
+  `;
+}
+
+/* ---------- MODALS: CREATE VM (STEP 3 OPT 1), RENAME, ALERTS, PLUGINS WINDOW (STEP 9B OPT 2) ---------- */
+function renderCreateVmModal() {
+  if (!state.createOpen) return "";
+  const t = state.draftName.trim();
+  const invalidChar = t && (t.includes("/") || t === "." || t === "..");
+  const dup = t && state.vms.some(v => v.name.toLowerCase() === t.toLowerCase());
+  const err = invalidChar
+    ? "Name cannot contain slashes or be a relative dot path."
+    : (dup ? `A virtual machine named “${t}” already exists.` : null);
+
+  return `
+    <div class="absolute inset-0 z-50 flex items-center justify-center p-4" style="background: rgba(0,0,0,0.34);" onclick="event.stopPropagation()">
+      <div class="mac-float-win w-[388px] p-4 space-y-3.5">
+        <div class="font-semibold text-[14.5px]">New Virtual Machine</div>
+
+        <div class="vmm-group">
+          <div class="p-3 space-y-1.5">
+            <div class="flex items-center justify-between gap-3">
+              <span class="font-medium text-[12.5px] shrink-0">Name</span>
+              <input id="crNameIn" value="${escapeHtml(state.draftName)}" placeholder="Name" class="vmm-field max-w-[245px]" />
+            </div>
+            ${err ? `<div class="text-[11px] text-right" style="color: var(--red);">${escapeHtml(err)}</div>` : ``}
+          </div>
+        </div>
+
+        <div class="vmm-group">
+          <div id="crTogHwBtn" class="vmm-row justify-between cursor-pointer hover:bg-[var(--row-hover)]">
+            <span class="font-medium text-[12.5px]">Hardware</span>
+            <span class="flex items-center gap-1.5 text-[12px] num" style="color: var(--ink-2);">
+              <span>${coresText(state.draftCpu)}, ${state.draftRam} GB, ${state.draftDisk} GB</span>
+              <span>${state.createHwExpanded ? IC.chevDown : IC.chevRight}</span>
+            </span>
+          </div>
+          ${state.createHwExpanded ? `
+            <div class="vmm-row flex-col items-stretch gap-1.5">
+              <div class="flex items-center justify-between text-[12.5px]">
+                <span class="flex items-center gap-2 font-medium"><span style="color: var(--ink-2);">${IC.cpu}</span><span>CPU</span></span>
+                <span class="num text-[12px]" style="color: var(--ink-2);">${coresText(state.draftCpu)}</span>
+              </div>
+              <input id="crCpuS" type="range" min="1" max="12" value="${state.draftCpu}" class="mac-slider" />
+              <div class="flex justify-between text-[10.5px] num" style="color: var(--ink-2);"><span>1 core</span><span>12 cores</span></div>
+            </div>
+            <div class="vmm-row flex-col items-stretch gap-1.5">
+              <div class="flex items-center justify-between text-[12.5px]">
+                <span class="flex items-center gap-2 font-medium"><span style="color: var(--ink-2);">${IC.ram}</span><span>Memory</span></span>
+                <span class="num text-[12px]" style="color: var(--ink-2);">${state.draftRam} GB</span>
+              </div>
+              <input id="crRamS" type="range" min="1" max="32" value="${state.draftRam}" class="mac-slider" />
+              <div class="flex justify-between text-[10.5px] num" style="color: var(--ink-2);"><span>1 GB</span><span>32 GB</span></div>
+            </div>
+            <div class="vmm-row flex-col items-stretch gap-1.5">
+              <div class="flex items-center justify-between text-[12.5px]">
+                <span class="flex items-center gap-2 font-medium"><span style="color: var(--ink-2);">${IC.disk}</span><span>Storage</span></span>
+                <span class="flex items-center gap-1.5">
+                  <input id="crDiskIn" value="${state.draftDisk}" class="vmm-field num text-right" style="width:56px;height:24px;" />
+                  <span class="text-[12px]" style="color: var(--ink-2);">GB</span>
+                </span>
+              </div>
+              <input id="crDiskS" type="range" min="8" max="510" value="${state.draftDisk}" class="mac-slider" />
+              <div class="flex justify-between text-[10.5px] num" style="color: var(--ink-2);"><span>8 GB</span><span>510 GB</span></div>
+            </div>
+          ` : ``}
+        </div>
+
+        <div class="vmm-group">
+          <div class="vmm-row justify-between">
+            <span class="font-medium text-[12.5px]">Start automatically</span>
+            <div id="crAutoSw" class="mac-switch ${state.draftAutoStart ? "on" : "off"}"><span></span></div>
+          </div>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-0.5">
+          <button id="crCancelBtn" class="gbtn glass">Cancel</button>
+          <button id="crSubmitBtn" class="gbtn prominent ${!t || err ? "disabled" : ""}">Create</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderRenameModal() {
+  if (!state.renameTargetKey) return "";
+  const target = getVm(state.renameTargetKey);
+  return `
+    <div class="absolute inset-0 z-50 flex items-center justify-center p-4" style="background: rgba(0,0,0,0.34);" onclick="event.stopPropagation()">
+      <div class="mac-float-win w-[340px] p-4 space-y-3">
+        <div>
+          <div class="font-semibold text-[14px]">Rename Virtual Machine</div>
+          <div class="text-[12px] mt-0.5" style="color: var(--ink-2);">Choose a new name for “${escapeHtml(target.name)}”.</div>
+        </div>
+        <input id="renIn" value="${escapeHtml(state.renameDraft)}" placeholder="Name" class="vmm-field" />
+        <div class="flex justify-end gap-2 pt-1">
+          <button id="renCancelBtn" class="gbtn glass">Cancel</button>
+          <button id="renSubmitBtn" class="gbtn prominent ${state.renameDraft.trim() ? "" : "disabled"}">Rename</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderConfirmAlert() {
+  if (!state.confirmAlert) return "";
+  const a = state.confirmAlert;
+  return `
+    <div class="absolute inset-0 z-50 flex items-center justify-center p-4" style="background: rgba(0,0,0,0.34);" onclick="event.stopPropagation()">
+      <div class="mac-float-win w-[310px] p-4 space-y-3 text-center">
+        <div class="font-semibold text-[13.5px]">${escapeHtml(a.title)}</div>
+        <div class="text-[12px] leading-relaxed" style="color: var(--ink-2);">${escapeHtml(a.body)}</div>
+        <div class="flex gap-2 pt-1">
+          <button id="alCancelBtn" class="gbtn glass flex-1">Cancel</button>
+          <button id="alConfirmBtn" class="gbtn destructive flex-1">${escapeHtml(a.cta)}</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderPluginsWindow() {
+  if (!state.pluginsWindowOpen) return "";
+  const custom = TOOLS.filter(t => t.isPlugin && !t.bundled);
+  const bundled = TOOLS.filter(t => t.isPlugin && t.bundled);
+
+  const rowHtml = (p, showVer) => {
+    const on = state.globalPlugins[p.id] !== false;
+    return `
+      <div class="vmm-row justify-between">
+        <div class="flex items-center gap-2.5 min-w-0 ${on ? "" : "opacity-50"}">
+          <span style="color: ${on ? "var(--accent)" : "var(--ink-2)"};">${IC[p.icon]}</span>
+          <span class="text-[12.5px] font-medium truncate">${escapeHtml(p.title)}</span>
+          ${showVer && p.ver ? `<span class="mono num text-[10.5px]" style="color: var(--ink-2);">${escapeHtml(p.ver)}</span>` : ``}
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button class="row-ibtn" title="Show in Finder">${IC.folder}</button>
+          ${!p.bundled ? `<button data-uninst-plug="${p.id}" class="row-ibtn danger" title="Uninstall">${IC.trash}</button>` : ``}
+          <div data-glob-plug="${p.id}" class="mac-switch ${on ? "on" : "off"}"><span></span></div>
+        </div>
+      </div>
+    `;
+  };
+
+  return `
+    <div class="absolute inset-0 z-50 flex items-center justify-center p-4" style="background: rgba(0,0,0,0.26);" onclick="event.stopPropagation()">
+      <div class="mac-float-win w-[384px]">
+        <div class="h-[42px] px-3.5 border-b flex items-center justify-between" style="border-color: var(--sep);">
+          <div class="lights"><span id="closePlugWinDot" class="cursor-pointer"></span><span></span><span></span></div>
+          <span class="font-semibold text-[13px]">Plugins</span>
+          <button id="closePlugWinBtn" class="gbtn sm glass">Done</button>
+        </div>
+        <div class="p-3.5 max-h-[410px] overflow-y-auto space-y-3">
+          <div>
+            <div class="vmm-sec-title">
+              <span>Installed</span>
+              <button id="instDemoPlugBtn" class="row-ibtn" title="Install Plugin…">${IC.plus}</button>
+            </div>
+            <div class="vmm-group">
+              ${custom.length === 0 ? `<div class="vmm-row text-[12px]" style="color: var(--ink-2);">None</div>` : custom.map(p => rowHtml(p, true)).join("")}
+            </div>
+          </div>
+          <div>
+            <div class="vmm-sec-title"><span>Built-In</span></div>
+            <div class="vmm-group">
+              ${bundled.map(p => rowHtml(p, false)).join("")}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- FIRST-RUN UNIFIED SINGLE SETUP WINDOW (STEP 9C -> OPTION 1) ---------- */
+function renderFirstRunSetupScene() {
+  return `
+    <div class="mac-win w-[435px] p-6 space-y-5">
+      <div class="lights"><span></span><span></span><span></span></div>
+      ${!state.setupStarted ? `
+        <div class="py-3 flex flex-col items-center text-center space-y-3">
+          <div class="app-icon-sim">${IC.vmBox}</div>
+          <div class="space-y-1">
+            <div class="text-[19px] font-semibold">Set Up Debian 13</div>
+            <div class="text-[12.5px]" style="color: var(--ink-2);">Download Debian 13 for this Mac · About 10 minutes</div>
+          </div>
+          <div class="pt-2 w-full">
+            <button id="beginSetupBtn" class="gbtn lg prominent w-full justify-center">Set Up</button>
+          </div>
+        </div>
+      ` : `
+        <div class="space-y-0.5">
+          <div class="text-[18px] font-semibold">Set Up Debian 13</div>
+          <div class="text-[12.5px]" style="color: var(--ink-2);">About 10 minutes</div>
+        </div>
+        <div class="vmm-group">
+          <div class="vmm-row items-start">
+            <span class="pt-0.5">${IC.checkCircle}</span>
+            <span class="text-[13px]">Download Debian 13</span>
+          </div>
+          <div class="vmm-row items-start">
+            <span class="pt-0.5">${IC.spinCircle}</span>
+            <div class="flex-1 space-y-2">
+              <div class="text-[13px] font-semibold">Install base system</div>
+              <div class="w-[232px] h-[132px] rounded-[10px] p-2.5 flex flex-col justify-between"
+                   style="background:#0c1424;color:rgba(255,255,255,0.88);box-shadow:inset 0 0 0 0.5px rgba(255,255,255,0.16);">
+                <div class="mono text-[10px] text-blue-300">Debian GNU/Linux 13 installer</div>
+                <div class="space-y-1">
+                  <div class="text-[10.5px]">Unpacking packages…</div>
+                  <div class="h-1.5 rounded-full bg-white/15 overflow-hidden"><div class="h-full w-[68%] bg-blue-400"></div></div>
+                </div>
+                <div class="flex justify-end"><span class="gbtn sm glass" style="color:#fff;background:rgba(255,255,255,0.16);">Open Preview</span></div>
+              </div>
+            </div>
+          </div>
+          <div class="vmm-row items-start"><span class="pt-0.5">${IC.emptyCircle}</span><span class="text-[13px]" style="color: var(--ink-2);">Configure SSH &amp; guest tools</span></div>
+          <div class="vmm-row items-start"><span class="pt-0.5">${IC.emptyCircle}</span><span class="text-[13px]" style="color: var(--ink-2);">Save golden snapshot</span></div>
+        </div>
+        <div class="flex justify-between items-center">
+          <button id="finishSetupDemoBtn" class="gbtn sm prominent">Finish Setup → Workspace</button>
+          <button id="resetSetupDemoBtn" class="gbtn glass">Reset</button>
+        </div>
+      `}
+    </div>
+  `;
+}
+
+/* ---------- TOP DEMO BAR & MAIN STAGE ---------- */
+function renderToolJumpBar() {
+  const bar = document.getElementById("toolJumpBar");
+  const vis = visibleInspectorTools();
+  bar.innerHTML = `<span class="text-[var(--muted-foreground)] mr-1">Jump to inspector tool:</span>` + vis.map(t => {
+    const on = state.scene === "workspace" && state.selectedTool === t.id && state.rightOpen;
+    return `
+      <button data-jump-tool="${t.id}" class="px-2.5 py-1 rounded-lg border font-medium transition ${
+        on
+          ? "border-[var(--link)] bg-[var(--accent)] text-[var(--link)] ring-1 ring-[var(--link)]"
+          : "border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)]"
+      }">${escapeHtml(t.title)}</button>
+    `;
+  }).join("");
+
+  bar.querySelectorAll("[data-jump-tool]").forEach(b => {
+    b.onclick = () => {
+      state.scene = "workspace";
+      state.rightOpen = true;
+      state.selectedTool = b.dataset.jumpTool;
+      state.pluginsWindowOpen = false;
+      state.createOpen = false;
+      renderAll();
+    };
+  });
+}
+
+function renderStage() {
+  const activeEl = typeof document.activeElement === "object" && document.activeElement ? document.activeElement : null;
+  const focusId = activeEl && activeEl.id ? activeEl.id : null;
+  const selStart = activeEl && typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null;
+  const selEnd = activeEl && typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null;
+
+  const stage = document.getElementById("macStage");
+  stage.className = `mac ${state.dark ? "dark" : ""} mac-wall p-4 sm:p-7 min-w-[900px] min-h-[560px] flex items-center justify-center`;
+
+  document.getElementById("sceneBtn").textContent =
+    state.scene === "workspace" ? "Scene: Main Workspace" : "Scene: First-Run Setup";
+
+  if (state.scene === "setup") {
+    stage.innerHTML = renderFirstRunSetupScene();
+    bindSetupEvents();
+    return;
+  }
+
+  const vm = getVm();
+  const running = vm.status === "running";
+  const stopped = vm.status === "stopped";
+  const dotCls = running ? "green" : (vm.status === "paused" ? "orange" : "off");
+  const topMenuId = "top:" + vm.key;
+
+  stage.innerHTML = `
+    <div class="mac-win w-full flex flex-col min-h-[520px] relative">
+      <!-- Full-Width 50pt Top Window Bar (0px right-control shift) -->
+      <div class="h-[50px] px-4 border-b flex items-center justify-between gap-3 shrink-0" style="border-color: var(--sep);">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div class="lights"><span></span><span></span><span></span></div>
+          <button id="toggleLeftBtn" class="gbtn circle ${state.leftOpen ? "prominent" : "glass"}" title="Toggle Sidebar">${IC.sidebarLeft}</button>
+          <div class="flex items-center gap-2 pl-1 relative">
+            <span class="dot ${dotCls}"></span>
+            <span class="font-semibold text-[13.5px] truncate">${escapeHtml(vm.name)}</span>
+            <button data-vm-menu="${topMenuId}" class="row-ibtn" title="Machine Actions">${IC.dots}</button>
+            ${renderVmMenu(vm, topMenuId, false)}
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <div class="glass rounded-full h-[30px] w-[62px] px-1 flex items-center justify-between">
+            <button data-quick-vm="${vm.key}" class="gbtn sm circle" style="width:27px;height:24px;min-width:27px;" title="${running ? "Pause" : "Start"}">
+              ${running ? IC.pause : IC.play}
+            </button>
+            <div class="w-[0.5px] h-3.5" style="background: var(--sep);"></div>
+            <button id="topStopBtn" class="gbtn sm circle ${stopped ? "disabled" : ""}" style="width:25px;height:24px;min-width:25px;" title="Stop…">
+              ${IC.stop}
+            </button>
+          </div>
+          <button id="toggleRightBtn" class="gbtn circle ${state.rightOpen ? "prominent" : "glass"}" title="Toggle Inspector (⌥⌘I)">
+            ${IC.sidebarRight}
+          </button>
+        </div>
+      </div>
+
+      <!-- 3-Pane Workspace Body -->
+      <div class="flex-1 flex min-h-0 relative">
+        ${state.leftOpen ? renderLeftSidebar() : ``}
+
+        <!-- Center Guest Canvas -->
+        ${vm.openElsewhere ? `
+          <div class="flex-1 relative flex flex-col items-center justify-center gap-3 overflow-hidden" style="background: #0b0c0e; color: #fff;">
+            <div class="text-[13px] text-white/65">Open in another window</div>
+            <button id="showElsewhereWinBtn" class="gbtn sm glass" style="color:#fff;background:rgba(255,255,255,0.16);">Show Window</button>
+          </div>
+        ` : stopped ? `
+          <div class="flex-1 relative flex items-center justify-center overflow-hidden" style="background: #0b0c0e;">
+            <button data-quick-vm="${vm.key}" class="glass w-[56px] h-[56px] rounded-full flex items-center justify-center text-white cursor-pointer hover:scale-105 transition">
+              ${IC.playLg}
+            </button>
+          </div>
+        ` : `
+          <div class="flex-1 relative flex flex-col justify-between overflow-hidden"
+               style="background: ${vm.bg}; color: #fff;">
+            <div class="h-6 px-3 flex items-center justify-between text-[11px]" style="background: rgba(0,0,0,0.45);">
+              <span>Applications · Places</span>
+              <span>debian@${escapeHtml(vm.key)}</span>
+              <span class="num">19:27</span>
+            </div>
+            <div class="my-auto mx-auto w-[74%] max-w-[340px] rounded-xl overflow-hidden shadow-2xl border border-white/15"
+                 style="background: rgba(18, 21, 29, 0.90);">
+              <div class="px-3.5 py-2 text-[11.5px] font-medium border-b border-white/10">${escapeHtml(vm.winTitle)}</div>
+              <div class="p-5 text-[13px] font-medium">${escapeHtml(vm.winBody || vm.name)}</div>
+            </div>
+            <div></div>
+            ${vm.status === "paused" ? `
+              <div class="absolute inset-0 flex items-center justify-center">
+                <button data-quick-vm="${vm.key}" class="glass w-[56px] h-[56px] rounded-full flex items-center justify-center text-white cursor-pointer hover:scale-105 transition">
+                  ${IC.playLg}
+                </button>
+              </div>
+            ` : ``}
+          </div>
+        `}
+
+        ${state.rightOpen ? renderRightInspector(vm) : ``}
+
+        ${renderCreateVmModal()}
+        ${renderRenameModal()}
+        ${renderConfirmAlert()}
+        ${renderPluginsWindow()}
+      </div>
+    </div>
+  `;
+
+  bindWorkspaceEvents();
+
+  if (focusId) {
+    const nextEl = document.getElementById(focusId);
+    if (nextEl && typeof nextEl.focus === "function") {
+      nextEl.focus();
+      if (selStart !== null && typeof nextEl.setSelectionRange === "function") {
+        try { nextEl.setSelectionRange(selStart, selEnd); } catch (_) {}
+      }
+    }
+  }
+}
+
+function bindSetupEvents() {
+  const b = document.getElementById("beginSetupBtn");
+  if (b) b.onclick = () => { state.setupStarted = true; renderStage(); };
+  const r = document.getElementById("resetSetupDemoBtn");
+  if (r) r.onclick = () => { state.setupStarted = false; renderStage(); };
+  const f = document.getElementById("finishSetupDemoBtn");
+  if (f) f.onclick = () => { state.scene = "workspace"; renderAll(); };
+}
+
+function bindWorkspaceEvents() {
+  const stage = document.getElementById("macStage");
+
+  stage.onclick = () => {
+    if (state.inspMenuOpen || state.vmActionMenuId || state.ptEditId !== null || state.shEditId !== null) {
+      state.inspMenuOpen = false;
+      state.vmActionMenuId = null;
+      state.ptEditId = null;
+      state.shEditId = null;
+      renderStage();
+    }
+  };
+
+  const tl = document.getElementById("toggleLeftBtn");
+  if (tl) tl.onclick = () => { state.leftOpen = !state.leftOpen; renderStage(); };
+
+  const tr = document.getElementById("toggleRightBtn");
+  if (tr) tr.onclick = () => { state.rightOpen = !state.rightOpen; renderAll(); };
+
+  const vs = document.getElementById("vmSearchIn");
+  if (vs) {
+    vs.onclick = (e) => e.stopPropagation();
+    vs.oninput = () => { state.searchQuery = vs.value; renderStage(); };
+  }
+  const cs = document.getElementById("clrSearchBtn");
+  if (cs) cs.onclick = (e) => { e.stopPropagation(); state.searchQuery = ""; renderStage(); };
+  const cfs = document.getElementById("createFromSearchBtn");
+  if (cfs) cfs.onclick = () => {
+    state.draftName = state.searchQuery.trim();
+    state.searchQuery = "";
+    state.createOpen = true;
+    renderStage();
+  };
+
+  stage.querySelectorAll("[data-pick-vm]").forEach(el => {
+    el.onclick = () => { state.activeVm = el.dataset.pickVm; state.vmActionMenuId = null; renderStage(); };
+  });
+
+  stage.querySelectorAll("[data-quick-vm]").forEach(b => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const v = getVm(b.dataset.quickVm);
+      v.status = v.status === "running" ? "paused" : "running";
+      renderStage();
+    };
+  });
+
+  const sew = document.getElementById("showElsewhereWinBtn");
+  if (sew) sew.onclick = () => { getVm().openElsewhere = false; renderStage(); };
+
+  const tsb = document.getElementById("topStopBtn");
+  if (tsb) tsb.onclick = () => {
+    const v = getVm();
+    state.confirmAlert = {
+      title: `Stop “${v.name}”?`,
+      body: "The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.",
+      cta: "Stop",
+      act: "stop",
+      key: v.key
+    };
+    renderStage();
+  };
+
+  stage.querySelectorAll("[data-vm-menu]").forEach(b => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const id = b.dataset.vmMenu;
+      state.vmActionMenuId = state.vmActionMenuId === id ? null : id;
+      renderStage();
+    };
+  });
+
+  stage.querySelectorAll("[data-vm-act]").forEach(el => {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      const [act, key] = el.dataset.vmAct.split(":");
+      const v = getVm(key);
+      state.vmActionMenuId = null;
+      if (act === "toggle") v.status = v.status === "running" ? "paused" : "running";
+      else if (act === "newwin") {
+        v.openElsewhere = true;
+        state.activeVm = key;
+      } else if (act === "stop") {
+        state.confirmAlert = { title: `Stop “${v.name}”?`, body: "The virtual machine will be powered off immediately.", cta: "Stop", act: "stop", key };
+      } else if (act === "rename") {
+        state.renameTargetKey = key;
+        state.renameDraft = v.name;
+      } else if (act === "delete") {
+        state.confirmAlert = { title: `Delete “${v.name}”?`, body: "The virtual machine and its disk will be removed. This can’t be undone.", cta: "Delete", act: "delete", key };
+      }
+      renderStage();
+    };
+  });
+
+  // Modals: New VM, Rename, Confirm Alert, Plugins
+  const onv = document.getElementById("openNewVmBtn");
+  if (onv) onv.onclick = () => { state.createOpen = true; renderStage(); };
+  const cth = document.getElementById("crTogHwBtn");
+  if (cth) cth.onclick = () => { state.createHwExpanded = !state.createHwExpanded; renderStage(); };
+  const cni = document.getElementById("crNameIn");
+  if (cni) cni.oninput = () => { state.draftName = cni.value; renderStage(); };
+  const ccs = document.getElementById("crCpuS");
+  if (ccs) ccs.oninput = () => { state.draftCpu = Number(ccs.value); renderStage(); };
+  const crs = document.getElementById("crRamS");
+  if (crs) crs.oninput = () => { state.draftRam = Number(crs.value); renderStage(); };
+  const cds = document.getElementById("crDiskS");
+  if (cds) cds.oninput = () => { state.draftDisk = Number(cds.value); renderStage(); };
+  const cdi = document.getElementById("crDiskIn");
+  if (cdi) cdi.onblur = () => {
+    const n = parseInt(cdi.value, 10);
+    if (!Number.isNaN(n)) state.draftDisk = Math.min(510, Math.max(8, n));
+    renderStage();
+  };
+  const cas = document.getElementById("crAutoSw");
+  if (cas) cas.onclick = () => { state.draftAutoStart = !state.draftAutoStart; renderStage(); };
+  const crc = document.getElementById("crCancelBtn");
+  if (crc) crc.onclick = () => { state.createOpen = false; renderStage(); };
+  const crsBtn = document.getElementById("crSubmitBtn");
+  if (crsBtn) crsBtn.onclick = () => {
+    const nm = state.draftName.trim();
+    if (!nm) return;
+    const key = "vm" + Date.now();
+    state.vms.unshift({
+      key, name: nm, status: state.draftAutoStart ? "running" : "stopped",
+      cpu: state.draftCpu, ram: state.draftRam, disk: state.draftDisk,
+      bg: "linear-gradient(145deg, #25335a, #3b528c 55%, #192138)", winTitle: nm, winBody: "Ready"
+    });
+    state.activeVm = key;
+    state.createOpen = false;
+    state.draftName = "Redis";
+    renderStage();
+  };
+
+  const ri = document.getElementById("renIn");
+  if (ri) ri.oninput = () => { state.renameDraft = ri.value; renderStage(); };
+  const rcb = document.getElementById("renCancelBtn");
+  if (rcb) rcb.onclick = () => { state.renameTargetKey = null; renderStage(); };
+  const rsb = document.getElementById("renSubmitBtn");
+  if (rsb) rsb.onclick = () => {
+    if (state.renameDraft.trim()) getVm(state.renameTargetKey).name = state.renameDraft.trim();
+    state.renameTargetKey = null;
+    renderStage();
+  };
+
+  const alc = document.getElementById("alCancelBtn");
+  if (alc) alc.onclick = () => { state.confirmAlert = null; renderStage(); };
+  const alo = document.getElementById("alConfirmBtn");
+  if (alo) alo.onclick = () => {
+    const a = state.confirmAlert;
+    state.confirmAlert = null;
+    if (a.act === "stop") getVm(a.key).status = "stopped";
+    else if (a.act === "delete" && state.vms.length > 1) {
+      state.vms = state.vms.filter(v => v.key !== a.key);
+      if (state.activeVm === a.key) state.activeVm = state.vms[0].key;
+    } else if (a.act === "bkDel") {
+      state.bkSnaps.splice(a.idx, 1);
+    } else if (a.act === "chkDel") {
+      state.checkpoints.splice(a.idx, 1);
+    }
+    renderStage();
+  };
+
+  const opb = document.getElementById("openPluginsBtn");
+  if (opb) opb.onclick = () => { state.pluginsWindowOpen = true; renderStage(); };
+  const mpb = document.getElementById("menuPluginsBtn");
+  if (mpb) mpb.onclick = () => { state.inspMenuOpen = false; state.pluginsWindowOpen = true; renderStage(); };
+  const cpw = document.getElementById("closePlugWinBtn");
+  if (cpw) cpw.onclick = () => { state.pluginsWindowOpen = false; renderAll(); };
+  const cpwd = document.getElementById("closePlugWinDot");
+  if (cpwd) cpwd.onclick = () => { state.pluginsWindowOpen = false; renderAll(); };
+  stage.querySelectorAll("[data-glob-plug]").forEach(el => {
+    el.onclick = () => {
+      const id = el.dataset.globPlug;
+      state.globalPlugins[id] = state.globalPlugins[id] === false;
+      renderAll();
+    };
+  });
+  stage.querySelectorAll("[data-uninst-plug]").forEach(b => {
+    b.onclick = () => {
+      const idx = TOOLS.findIndex(t => t.id === b.dataset.uninstPlug);
+      if (idx !== -1) TOOLS.splice(idx, 1);
+      renderAll();
+    };
+  });
+  const idp = document.getElementById("instDemoPlugBtn");
+  if (idp) idp.onclick = () => {
+    if (!TOOLS.some(t => t.id === "docker")) {
+      TOOLS.splice(TOOLS.length - 1, 0, { id: "docker", title: "Docker", icon: "backups", shortcut: "", isPlugin: true, bundled: false, ver: "0.9.1" });
+      state.globalPlugins.docker = true;
+      state.vmPlugins.docker = true;
+      renderAll();
+    }
+  };
+
+  // Inspector Header & Bar Switch
+  const imb = document.getElementById("inspMenuBtn");
+  if (imb) imb.onclick = (e) => { e.stopPropagation(); state.inspMenuOpen = !state.inspMenuOpen; renderStage(); };
+  stage.querySelectorAll("[data-select-tool]").forEach(el => {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      state.selectedTool = el.dataset.selectTool;
+      state.inspMenuOpen = false;
+      renderAll();
+    };
+  });
+  const bps = document.getElementById("barPluginSwitch");
+  if (bps) bps.onclick = () => {
+    const t = activeInspectorToolMeta();
+    if (t.isPlugin) state.vmPlugins[t.id] = state.vmPlugins[t.id] === false;
+    renderStage();
+  };
+
+  // 1. Terminal events
+  const att = document.getElementById("addTermTabBtn");
+  if (att) att.onclick = () => {
+    const id = Date.now();
+    state.shells.push({ id, title: "htop " + state.nextShellIdx++, out: "CPU [||||||   22%]   Mem [|||||||  1.4G/4.0G]" });
+    state.activeShellId = id;
+    renderStage();
+  };
+  stage.querySelectorAll("[data-pick-sh]").forEach(el => {
+    el.onclick = () => { state.activeShellId = Number(el.dataset.pickSh); renderStage(); };
+  });
+  stage.querySelectorAll("[data-close-sh]").forEach(el => {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      state.shells = state.shells.filter(s => s.id !== Number(el.dataset.closeSh));
+      if (state.shells.length === 0) state.shells = [{ id: Date.now(), title: "bash", out: "Ready." }];
+      state.activeShellId = state.shells[state.shells.length - 1].id;
+      renderStage();
+    };
+  });
+
+  // 2. Backups events
+  stage.querySelectorAll("[data-bk-tab]").forEach(b => { b.onclick = () => { state.bkTab = b.dataset.bkTab; renderStage(); }; });
+  const bkr = document.getElementById("bkRunNowBtn");
+  if (bkr) bkr.onclick = () => { state.bkSnaps.unshift({ id: "b" + Date.now(), date: "Just now", size: "1.42 GB" }); renderStage(); };
+  const bksa = document.getElementById("bkShowAllBtn");
+  if (bksa) bksa.onclick = () => { state.bkShowAll = !state.bkShowAll; renderStage(); };
+  stage.querySelectorAll("[data-bk-rest]").forEach(b => {
+    b.onclick = () => {
+      const s = state.bkSnaps[Number(b.dataset.bkRest)];
+      if (!s) return;
+      state.confirmAlert = {
+        title: `Restore Backup from ${s.date}?`,
+        body: "Files and SQLite databases in the guest will be restored to this snapshot.",
+        cta: "Restore",
+        act: "bkRest",
+        idx: Number(b.dataset.bkRest)
+      };
+      renderStage();
+    };
+  });
+  stage.querySelectorAll("[data-bk-del]").forEach(b => {
+    b.onclick = () => {
+      const s = state.bkSnaps[Number(b.dataset.bkDel)];
+      if (!s) return;
+      state.confirmAlert = {
+        title: `Delete Backup from ${s.date}?`,
+        body: "This archive will be permanently removed from the backup repository.",
+        cta: "Delete",
+        act: "bkDel",
+        idx: Number(b.dataset.bkDel)
+      };
+      renderStage();
+    };
+  });
+  const bkm = document.getElementById("bkModeBtn");
+  if (bkm) bkm.onclick = () => { state.bkSrcMode = state.bkSrcMode === "directories" ? "patterns" : "directories"; renderStage(); };
+  const bkts = document.getElementById("bkTogSrcBtn");
+  if (bkts) bkts.onclick = () => { state.bkAddSrc = !state.bkAddSrc; renderStage(); };
+  const bkp = document.getElementById("bkPfxBtn");
+  if (bkp) bkp.onclick = () => { const o = ["R", "+", "-", "!"]; state.bkPfx = o[(o.indexOf(state.bkPfx) + 1) % 4]; renderStage(); };
+  const bksi = document.getElementById("bkSrcIn");
+  if (bksi) bksi.oninput = () => { state.bkSrcDraft = bksi.value; };
+  const bkcs = document.getElementById("bkChooseSrcBtn");
+  if (bkcs) bkcs.onclick = () => { state.bkSrcDraft = "~/Documents"; renderStage(); };
+  const bkcm = document.getElementById("bkCommitSrcBtn");
+  if (bkcm) bkcm.onclick = () => {
+    if (!state.bkSrcDraft.trim()) return;
+    if (state.bkSrcMode === "directories") state.bkPaths.push(state.bkSrcDraft.trim());
+    else state.bkPatterns.push(`${state.bkPfx} ${state.bkSrcDraft.trim()}`);
+    state.bkSrcDraft = ""; state.bkAddSrc = false; renderStage();
+  };
+  stage.querySelectorAll("[data-bk-rmpath]").forEach(b => { b.onclick = () => { state.bkPaths.splice(Number(b.dataset.bkRmpath), 1); renderStage(); }; });
+  stage.querySelectorAll("[data-bk-rmpat]").forEach(b => { b.onclick = () => { state.bkPatterns.splice(Number(b.dataset.bkRmpat), 1); renderStage(); }; });
+  const bktq = document.getElementById("bkTogSqlBtn");
+  if (bktq) bktq.onclick = () => { state.bkAddSql = !state.bkAddSql; renderStage(); };
+  const bksn = document.getElementById("bkSqlNameIn");
+  if (bksn) bksn.oninput = () => { state.bkSqlName = bksn.value; };
+  const bksp = document.getElementById("bkSqlPathIn");
+  if (bksp) bksp.oninput = () => { state.bkSqlPath = bksp.value; };
+  const bkcqs = document.getElementById("bkChooseSqlBtn");
+  if (bkcqs) bkcqs.onclick = () => {
+    if (!state.bkSqlName.trim()) state.bkSqlName = "vault_db";
+    state.bkSqlPath = "~/.local/share/vaultwarden/db.sqlite3";
+    renderStage();
+  };
+  const bkcq = document.getElementById("bkCommitSqlBtn");
+  if (bkcq) bkcq.onclick = () => {
+    if (state.bkSqlName.trim() && state.bkSqlPath.trim()) {
+      state.bkSqls.push({ name: state.bkSqlName.trim(), path: state.bkSqlPath.trim() });
+      state.bkSqlName = ""; state.bkSqlPath = ""; state.bkAddSql = false; renderStage();
+    }
+  };
+  stage.querySelectorAll("[data-bk-rmsql]").forEach(b => { b.onclick = () => { state.bkSqls.splice(Number(b.dataset.bkRmsql), 1); renderStage(); }; });
+  const bkte = document.getElementById("bkTogExclBtn");
+  if (bkte) bkte.onclick = () => { state.bkAddExcl = !state.bkAddExcl; renderStage(); };
+  const bkei = document.getElementById("bkExclIn");
+  if (bkei) bkei.oninput = () => { state.bkExclDraft = bkei.value; };
+  const bkce = document.getElementById("bkCommitExclBtn");
+  if (bkce) bkce.onclick = () => {
+    if (state.bkExclDraft.trim()) { state.bkExcls.push(state.bkExclDraft.trim()); state.bkExclDraft = ""; state.bkAddExcl = false; renderStage(); }
+  };
+  stage.querySelectorAll("[data-bk-rmexcl]").forEach(b => { b.onclick = () => { state.bkExcls.splice(Number(b.dataset.bkRmexcl), 1); renderStage(); }; });
+  const bkut = document.getElementById("bkUpdToolsBtn");
+  if (bkut) bkut.onclick = () => { state.bkBorgVer = "1.4.2"; state.bkHasToolUpdate = false; renderStage(); };
+
+  // 3. Checkpoints events
+  const bca = document.getElementById("barChkAddBtn");
+  if (bca) bca.onclick = () => { state.chkAdding = !state.chkAdding; renderStage(); };
+  const chkn = document.getElementById("chkNameIn");
+  if (chkn) {
+    chkn.oninput = () => { state.chkDraft = chkn.value; };
+    chkn.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        state.checkpoints.unshift({ id: "c" + Date.now(), name: state.chkDraft.trim() || "Checkpoint", date: "Just now" });
+        state.chkDraft = ""; state.chkAdding = false; renderStage();
+      }
+    };
+  }
+  const chkc = document.getElementById("chkCommitBtn");
+  if (chkc) chkc.onclick = () => {
+    state.checkpoints.unshift({ id: "c" + Date.now(), name: state.chkDraft.trim() || "Checkpoint", date: "Just now" });
+    state.chkDraft = ""; state.chkAdding = false; renderStage();
+  };
+  stage.querySelectorAll("[data-chk-rest]").forEach(b => {
+    b.onclick = () => {
+      const c = state.checkpoints[Number(b.dataset.chkRest)];
+      if (!c) return;
+      state.confirmAlert = {
+        title: `Restore “${c.name}”?`,
+        body: "The virtual machine disk will revert to this checkpoint. Changes made since then will be lost.",
+        cta: "Restore",
+        act: "chkRest",
+        idx: Number(b.dataset.chkRest)
+      };
+      renderStage();
+    };
+  });
+  stage.querySelectorAll("[data-chk-del]").forEach(b => {
+    b.onclick = () => {
+      const c = state.checkpoints[Number(b.dataset.chkDel)];
+      if (!c) return;
+      state.confirmAlert = {
+        title: `Delete “${c.name}”?`,
+        body: "This disk checkpoint will be permanently deleted.",
+        cta: "Delete",
+        act: "chkDel",
+        idx: Number(b.dataset.chkDel)
+      };
+      renderStage();
+    };
+  });
+
+  // 4. Updates events
+  const utr = document.getElementById("updToggleRunBtn");
+  if (utr) utr.onclick = () => { state.updBusy = !state.updBusy; renderStage(); };
+  const utl = document.getElementById("updTogLogBtn");
+  if (utl) utl.onclick = () => { state.updLogOpen = !state.updLogOpen; renderStage(); };
+  const ucp = document.getElementById("updCopyBtn");
+  if (ucp) ucp.onclick = () => { state.updCopied = true; renderStage(); };
+
+  // 5. Port Forwards events
+  const pta = document.getElementById("ptTogAddBtn");
+  if (pta) pta.onclick = () => { state.ptAdding = !state.ptAdding; renderStage(); };
+  const ptm = document.getElementById("ptMacIn");
+  if (ptm) ptm.oninput = () => { state.ptMacDraft = ptm.value; };
+  const ptv = document.getElementById("ptVmIn");
+  if (ptv) ptv.oninput = () => { state.ptVmDraft = ptv.value; };
+  const ptc = document.getElementById("ptCommitBtn");
+  if (ptc) ptc.onclick = () => {
+    const m = parseInt(state.ptMacDraft, 10), v = parseInt(state.ptVmDraft || state.ptMacDraft, 10);
+    if (m >= 1 && m <= 65535 && v >= 1 && v <= 65535) {
+      state.ports.unshift({ id: Date.now(), mac: m, vm: v, enabled: true });
+      state.ptAdding = false; renderStage();
+    }
+  };
+  stage.querySelectorAll("[data-pt-edit]").forEach(el => {
+    el.onclick = (e) => {
+      e.stopPropagation();
+      const [id, side] = el.dataset.ptEdit.split(":");
+      state.ptEditId = Number(id); state.ptEditSide = side; renderStage();
+    };
+  });
+  const pti = document.getElementById("ptInlineIn");
+  if (pti) {
+    pti.onclick = (e) => e.stopPropagation();
+    pti.oninput = () => {
+      const n = parseInt(pti.value, 10), r = state.ports.find(x => x.id === state.ptEditId);
+      if (r && n >= 1 && n <= 65535) { if (state.ptEditSide === "vm") r.vm = n; else r.mac = n; }
+    };
+    pti.onkeydown = (e) => { if (e.key === "Enter" || e.key === "Escape") { state.ptEditId = null; renderStage(); } };
+  }
+  stage.querySelectorAll("[data-pt-tog]").forEach(el => {
+    el.onclick = () => { const r = state.ports.find(x => x.id === Number(el.dataset.ptTog)); if (r) r.enabled = !r.enabled; renderStage(); };
+  });
+  stage.querySelectorAll("[data-pt-rm]").forEach(b => {
+    b.onclick = () => { state.ports = state.ports.filter(x => x.id !== Number(b.dataset.ptRm)); renderStage(); };
+  });
+  stage.querySelectorAll("[data-pt-fwd]").forEach(b => {
+    b.onclick = () => {
+      const port = state.detectedPorts.splice(Number(b.dataset.ptFwd), 1)[0];
+      if (port) state.ports.push({ id: Date.now(), mac: port, vm: port, enabled: true });
+      renderStage();
+    };
+  });
+
+  // 6. Shared Folders events
+  const bsa = document.getElementById("barShAddBtn");
+  if (bsa) bsa.onclick = () => { state.shAdding = !state.shAdding; renderStage(); };
+  const shh = document.getElementById("shHostIn");
+  if (shh) shh.oninput = () => { state.shHostDraft = shh.value; };
+  const shg = document.getElementById("shGuestIn");
+  if (shg) shg.oninput = () => { state.shGuestDraft = shg.value; };
+  const shc = document.getElementById("shChooseBtn");
+  if (shc) shc.onclick = () => { state.shHostDraft = "~/Downloads"; state.shGuestDraft = "/mnt/downloads"; renderStage(); };
+  const shr = document.getElementById("shRwBtn");
+  if (shr) shr.onclick = () => { state.shRwDraft = !state.shRwDraft; renderStage(); };
+  const shcm = document.getElementById("shCommitBtn");
+  if (shcm) shcm.onclick = () => {
+    if (state.shHostDraft.trim() && state.shGuestDraft.trim()) {
+      state.shares.unshift({ id: Date.now(), host: state.shHostDraft.trim(), guest: state.shGuestDraft.trim(), rw: state.shRwDraft, enabled: true });
+      state.shHostDraft = ""; state.shGuestDraft = ""; state.shAdding = false; renderStage();
+    }
+  };
+  stage.querySelectorAll("[data-sh-edit]").forEach(el => {
+    el.onclick = (e) => { e.stopPropagation(); state.shEditId = Number(el.dataset.shEdit); renderStage(); };
+  });
+  const shi = document.getElementById("shInlineIn");
+  if (shi) {
+    shi.onclick = (e) => e.stopPropagation();
+    shi.oninput = () => { const s = state.shares.find(x => x.id === state.shEditId); if (s && shi.value.trim()) s.guest = shi.value; };
+    shi.onkeydown = (e) => { if (e.key === "Enter" || e.key === "Escape") { state.shEditId = null; renderStage(); } };
+  }
+  stage.querySelectorAll("[data-sh-rw]").forEach(b => {
+    b.onclick = () => { const s = state.shares.find(x => x.id === Number(b.dataset.shRw)); if (s) s.rw = !s.rw; renderStage(); };
+  });
+  stage.querySelectorAll("[data-sh-tog]").forEach(el => {
+    el.onclick = () => { const s = state.shares.find(x => x.id === Number(el.dataset.shTog)); if (s) s.enabled = !s.enabled; renderStage(); };
+  });
+  stage.querySelectorAll("[data-sh-rm]").forEach(b => {
+    b.onclick = () => { state.shares = state.shares.filter(x => x.id !== Number(b.dataset.shRm)); renderStage(); };
+  });
+
+  // 7. Memory events
+  stage.querySelectorAll("[data-mem-tab]").forEach(b => {
+    b.onclick = () => { state.memTab = b.dataset.memTab; state.memDrilled = null; state.memAddingSkill = false; renderStage(); };
+  });
+  stage.querySelectorAll("[data-mem-drill]").forEach(el => {
+    el.onclick = () => { state.memDrilled = el.dataset.memDrill; renderStage(); };
+  });
+  const mbk = document.getElementById("memBackBtn");
+  if (mbk) mbk.onclick = () => { state.memDrilled = null; renderStage(); };
+  const bma = document.getElementById("barMemAddBtn");
+  if (bma) bma.onclick = () => { state.memAddingSkill = !state.memAddingSkill; renderStage(); };
+  const msi = document.getElementById("memSkillIn");
+  if (msi) msi.oninput = () => { state.memSkillDraft = msi.value; };
+  const mcs = document.getElementById("memCommitSkillBtn");
+  if (mcs) mcs.onclick = () => {
+    const clean = state.memSkillDraft.trim().replace(/\.md$/i, "").replace(/[^a-zA-Z0-9_-]+/g, "-");
+    if (clean) {
+      const p = `skills/${clean}.md`;
+      state.memFiles[p] = `# ${clean}\n\n1. `;
+      state.memSaved[p] = state.memFiles[p];
+      state.memDrilled = p; state.memAddingSkill = false; state.memSkillDraft = ""; renderStage();
+    }
+  };
+  stage.querySelectorAll("[data-mem-del]").forEach(b => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const p = b.dataset.memDel;
+      delete state.memFiles[p]; delete state.memSaved[p];
+      if (state.memDrilled === p) state.memDrilled = null;
+      renderStage();
+    };
+  });
+  const med = document.getElementById("memEditor");
+  if (med) {
+    med.oninput = () => {
+      const f = (state.memTab === "MEMORY.md" || state.memTab === "SOUL.md") ? state.memTab : state.memDrilled;
+      if (!f || f.startsWith("daily/")) return;
+      const wasD = state.memFiles[f] !== state.memSaved[f];
+      state.memFiles[f] = med.value;
+      if (wasD !== (state.memFiles[f] !== state.memSaved[f])) renderStage();
+    };
+  }
+  const mrv = document.getElementById("memRevertBtn");
+  if (mrv) mrv.onclick = () => {
+    const f = (state.memTab === "MEMORY.md" || state.memTab === "SOUL.md") ? state.memTab : state.memDrilled;
+    if (f) { state.memFiles[f] = state.memSaved[f]; renderStage(); }
+  };
+  const msv = document.getElementById("memSaveBtn");
+  if (msv) msv.onclick = () => {
+    const f = (state.memTab === "MEMORY.md" || state.memTab === "SOUL.md") ? state.memTab : state.memDrilled;
+    if (f) { state.memSaved[f] = state.memFiles[f]; renderStage(); }
+  };
+
+  // 8. Settings (Hardware) events
+  const hcs = document.getElementById("hwCpuS");
+  if (hcs) hcs.oninput = () => { getVm().cpu = Number(hcs.value); renderStage(); };
+  const hrs = document.getElementById("hwRamS");
+  if (hrs) hrs.oninput = () => { getVm().ram = Number(hrs.value); renderStage(); };
+  const hds = document.getElementById("hwDiskS");
+  if (hds) hds.oninput = () => { getVm().disk = Number(hds.value); renderStage(); };
+  const hdi = document.getElementById("hwDiskIn");
+  if (hdi) hdi.onblur = () => {
+    const n = parseInt(hdi.value, 10);
+    if (!Number.isNaN(n)) getVm().disk = Math.min(510, Math.max(8, n));
+    renderStage();
+  };
+}
+
+function renderAll() {
+  renderToolJumpBar();
+  renderStage();
+}
+
+document.getElementById("sceneBtn").onclick = () => {
+  state.scene = state.scene === "workspace" ? "setup" : "workspace";
+  renderAll();
+};
+
+document.getElementById("pluginsJumpBtn").onclick = () => {
+  state.scene = "workspace";
+  state.createOpen = false;
+  state.pluginsWindowOpen = !state.pluginsWindowOpen;
+  renderAll();
+};
+
+document.getElementById("newVmJumpBtn").onclick = () => {
+  state.scene = "workspace";
+  state.pluginsWindowOpen = false;
+  state.createOpen = !state.createOpen;
+  renderAll();
+};
+
+document.getElementById("themeBtn").onclick = () => {
+  state.dark = !state.dark;
+  document.getElementById("themeBtn").textContent = `macOS: ${state.dark ? "Dark" : "Light"}`;
+  renderStage();
+};
+
+renderAll();
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "id": "vmm-ports",
+  "name": "Port Forwards",
+  "version": "0.1.0",
+  "description": "Persisted localhost SSH port forwards via MCP",
+  "binary": "vmm-ports",
+  "mcp": true,
+  "events": ["clone"]
+}

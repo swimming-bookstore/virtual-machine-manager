@@ -574,6 +574,16 @@ struct MachineBackupsView: View {
     @State private var sourceMode: SourceMode = .directories
     @State private var userSelectedMode = false
 
+    private enum BackupsSegment: String, CaseIterable, Identifiable {
+        case history = "History"
+        case configure = "Configure"
+        var id: String { rawValue }
+    }
+
+    @State private var selectedSegment: BackupsSegment = .history
+    @State private var hoveredSegment: BackupsSegment? = nil
+    @Namespace private var segmentNamespace
+
     private enum ComposerField: Hashable {
         case dirPath
         case patternBody
@@ -687,30 +697,31 @@ struct MachineBackupsView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                statusHeader
+            VStack(alignment: .leading, spacing: 14) {
                 if store.state != nil && !needsToolInstall {
-                    VStack(alignment: .leading, spacing: 16) {
-                        if !snapshots.isEmpty {
-                            historySection
-                        }
+                    backupsSegmentPicker
+
+                    if selectedSegment == .history {
+                        statusHeader
+                        historySection
+                    } else {
                         sourcesSection
-                        excludePatternsSection
                         sqliteDatabasesSection
+                        excludePatternsSection
+                        toolsSection
                     }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-                if store.state != nil {
-                    toolsSection
-                        .transition(.opacity)
+                } else {
+                    statusHeader
+                    if store.state != nil {
+                        toolsSection
+                    }
                 }
             }
             .animation(hasLoadedOnce ? .spring(response: 0.34, dampingFraction: 0.86) : nil, value: needsToolInstall)
             .animation(hasLoadedOnce ? .spring(response: 0.32, dampingFraction: 0.86) : nil, value: isUpdatingTools)
             .animation(hasLoadedOnce ? .spring(response: 0.32, dampingFraction: 0.86) : nil, value: store.backingUp)
             .animation(hasLoadedOnce ? .spring(response: 0.30, dampingFraction: 0.86) : nil, value: snapshots.isEmpty)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(14)
         }
         .vmmSoftScrollEdge()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -735,7 +746,7 @@ struct MachineBackupsView: View {
             presenting: pendingRestore
         ) { snap in
             Button("Cancel", role: .cancel) { pendingRestore = nil }
-            Button("Restore") {
+            Button("Restore", role: .destructive) {
                 pendingRestore = nil
                 runOrStart(.restore(snap.id))
             }
@@ -762,6 +773,7 @@ struct MachineBackupsView: View {
             store.attach(disk: disk)
         }
         .onChange(of: disk) { _, newDisk in
+            selectedSegment = .history
             userSelectedMode = false
             showingSourceComposer = false
             showingExcludeComposer = false
@@ -927,7 +939,49 @@ struct MachineBackupsView: View {
         if let snap = lastSnapshot {
             return "\(formatDate(snap.createdAtEpochSec)), \(snapshotSizeText(snap))"
         }
-        return hasAnyBackupSource ? "Ready to back up" : "Add a source below"
+        return hasAnyBackupSource ? "Ready to back up" : "Add a source in Configure"
+    }
+
+    private var backupsSegmentPicker: some View {
+        VMMGlassContainer(spacing: 2) {
+            HStack(spacing: 2) {
+                ForEach(BackupsSegment.allCases) { seg in
+                    let active = selectedSegment == seg
+                    let hovered = hoveredSegment == seg
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                            selectedSegment = seg
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(seg.rawValue)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                .foregroundStyle(active ? .primary : .secondary)
+                            if seg == .configure && hasToolUpdate {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 6.5, height: 6.5)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 23)
+                        .contentShape(Capsule())
+                        .vmmGlassTabSurface(
+                            active: active,
+                            hovered: hovered,
+                            id: "backups-segment-tab",
+                            namespace: segmentNamespace
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        hoveredSegment = inside ? seg : (hoveredSegment == seg ? nil : hoveredSegment)
+                    }
+                }
+            }
+            .padding(2.5)
+            .background { VMMGlassTabRailBackground() }
+        }
     }
 
     private var heroIndeterminate: Bool {
@@ -976,26 +1030,30 @@ struct MachineBackupsView: View {
         let all = sortedSnapshots
         let visible = showingAllHistory ? all : Array(all.prefix(3))
         return VMMSection("History") {
-            ForEach(Array(visible.enumerated()), id: \.element.id) { idx, snap in
-                if idx > 0 {
-                    VMMRowDivider()
-                }
-                snapshotRow(snap)
-            }
-            if all.count > 3 {
-                VMMRowDivider()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        showingAllHistory.toggle()
+            if visible.isEmpty {
+                emptyRow
+            } else {
+                ForEach(Array(visible.enumerated()), id: \.element.id) { idx, snap in
+                    if idx > 0 {
+                        VMMRowDivider()
                     }
-                } label: {
-                    Text(showingAllHistory ? "Show Less" : "Show All (\(all.count))")
-                        .foregroundStyle(Color.accentColor)
-                        .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .contentShape(Rectangle())
+                    snapshotRow(snap)
                 }
-                .buttonStyle(.plain)
+                if all.count > 3 {
+                    VMMRowDivider()
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            showingAllHistory.toggle()
+                        }
+                    } label: {
+                        Text(showingAllHistory ? "Show Less" : "Show All (\(all.count))")
+                            .foregroundStyle(Color.accentColor)
+                            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
     }
@@ -1060,6 +1118,29 @@ struct MachineBackupsView: View {
             }
         } content: {
             if sourceMode == .directories {
+                if showingSourceComposer {
+                    VStack(spacing: 8) {
+                        TextField("Path", text: $newDirPath)
+                            .vmmGlassInput(cornerRadius: 9, height: 26, focused: focusedField == .dirPath)
+                            .font(.system(size: 12, design: .monospaced))
+                            .focused($focusedField, equals: .dirPath)
+                            .disabled(isBusy)
+                            .onSubmit { commitAddDirectory() }
+                        HStack(spacing: 6) {
+                            Spacer()
+                            chooseButton { newDirPath = $0 }
+                                .controlSize(.small)
+                            Button("Add") { commitAddDirectory() }
+                                .controlSize(.small)
+                                .vmmGlassProminentButtonStyle()
+                                .disabled(newDirPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color.accentColor.opacity(0.05))
+                    if !paths.isEmpty { VMMRowDivider() }
+                }
                 if paths.isEmpty && !showingSourceComposer {
                     emptyRow
                 } else {
@@ -1075,23 +1156,41 @@ struct MachineBackupsView: View {
                         .contextMenu { removeMenuItem { runOrStart(.removePath(path)) } }
                     }
                 }
-                if showingSourceComposer {
-                    if !paths.isEmpty { VMMRowDivider() }
-                    composerRow {
-                        TextField("Path", text: $newDirPath)
-                            .vmmGlassInput(cornerRadius: 10, height: 28, focused: focusedField == .dirPath)
-                            .font(.system(size: 12, design: .monospaced))
-                            .focused($focusedField, equals: .dirPath)
-                            .disabled(isBusy)
-                            .onSubmit { commitAddDirectory() }
-                        chooseButton { newDirPath = $0 }
-                    } add: {
-                        Button("Add") { commitAddDirectory() }
-                            .vmmGlassProminentButtonStyle()
-                            .disabled(newDirPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
-                    }
-                }
             } else {
+                if showingSourceComposer {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 6) {
+                            glassMenuPicker(
+                                title: newPatternPrefix.title,
+                                help: "R root, + include, - exclude, ! no-recurse",
+                                selection: $newPatternPrefix,
+                                options: PatternPrefix.allCases,
+                                label: { $0.title }
+                            )
+                            .controlSize(.small)
+
+                            TextField("Pattern", text: $newPatternBody)
+                                .vmmGlassInput(cornerRadius: 9, height: 26, focused: focusedField == .patternBody)
+                                .font(.system(size: 12, design: .monospaced))
+                                .focused($focusedField, equals: .patternBody)
+                                .disabled(isBusy)
+                                .onSubmit { commitAddPattern() }
+                        }
+                        HStack(spacing: 6) {
+                            Spacer()
+                            chooseButton { newPatternBody = $0 }
+                                .controlSize(.small)
+                            Button("Add") { commitAddPattern() }
+                                .controlSize(.small)
+                                .vmmGlassProminentButtonStyle()
+                                .disabled(newPatternBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(Color.accentColor.opacity(0.05))
+                    if !patterns.isEmpty { VMMRowDivider() }
+                }
                 if patterns.isEmpty && !showingSourceComposer {
                     emptyRow
                 } else {
@@ -1100,30 +1199,6 @@ struct MachineBackupsView: View {
                             VMMRowDivider()
                         }
                         patternRow(raw, index: idx)
-                    }
-                }
-                if showingSourceComposer {
-                    if !patterns.isEmpty { VMMRowDivider() }
-                    composerRow {
-                        glassMenuPicker(
-                            title: newPatternPrefix.title,
-                            help: "R root, + include, - exclude, ! no-recurse",
-                            selection: $newPatternPrefix,
-                            options: PatternPrefix.allCases,
-                            label: { $0.title }
-                        )
-
-                        TextField("Pattern", text: $newPatternBody)
-                            .vmmGlassInput(cornerRadius: 10, height: 28, focused: focusedField == .patternBody)
-                            .font(.system(size: 12, design: .monospaced))
-                            .focused($focusedField, equals: .patternBody)
-                            .disabled(isBusy)
-                            .onSubmit { commitAddPattern() }
-                        chooseButton { newPatternBody = $0 }
-                    } add: {
-                        Button("Add") { commitAddPattern() }
-                            .vmmGlassProminentButtonStyle()
-                            .disabled(newPatternBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
                     }
                 }
             }
@@ -1215,6 +1290,22 @@ struct MachineBackupsView: View {
                 showingExcludeComposer.toggle()
             }
         } content: {
+            if showingExcludeComposer {
+                composerRow {
+                    TextField("Pattern", text: $newExcludePattern)
+                        .vmmGlassInput(cornerRadius: 9, height: 26, focused: focusedField == .excludePattern)
+                        .font(.system(size: 12, design: .monospaced))
+                        .focused($focusedField, equals: .excludePattern)
+                        .disabled(isBusy)
+                        .onSubmit { commitAddExcludePattern() }
+                } add: {
+                    Button("Add") { commitAddExcludePattern() }
+                        .controlSize(.small)
+                        .vmmGlassProminentButtonStyle()
+                        .disabled(newExcludePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
+                }
+                if !excludePatterns.isEmpty { VMMRowDivider() }
+            }
             if excludePatterns.isEmpty && !showingExcludeComposer {
                 emptyRow
             } else {
@@ -1226,21 +1317,6 @@ struct MachineBackupsView: View {
                         removeButton(help: "Remove \(raw)") { removeExcludePattern(at: idx) }
                     }
                     .contextMenu { removeMenuItem { removeExcludePattern(at: idx) } }
-                }
-            }
-            if showingExcludeComposer {
-                if !excludePatterns.isEmpty { VMMRowDivider() }
-                composerRow {
-                    TextField("Pattern", text: $newExcludePattern)
-                        .vmmGlassInput(cornerRadius: 10, height: 28, focused: focusedField == .excludePattern)
-                        .font(.system(size: 12, design: .monospaced))
-                        .focused($focusedField, equals: .excludePattern)
-                        .disabled(isBusy)
-                        .onSubmit { commitAddExcludePattern() }
-                } add: {
-                    Button("Add") { commitAddExcludePattern() }
-                        .vmmGlassProminentButtonStyle()
-                        .disabled(newExcludePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isBusy)
                 }
             }
         }
@@ -1269,6 +1345,44 @@ struct MachineBackupsView: View {
                 showingSqliteComposer.toggle()
             }
         } content: {
+            if showingSqliteComposer {
+                VStack(spacing: 8) {
+                    TextField("Name", text: $newSqliteName)
+                        .vmmGlassInput(cornerRadius: 9, height: 26, focused: focusedField == .sqliteName)
+                        .focused($focusedField, equals: .sqliteName)
+                        .disabled(isBusy)
+                    HStack(spacing: 6) {
+                        TextField("Path", text: $newSqlitePath)
+                            .vmmGlassInput(cornerRadius: 9, height: 26, focused: focusedField == .sqlitePath)
+                            .font(.system(size: 12, design: .monospaced))
+                            .focused($focusedField, equals: .sqlitePath)
+                            .disabled(isBusy)
+                            .onSubmit { commitAddSqliteDatabase() }
+                        chooseButton { first in
+                            newSqlitePath = first
+                            if newSqliteName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                let stem = URL(fileURLWithPath: first).deletingPathExtension().lastPathComponent
+                                if !stem.isEmpty {
+                                    newSqliteName = stem
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                        Button("Add") { commitAddSqliteDatabase() }
+                            .controlSize(.small)
+                            .vmmGlassProminentButtonStyle()
+                            .disabled(
+                                newSqliteName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || newSqlitePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    || isBusy
+                            )
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color.accentColor.opacity(0.05))
+                if !sqliteDatabases.isEmpty { VMMRowDivider() }
+            }
             if sqliteDatabases.isEmpty && !showingSqliteComposer {
                 emptyRow
             } else {
@@ -1279,7 +1393,7 @@ struct MachineBackupsView: View {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(db.name)
-                                .font(.system(size: 13))
+                                .font(.system(size: 12.5, weight: .medium))
                                 .lineLimit(1)
                             Text(displayPath(db.path))
                                 .font(.system(size: 11, design: .monospaced))
@@ -1296,42 +1410,6 @@ struct MachineBackupsView: View {
                     .contentShape(Rectangle())
                     .contextMenu { removeMenuItem { removeSqliteDatabase(at: idx) } }
                 }
-            }
-            if showingSqliteComposer {
-                if !sqliteDatabases.isEmpty { VMMRowDivider() }
-                VStack(spacing: 8) {
-                    TextField("Name", text: $newSqliteName)
-                        .vmmGlassInput(cornerRadius: 10, height: 28, focused: focusedField == .sqliteName)
-                        .focused($focusedField, equals: .sqliteName)
-                        .disabled(isBusy)
-                    HStack(spacing: 6) {
-                        TextField("Path", text: $newSqlitePath)
-                            .vmmGlassInput(cornerRadius: 10, height: 28, focused: focusedField == .sqlitePath)
-                            .font(.system(size: 12, design: .monospaced))
-                            .focused($focusedField, equals: .sqlitePath)
-                            .disabled(isBusy)
-                            .onSubmit { commitAddSqliteDatabase() }
-                        chooseButton { first in
-                            newSqlitePath = first
-                            if newSqliteName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                let stem = URL(fileURLWithPath: first).deletingPathExtension().lastPathComponent
-                                if !stem.isEmpty {
-                                    newSqliteName = stem
-                                }
-                            }
-                        }
-                        Button("Add") { commitAddSqliteDatabase() }
-                            .vmmGlassProminentButtonStyle()
-                            .disabled(
-                                newSqliteName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    || newSqlitePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                    || isBusy
-                            )
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color.accentColor.opacity(0.045))
             }
         }
     }

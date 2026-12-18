@@ -17,6 +17,7 @@
   </p>
 
   <p>
+    <a href="https://vmm.whs.hk"><b>Website (vmm.whs.hk)</b></a> &nbsp;·&nbsp;
     <a href="#-why-virtual-machine-manager"><b>Features</b></a> &nbsp;·&nbsp;
     <a href="#-how-it-compares"><b>Comparison</b></a> &nbsp;·&nbsp;
     <a href="#-installation--quick-start"><b>Install</b></a> &nbsp;·&nbsp;
@@ -35,15 +36,47 @@ Most macOS Linux setups force a trade-off between headless CLI containers withou
 - 🍎 **100% Native macOS (`Virtualization.framework`)** — Pure `SwiftUI` + `AppKit` built directly on Apple's hypervisor framework for Apple Silicon and Intel Macs. Zero Electron, zero QEMU emulation overhead, zero background daemon bloat.
 - 🦀 **Rust Core Engine** — A static Rust library (`libvirtual_machine_worker.a`) and bundled CLI/MCP worker handle OpenPGP Debian signature verification, APFS copy-on-write cloning and VM forking, SSH/VT terminal emulation, VirtIO serial console, and Borg backups.
 - 🌀 **OpenPGP-Verified Debian 13 (Trixie) Desktops** — Real Debian 13 XFCE desktops preconfigured with `sudo`, SSH, `python3`, `git`, and full Linux GUI app support (Anki, GnuCash, Vaultwarden, Firefox, Docker), isolated per app on native `ext4`.
-- 🤖 **First-Class MCP Server for AI Agents** — Point Claude Desktop, Cursor, or Antigravity at `virtual-machine-worker mcp` to give agents 10 native tools including **AT-SPI2 semantic Linux GUI control** (`snapshot` → `click_element` → `wait_for`), SSH execution, file transfers, localhost port forwarding, and out-of-band VirtIO serial recovery.
+- 🤖 **First-Class MCP Server for AI Agents** — Point Claude Code, Claude Desktop, Cursor, Codex, or Antigravity at `virtual-machine-worker mcp` to give agents **13 native tools** including **AT-SPI2 semantic Linux GUI control** (`snapshot` → `click_element` → `wait_for`), SSH execution, in-VM source editing, localhost port forwarding, per-VM memory, and out-of-band VirtIO serial recovery.
 - 🔐 **SQLite-Safe Encrypted App Backups** — Built-in **Borg + borgmatic** (`repokey` encrypted, deduplicated, `zstd` compressed) checkpoints SQLite WAL databases cleanly inside guest `ext4` and preserves backup history across VM forks.
+
+### 🖥️ Inside Virtual Machine Manager (macOS Light & Dark Mode)
+
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="site/static/assets/gallery/02-ssh-terminal-dark.png">
+    <img src="site/static/assets/gallery/02-ssh-terminal-light.png" alt="3-Pane Native macOS Workspace — Live VM Sidebar, Debian 13 XFCE + Chromium, and Built-In Rust VT100 SSH Terminal" width="100%">
+  </picture>
+</div>
+
+<table>
+  <tr>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="site/static/assets/gallery/05-apfs-checkpoints-dark.png">
+        <img src="site/static/assets/gallery/05-apfs-checkpoints-light.png" alt="Instant ~10ms APFS Checkpoints & Live Rollback" width="100%">
+      </picture>
+      <p align="center"><b>~10ms APFS Checkpoints</b> — Zero-copy full-VM disk + live RAM rollback</p>
+    </td>
+    <td width="50%">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="site/static/assets/gallery/03-borg-backups-dark.png">
+        <img src="site/static/assets/gallery/03-borg-backups-light.png" alt="Encrypted Borg + borgmatic SQLite-Safe App Backups" width="100%">
+      </picture>
+      <p align="center"><b>Encrypted Borg Backups</b> — SQLite-safe <code>repokey</code> app archives on guest <code>ext4</code></p>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  👉 Browse all 10 interactive 2x Retina views on <a href="https://vmm.whs.hk/gallery/"><b>vmm.whs.hk/gallery</b></a>
+</p>
 
 ### ⚖️ How It Compares
 
 | Capability | Virtual Machine Manager | Docker / CLI Containers | QEMU / Heavy Emulators | Cloud Agent Sandboxes |
 | :--- | :---: | :---: | :---: | :---: |
 | **Real Linux GUI Desktop (XFCE)** | ✅ Native | ❌ Headless / X11 hacks | ✅ | ✅ |
-| **Built-in MCP Server & Semantic GUI Control** | ✅ 10 tools + AT-SPI2 | ❌ | ❌ | ⚠️ Cloud API only |
+| **Built-in MCP Server & Semantic GUI Control** | ✅ 13 tools + AT-SPI2 | ❌ | ❌ | ⚠️ Cloud API only |
 | **100% Local & Private (`Virtualization.framework`)** | ✅ Near-native speed | ✅ | ⚠️ Emulation overhead | ❌ Paid per minute |
 | **Instant APFS Copy-on-Write VM Forking** | ✅ Sub-second | ❌ Image rebuilds | ⚠️ Full disk copies | ⚠️ Cloud snapshots |
 | **SQLite-Safe Encrypted App Backups (Borg)** | ✅ Built-in | ❌ Manual volumes | ❌ Full-disk images | ❌ Ephemeral |
@@ -52,9 +85,15 @@ Most macOS Linux setups force a trade-off between headless CLI containers withou
 
 ## 📦 Installation & Quick Start
 
-### Option 1: Pre-built `.dmg` Release (macOS 14+)
+### Option 1: One-Line Install or Pre-built `.dmg` (macOS 14+)
 
-Download the latest **`Virtual-Machine-Manager-<version>-<arch>.dmg`** for Apple Silicon (`arm64`) or Intel (`x86_64`) from [**GitHub Releases**](https://github.com/swimming-bookstore/virtual-machine-manager/releases), drag **`virtual-machine-manager.app`** into `/Applications`, and launch it.
+Install directly to `/Applications` with SHA-256 verification:
+
+```sh
+curl -fsSL https://vmm.whs.hk/install.sh | bash
+```
+
+Or download the latest **`Virtual-Machine-Manager-<version>-<arch>.dmg`** for Apple Silicon (`arm64`) or Intel (`x86_64`) from [**vmm.whs.hk**](https://vmm.whs.hk) or [**GitHub Releases**](https://github.com/swimming-bookstore/virtual-machine-manager/releases), drag **`virtual-machine-manager.app`** into `/Applications`, and launch it.
 
 *(Once the Homebrew tap is published — see [`docs/releasing.md`](docs/releasing.md):)*
 ```sh
@@ -83,7 +122,13 @@ open virtual-machine-manager.app
 
 ## 🤖 AI Agents (MCP)
 
-Turn every task or untrusted workflow into its own disposable or app-specific Linux computer. Point any MCP client (**Claude Desktop**, **Cursor**, **Antigravity**) at the bundled worker binary:
+Turn every task or untrusted workflow into its own disposable or app-specific Linux computer. Add the bundled zero-dependency Rust MCP server in **one command** with Claude Code:
+
+```sh
+claude mcp add virtual-machine-manager -- /Applications/virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker mcp
+```
+
+Or point **Claude Desktop**, **Cursor**, **Codex**, or **Antigravity** at the worker binary via JSON config:
 
 ```json
 {
@@ -96,20 +141,23 @@ Turn every task or untrusted workflow into its own disposable or app-specific Li
 }
 ```
 
-### Exposed MCP Tools (`virtual_machine_*`)
+### Exposed MCP Tools (13 `virtual_machine_*` Tools)
 
 | Tool | Capability |
 | :--- | :--- |
-| `virtual_machine_list` | Inspect golden snapshot readiness and all VMs (state, IP, CPU/RAM/disk, shares, backup status). |
-| `virtual_machine_create` | Clone a fresh Debian 13 VM via APFS copy-on-write or fork an existing VM (`cloneFrom`). |
-| `virtual_machine_control` | `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk/VirtioFS shares), or `delete`. |
+| `virtual_machine_list` | Inspect golden snapshot readiness and all VMs (state, IP, CPU/RAM/disk, shares, backup & memory summary). |
+| `virtual_machine_create` | Clone a fresh Debian 13 VM in `~10ms` via APFS copy-on-write or fork an existing VM (`cloneFrom`). |
+| `virtual_machine_control` | `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk), `protect`/`unprotect`, or `delete`. |
 | `virtual_machine_gui` | Semantic AT-SPI2 desktop & browser automation (`snapshot`, `click_element`, `wait_for`, keyboard/mouse, window focus, URL launch). |
 | `virtual_machine_exec` | Non-interactive SSH command execution with `cwd`, `env`, `stdin`, timeouts, or `background: true`. |
 | `virtual_machine_process` | Inspect `status`, tail `logs`, or `kill` background guest processes by PID. |
-| `virtual_machine_files` | `read`, `write`, `upload`, or `download` files and directories between macOS and Debian. |
-| `virtual_machine_port_forward` | Open, list, or close `127.0.0.1:<hostPort>` tunnels to guest services. |
-| `virtual_machine_backup` | Configure, create, restore, validate, and prune encrypted **Borg + borgmatic** app data archives. |
+| `virtual_machine_files` | In-VM `write`, `write_batch`, `edit`, `read`, `list` on guest `ext4`, plus explicit `upload` / `download`. |
 | `virtual_machine_console` | Out-of-band VirtIO serial console (`/dev/hvc0`) for boot diagnostics and zero-network recovery. |
+| `virtual_machine_backup` | Configure, create, restore, validate, and prune encrypted **Borg + borgmatic** SQLite-safe app archives. |
+| `virtual_machine_memory` | Bundled `vmm-memory` plugin: per-VM `SOUL.md`, `MEMORY.md`, `skills/*.md`, and daily logs with SQLite FTS5 search. |
+| `virtual_machine_share` | Bundled `vmm-share` plugin: hot-share, toggle, or unmount Mac folders live (`VZMultipleDirectoryShare`, `0 ms`, zero reboot). |
+| `virtual_machine_port_forward` | Bundled `vmm-ports` plugin: persisted (`ports.json`, auto-reconnects on boot/resume) or ephemeral (`persist: false`) `127.0.0.1:<hostPort>` SSH tunnels. |
+| `virtual_machine_checkpoint` | Bundled `vmm-checkpoints` plugin: instant `~10ms` APFS copy-on-write full-VM disk + live RAM checkpoints & rollback. |
 
 👉 Full agent guide: **[`docs/mcp-agents.md`](docs/mcp-agents.md)** · Companion agent skill: **[`.agents/skills/virtual-machine/SKILL.md`](.agents/skills/virtual-machine/SKILL.md)**
 
@@ -150,7 +198,7 @@ The built-in terminal and inspector connect automatically after boot. To connect
 
 Detailed guides live inside [`docs/`](docs/), version-controlled alongside the code:
 
-- **[AI Agents & MCP Reference](docs/mcp-agents.md)** — Client configuration, all 10 MCP tools, and semantic Linux GUI automation patterns.
+- **[AI Agents & MCP Reference](docs/mcp-agents.md)** — Client configuration, all 13 MCP tools, and semantic Linux GUI automation patterns.
 - **[Encrypted App Backups & Data Safety](docs/backups.md)** — SQLite WAL safety, VirtioFS rules, Borg + borgmatic encryption, and fork preservation.
 - **[Architecture & Testing](docs/architecture.md)** — SwiftUI/`Virtualization.framework` + Rust FFI design, OpenPGP verification flow, and isolated test suites.
 - **[Releasing & Homebrew Packaging](docs/releasing.md)** — Local `.dmg` creation, Apple notarization variables, tag-based GitHub Releases, and Homebrew tap setup.

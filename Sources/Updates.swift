@@ -336,7 +336,7 @@ struct MachineUpdatesView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 VMMHeroStatusCard(
                     tone: statusTone,
                     title: statusTitle,
@@ -378,8 +378,7 @@ struct MachineUpdatesView: View {
             .animation(.spring(response: 0.34, dampingFraction: 0.86), value: isBusy)
             .animation(.spring(response: 0.34, dampingFraction: 0.86), value: store.updatedPackages?.count ?? 0)
             .animation(.spring(response: 0.28, dampingFraction: 0.86), value: logVisible)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(14)
         }
         .vmmSoftScrollEdge()
         .frame(maxWidth: .infinity, maxHeight: .infinity)

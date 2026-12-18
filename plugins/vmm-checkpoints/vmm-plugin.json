@@ -1,0 +1,9 @@
+{
+  "id": "vmm-checkpoints",
+  "name": "Checkpoints",
+  "version": "0.1.0",
+  "description": "Instant APFS disk checkpoints and rollback via MCP",
+  "binary": "vmm-checkpoints",
+  "mcp": true,
+  "events": []
+}

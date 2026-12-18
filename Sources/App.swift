@@ -25,10 +25,19 @@ struct VirtualMachinesApp: App {
     @StateObject private var quickStart = QuickStartModel()
     @StateObject private var library = LibraryModel()
 
-    /// The machine active in the browser window, for Machine menu commands.
+    /// The machine active in the key workspace window, for Machine menu commands.
     private var selectedGuest: (disk: String, session: GuestSession)? {
         guard let disk = library.selected else { return nil }
         return (disk, library.session(for: disk))
+    }
+
+    private var selectedMachine: Machine? {
+        guard let disk = library.selected else { return nil }
+        return library.machines.first(where: { $0.disk == disk })
+    }
+
+    private var selectedMachineKey: String? {
+        selectedMachine?.key
     }
 
     var body: some Scene {
@@ -40,33 +49,26 @@ struct VirtualMachinesApp: App {
         .windowResizability(.automatic)
         .defaultSize(
             width: (library.snapshotReady || !library.machines.isEmpty) ? WindowMetrics.library.width : WindowMetrics.splashWidth,
-            height: (library.snapshotReady || !library.machines.isEmpty) ? WindowMetrics.library.height : 260
+            height: (library.snapshotReady || !library.machines.isEmpty) ? WindowMetrics.library.height : 280
         )
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("New Virtual Machine…") { library.cloneNew() }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
+                    .disabled(!library.snapshotReady || library.cloning || library.naming || library.renaming || library.deleting)
+
                 Button("New Window") {
                     openWindow(id: "browser", value: "")
                 }
                 .keyboardShortcut("n")
                 .disabled(!library.snapshotReady && library.machines.isEmpty)
 
-                Button("New Tab") {
-                    NotificationCenter.default.post(name: .vmmNewTab, object: nil)
-                }
-                .keyboardShortcut("t")
-                .disabled(!library.snapshotReady && library.machines.isEmpty)
-
-                Button("New Virtual Machine") { library.cloneNew() }
-                    .keyboardShortcut("n", modifiers: [.command, .shift])
-                    .disabled(!library.snapshotReady || library.cloning || library.naming || library.renaming || library.deleting)
-
                 Divider()
 
-                Button("Close Tab") {
-                    NotificationCenter.default.post(name: .vmmCloseTab, object: nil)
+                Button("Close Window") {
+                    NSApp.keyWindow?.performClose(nil)
                 }
                 .keyboardShortcut("w")
-                .disabled(!library.snapshotReady && library.machines.isEmpty)
 
                 Divider()
 
@@ -79,11 +81,13 @@ struct VirtualMachinesApp: App {
                 Button("Start") {
                     if let guest = selectedGuest { guest.session.bootDisk(guest.disk, pointer: true) }
                 }
-                    .keyboardShortcut("r")
-                    .disabled(library.selected == nil)
+                .keyboardShortcut("r")
+                .disabled(library.selected == nil)
+
                 Button("Pause") { selectedGuest?.session.pauseGuest() }
                     .keyboardShortcut("p", modifiers: [.command, .option])
                     .disabled(library.selected == nil)
+
                 Button("Stop…") {
                     if let disk = library.selected {
                         NotificationCenter.default.post(name: .vmmRequestStop, object: disk)
@@ -91,13 +95,28 @@ struct VirtualMachinesApp: App {
                 }
                 .keyboardShortcut(".", modifiers: [.command, .option])
                 .disabled(library.selected == nil)
+
                 Divider()
+
+                Button("Open in New Window") {
+                    if let key = selectedMachineKey, let disk = library.selected {
+                        library.session(for: disk).releaseScreen()
+                        openWindow(id: "browser", value: key)
+                    }
+                }
+                .disabled(selectedMachineKey == nil)
+
                 Button("Rename…") { if let disk = library.selected { library.askRename(disk) } }
                     .disabled(library.selected == nil)
+
+                Divider()
+
                 Button("Delete…") { if let disk = library.selected { library.askDelete(disk) } }
                     .keyboardShortcut(.delete, modifiers: .command)
                     .disabled(library.selected == nil)
+
                 Divider()
+
                 Button("Open in Terminal.app") {
                     if let guest = selectedGuest {
                         GuestSSH.openTerminal(beside: URL(fileURLWithPath: guest.disk), ip: guest.session.ip)
@@ -106,53 +125,34 @@ struct VirtualMachinesApp: App {
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(library.selected == nil)
             }
-            CommandGroup(after: .sidebar) {
+            CommandGroup(replacing: .sidebar) {
+                Button(library.sidebarShown ? "Hide Sidebar" : "Show Sidebar") {
+                    NotificationCenter.default.post(name: .vmmToggleSidebar, object: nil)
+                }
+                .keyboardShortcut("s", modifiers: [.command, .control])
+                .disabled(!library.snapshotReady && library.machines.isEmpty)
+
                 Button(library.inspectorShown ? "Hide Inspector" : "Show Inspector") {
                     NotificationCenter.default.post(name: .vmmToggleInspector, object: nil)
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
                 .disabled(library.selected == nil)
+
+                Button("Find Virtual Machine…") {
+                    NotificationCenter.default.post(name: .vmmFocusSearch, object: nil)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .disabled(!library.snapshotReady && library.machines.isEmpty)
+
                 Divider()
-                ForEach(MachineSideTool.allCases) { tool in
+
+                ForEach(MachineSideTool.menuOrder) { tool in
                     Button(tool.title) {
                         NotificationCenter.default.post(name: .vmmSelectInspectorTool, object: tool.rawValue)
                     }
                     .keyboardShortcut(KeyEquivalent(tool.shortcutDigit), modifiers: [.command, .option])
-                    .disabled(
-                        library.selected == nil
-                            || (tool == .memory && !VMMPluginsBridge.isMemoryInstalledGlobally())
-                    )
+                    .disabled(library.selected == nil || !VMMPluginsBridge.isToolInstalledGlobally(tool))
                 }
-                Divider()
-            }
-            CommandGroup(before: .windowList) {
-                Button("Show Next Tab") {
-                    NotificationCenter.default.post(name: .vmmSelectNextTab, object: nil)
-                }
-                .keyboardShortcut(.tab, modifiers: .control)
-                .disabled(!library.snapshotReady && library.machines.isEmpty)
-
-                Button("Show Previous Tab") {
-                    NotificationCenter.default.post(name: .vmmSelectPreviousTab, object: nil)
-                }
-                .keyboardShortcut(.tab, modifiers: [.control, .shift])
-                .disabled(!library.snapshotReady && library.machines.isEmpty)
-
-                Divider()
-
-                ForEach(1...8, id: \.self) { number in
-                    Button("Tab \(number)") {
-                        NotificationCenter.default.post(name: .vmmSelectTabIndex, object: number - 1)
-                    }
-                    .keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: .command)
-                    .disabled(!library.snapshotReady && library.machines.isEmpty)
-                }
-                Button("Last Tab") {
-                    NotificationCenter.default.post(name: .vmmSelectTabIndex, object: -1)
-                }
-                .keyboardShortcut("9", modifiers: .command)
-                .disabled(!library.snapshotReady && library.machines.isEmpty)
-
                 Divider()
             }
         }

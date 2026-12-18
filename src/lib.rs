@@ -6,6 +6,8 @@ pub mod apt;
 pub mod authorized_keys;
 pub mod backup;
 pub mod backup_schema;
+pub mod backup_yaml;
+pub mod checkpoint;
 pub mod console;
 pub mod control;
 pub mod disk;
@@ -13,15 +15,18 @@ pub mod ffi;
 pub mod gui;
 pub mod hardware;
 pub mod mcp;
+pub mod memory;
 pub mod offline_fs;
 pub mod pause;
 pub mod plugin;
+pub mod ports;
 pub mod preseed;
 pub mod remote;
 pub mod seed;
 pub mod share;
 pub mod shell;
 pub mod snapshot;
+pub mod sqlite;
 pub mod ssh;
 pub mod ui;
 pub mod verify;
@@ -201,6 +206,8 @@ pub struct Event<'a> {
     pub installed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "deleteProtected")]
+    pub delete_protected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "machineID")]
@@ -213,6 +220,12 @@ pub struct Event<'a> {
     pub machines: Option<Vec<snapshot::MachineEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shares: Option<Vec<share::SharedFolder>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<ports::PortForwardRule>>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "tunnelArgv")]
+    pub tunnel_argv: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoints: Option<Vec<checkpoint::CheckpointEntry>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "authorizedKeys")]
     pub authorized_keys: Option<authorized_keys::AuthorizedKeysState>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "backupCount")]
@@ -793,6 +806,10 @@ pub enum Action {
     Unpause {
         disk: PathBuf,
     },
+    DeleteProtection {
+        disk: PathBuf,
+        protected: Option<bool>,
+    },
     Hardware {
         disk: PathBuf,
         cpu: Option<u32>,
@@ -805,6 +822,23 @@ pub enum Action {
     Shares {
         disk: PathBuf,
         shares: Option<Vec<share::SharedFolder>>,
+        apply_live: bool,
+        ip: Option<String>,
+    },
+    Ports {
+        disk: PathBuf,
+        ports: Option<Vec<ports::PortForwardRule>>,
+        active_only: bool,
+        tunnel_ip: Option<String>,
+        host_port: Option<u16>,
+        guest_port: Option<u16>,
+    },
+    Checkpoints {
+        disk: PathBuf,
+        op: String,
+        id: Option<String>,
+        name: Option<String>,
+        via_control: bool,
     },
     AuthorizedKeys {
         disk: PathBuf,
@@ -1000,6 +1034,17 @@ pub fn exec_action(action: Action) -> (i32, String) {
             }
             Err(err) => err_json(err),
         },
+        Action::DeleteProtection { disk, protected } => {
+            if let Some(p) = protected {
+                if let Err(err) = snapshot::set_delete_protected(&disk, p) {
+                    return err_json(err);
+                }
+            }
+            let mut event = ev("delete-protection", None, Some("done"));
+            event.disk = Some(disk.display().to_string());
+            event.delete_protected = Some(snapshot::is_delete_protected(&disk));
+            ok_json(event)
+        }
         Action::Hardware {
             disk,
             cpu,
@@ -1038,16 +1083,133 @@ pub fn exec_action(action: Action) -> (i32, String) {
                 Err(err) => err_json(err),
             }
         }
-        Action::Shares { disk, shares } => {
+        Action::Shares {
+            disk,
+            shares,
+            apply_live,
+            ip,
+        } => {
             let result = match shares {
                 None => Ok(share::load(&disk)),
                 Some(items) => share::save(&disk, &items),
             };
             match result {
                 Ok(saved) => {
+                    if apply_live {
+                        if let Err(err) = share::sync_live_guest_mounts(&disk, ip.as_deref()) {
+                            return err_json(err);
+                        }
+                    }
                     let mut event = ev("shares", None, Some("done"));
                     event.disk = Some(disk.display().to_string());
                     event.shares = Some(saved);
+                    ok_json(event)
+                }
+                Err(err) => err_json(err),
+            }
+        }
+        Action::Ports {
+            disk,
+            ports: items,
+            active_only,
+            tunnel_ip,
+            host_port,
+            guest_port,
+        } => {
+            if let (Some(ip), Some(hp), Some(gp)) = (tunnel_ip.as_deref(), host_port, guest_port) {
+                match ports::ssh_tunnel_argv(&disk, ip, hp, gp) {
+                    Ok(argv) => {
+                        let mut event = ev("ports", None, Some("done"));
+                        event.disk = Some(disk.display().to_string());
+                        event.tunnel_argv = Some(argv);
+                        return ok_json(event);
+                    }
+                    Err(err) => return err_json(err),
+                }
+            }
+            let result = match items {
+                None => Ok(if active_only {
+                    ports::active_for_session(&disk)
+                } else {
+                    ports::load(&disk)
+                }),
+                Some(rules) => ports::save(&disk, &rules),
+            };
+            match result {
+                Ok(saved) => {
+                    let mut event = ev("ports", None, Some("done"));
+                    event.disk = Some(disk.display().to_string());
+                    event.ports = Some(saved);
+                    ok_json(event)
+                }
+                Err(err) => err_json(err),
+            }
+        }
+        Action::Checkpoints {
+            disk,
+            op,
+            id,
+            name,
+            via_control,
+        } => {
+            if via_control && matches!(op.as_str(), "create" | "restore") {
+                if let Some(support) = ssh::support_dir_for_disk(&disk) {
+                    let vm_ref = snapshot::machine_key_for_disk(&disk)
+                        .unwrap_or_else(|| disk.display().to_string());
+                    if let Some(res) = control::try_send_control(
+                        &support,
+                        serde_json::json!({
+                            "op": "checkpoint",
+                            "vm": vm_ref,
+                            "action": op,
+                            "id": id,
+                            "name": name,
+                        }),
+                        std::time::Duration::from_secs(60),
+                    ) {
+                        match res {
+                            Ok(reply) => {
+                                if reply.get("ok").and_then(serde_json::Value::as_bool)
+                                    != Some(true)
+                                {
+                                    let msg = reply
+                                        .get("error")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("Checkpoint operation failed.");
+                                    return err_json(anyhow!("{msg}"));
+                                }
+                                let mut event = ev("checkpoints", None, Some("done"));
+                                event.disk = Some(disk.display().to_string());
+                                event.checkpoints = Some(checkpoint::list(&disk));
+                                return ok_json(event);
+                            }
+                            Err(err) => return err_json(err),
+                        }
+                    }
+                }
+            }
+            let outcome = match op.as_str() {
+                "list" | "" => Ok(checkpoint::list(&disk)),
+                "create" => checkpoint::create(&disk, name.as_deref()).map(|_| checkpoint::list(&disk)),
+                "restore" => {
+                    let Some(cp_id) = id.as_deref() else {
+                        return err_json(anyhow!("checkpoint id is required for restore"));
+                    };
+                    checkpoint::restore(&disk, cp_id).map(|_| checkpoint::list(&disk))
+                }
+                "delete" => {
+                    let Some(cp_id) = id.as_deref() else {
+                        return err_json(anyhow!("checkpoint id is required for delete"));
+                    };
+                    checkpoint::delete(&disk, cp_id).map(|()| checkpoint::list(&disk))
+                }
+                other => Err(anyhow!("unknown checkpoints op '{other}'")),
+            };
+            match outcome {
+                Ok(items) => {
+                    let mut event = ev("checkpoints", None, Some("done"));
+                    event.disk = Some(disk.display().to_string());
+                    event.checkpoints = Some(items);
                     ok_json(event)
                 }
                 Err(err) => err_json(err),
@@ -1104,6 +1266,7 @@ pub fn exec_action(action: Action) -> (i32, String) {
                 event.logged_in = Some(ssh::logged_in_beside(&disk).unwrap_or(false));
                 event.installed = Some(disk::is_installed(&disk));
                 event.paused = Some(paused);
+                event.delete_protected = Some(snapshot::is_delete_protected(&disk));
                 event.preview = pause::preview_path(&disk);
                 event.machine_id = Some(snapshot::has_machine_id(&disk));
                 let loaded_shares = share::load(&disk);

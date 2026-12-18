@@ -1,0 +1,16 @@
+{
+  "virtual-machine-manager-safety": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|.*virtual_machine_control|.*virtual_machine_checkpoint|.*virtual_machine_exec",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./bin/virtual-machine-worker antigravity-hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

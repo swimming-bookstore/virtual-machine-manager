@@ -15,10 +15,6 @@ crate-type = ["rlib", "staticlib"]
 name = "virtual-machine-worker"
 path = "src/main.rs"
 
-[[bin]]
-name = "vmm-memory"
-path = "plugins/vmm-memory/src/main.rs"
-
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

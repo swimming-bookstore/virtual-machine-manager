@@ -8,7 +8,7 @@ cask "virtual-machine-manager" do
   url "https://github.com/swimming-bookstore/virtual-machine-manager/releases/download/v#{version}/Virtual-Machine-Manager-#{version}-#{arch}.dmg"
   name "Virtual Machine Manager"
   desc "Instant Debian 13 desktop VMs on Virtualization.framework with MCP control"
-  homepage "https://github.com/swimming-bookstore/virtual-machine-manager"
+  homepage "https://vmm.whs.hk"
 
   depends_on macos: ">= :sonoma"
 

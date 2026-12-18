@@ -1,0 +1,21 @@
+#!/bin/sh
+# Locate and exec `virtual-machine-worker` from the installed app bundle or source checkout.
+set -eu
+SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SELF_DIR/../../../.." 2>/dev/null && pwd || true)"
+
+for candidate in \
+  "$SELF_DIR/../../../../MacOS/virtual-machine-worker" \
+  "/Applications/virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker" \
+  "$HOME/Applications/virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker" \
+  "${REPO_ROOT:+$REPO_ROOT/virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker}" \
+  "${REPO_ROOT:+$REPO_ROOT/target/release/virtual-machine-worker}" \
+  "${REPO_ROOT:+$REPO_ROOT/target/debug/virtual-machine-worker}"
+do
+  if [ -n "$candidate" ] && [ -x "$candidate" ] && [ "$candidate" != "$0" ]; then
+    exec "$candidate" "$@"
+  fi
+done
+
+echo "virtual-machine-worker binary not found. Install Virtual Machine Manager in /Applications or run ./build-macos.sh." >&2
+exit 1

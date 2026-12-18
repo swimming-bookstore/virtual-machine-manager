@@ -3,10 +3,10 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
-// Renders ONE unified, vibrant macOS-keynote colorful hero banner (`docs/assets/hero.png` @ 2x Retina 2560x1280)
-// and matching 1280x640 GitHub Social Preview (`docs/assets/social-preview.png`) that look great on both
-// GitHub Dark and Light pages — featuring larger, high-legibility 2x2 frosted-glass feature tiles for
-// Native macOS, Rust, Debian 13, and MCP alongside the real `My Debian Anki` app window.
+// Renders ONE unified, vibrant macOS-keynote hero banner (`docs/assets/hero.png` @ 2x Retina 2560x1280)
+// and matching 1280x640 GitHub Social Preview (`docs/assets/social-preview.png` < 1 MB) showcasing the
+// 3-pane native macOS Dark Mode workspace (`site/static/assets/gallery/02-ssh-terminal-dark.png`) with
+// live Running & Paused VM sidebar previews, Debian 13 XFCE + Chromium MCP docs, and built-in Rust SSH terminal.
 
 struct ColorfulHeroView: View {
     let appIcon: NSImage
@@ -14,200 +14,176 @@ struct ColorfulHeroView: View {
 
     var body: some View {
         ZStack {
-            // 1. Rich Vibrant macOS-Inspired Colorful Mesh Gradient Backdrop
+            // 1. Rich Vibrant macOS-Inspired Mesh Gradient Backdrop
             LinearGradient(
                 colors: [
-                    Color(red: 0.11, green: 0.15, blue: 0.36), // deep sapphire indigo
-                    Color(red: 0.19, green: 0.14, blue: 0.38), // rich twilight violet
-                    Color(red: 0.08, green: 0.22, blue: 0.42)  // ocean cobalt
+                    Color(red: 0.08, green: 0.11, blue: 0.28),
+                    Color(red: 0.14, green: 0.10, blue: 0.32),
+                    Color(red: 0.06, green: 0.18, blue: 0.36)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
 
-            // Warm coral-crimson glow bottom-left (echoes Debian & AppIcon crimson brushstroke)
             RadialGradient(
                 colors: [
-                    Color(red: 0.90, green: 0.18, blue: 0.38).opacity(0.72),
-                    Color(red: 0.78, green: 0.15, blue: 0.45).opacity(0.28),
+                    Color(red: 0.88, green: 0.18, blue: 0.40).opacity(0.62),
+                    Color(red: 0.72, green: 0.14, blue: 0.44).opacity(0.24),
                     .clear
                 ],
-                center: UnitPoint(x: 0.08, y: 0.92),
+                center: UnitPoint(x: 0.07, y: 0.94),
                 startRadius: 20,
-                endRadius: 560
+                endRadius: 520
             )
 
-            // Vibrant royal blue glow top-left
             RadialGradient(
                 colors: [
-                    Color(red: 0.18, green: 0.46, blue: 0.98).opacity(0.68),
-                    Color(red: 0.25, green: 0.36, blue: 0.92).opacity(0.25),
+                    Color(red: 0.18, green: 0.46, blue: 0.98).opacity(0.60),
+                    Color(red: 0.25, green: 0.36, blue: 0.92).opacity(0.22),
                     .clear
                 ],
                 center: UnitPoint(x: 0.14, y: 0.08),
                 startRadius: 15,
-                endRadius: 520
+                endRadius: 480
             )
 
-            // Luminous violet-magenta highlight upper-center
             RadialGradient(
                 colors: [
-                    Color(red: 0.56, green: 0.26, blue: 0.96).opacity(0.52),
+                    Color(red: 0.54, green: 0.26, blue: 0.96).opacity(0.46),
                     .clear
                 ],
-                center: UnitPoint(x: 0.48, y: 0.15),
+                center: UnitPoint(x: 0.52, y: 0.12),
                 startRadius: 10,
-                endRadius: 460
+                endRadius: 430
             )
 
-            // Electric cyan-sky highlight right / behind floating macOS window
             RadialGradient(
                 colors: [
-                    Color(red: 0.08, green: 0.68, blue: 0.96).opacity(0.65),
-                    Color(red: 0.12, green: 0.48, blue: 0.94).opacity(0.26),
+                    Color(red: 0.08, green: 0.68, blue: 0.96).opacity(0.56),
+                    Color(red: 0.12, green: 0.48, blue: 0.94).opacity(0.22),
                     .clear
                 ],
-                center: UnitPoint(x: 0.88, y: 0.78),
+                center: UnitPoint(x: 0.90, y: 0.84),
                 startRadius: 20,
-                endRadius: 540
+                endRadius: 500
             )
 
-            // Warm sunset amber-rose accent top-right edge
-            RadialGradient(
-                colors: [
-                    Color(red: 0.96, green: 0.42, blue: 0.36).opacity(0.36),
-                    .clear
-                ],
-                center: UnitPoint(x: 0.92, y: 0.10),
-                startRadius: 10,
-                endRadius: 380
-            )
+            VStack(spacing: 18) {
+                // ================= TOP HEADER BAND =================
+                HStack(alignment: .center, spacing: 24) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 11) {
+                            Image(nsImage: appIcon)
+                                .resizable()
+                                .interpolation(.high)
+                                .frame(width: 44, height: 44)
+                                .shadow(color: .black.opacity(0.32), radius: 8, x: 0, y: 4)
 
-            HStack(alignment: .center, spacing: 34) {
-                // ================= LEFT HAND SIDE =================
-                VStack(alignment: .leading, spacing: 0) {
-                    // Brand Lockup Row
-                    HStack(spacing: 14) {
-                        Image(nsImage: appIcon)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: 82, height: 82)
-                            .padding(.leading, -8)
-                            .padding(.vertical, -8)
-                            .padding(.trailing, -6)
-                            .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 5)
+                            Text("Virtual Machine Manager")
+                                .font(.system(size: 20, weight: .bold))
+                                .tracking(-0.35)
+                                .foregroundStyle(.white.opacity(0.95))
 
-                        Text("Virtual Machine Manager")
-                            .font(.system(size: 26, weight: .bold))
-                            .tracking(-0.45)
-                            .foregroundStyle(.white.opacity(0.96))
+                            Text("macOS 14+ · SwiftUI + Rust")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Color(red: 0.64, green: 0.88, blue: 1.0))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(Color.white.opacity(0.11))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                                )
+                        }
+
+                        HStack(spacing: 10) {
+                            Text("Give AI agents a real Linux desktop.")
+                                .font(.system(size: 38, weight: .bold))
+                                .tracking(-1.2)
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .shadow(color: .black.opacity(0.24), radius: 10, x: 0, y: 3)
+                        }
+
+                        Text("Clone OpenPGP-verified Debian 13 VMs in ~10ms — built-in MCP server, AT-SPI2 GUI & Rust SSH.")
+                            .font(.system(size: 14.5, weight: .medium))
+                            .tracking(-0.15)
+                            .foregroundStyle(.white.opacity(0.86))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
-                    .padding(.bottom, 22)
 
-                    // Bold Two-Line Headline (AI Agent Sandbox & Computer-Use Hook)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Give AI agents")
-                            .font(.system(size: 56, weight: .bold))
-                            .tracking(-1.7)
-                            .foregroundStyle(.white)
-                            .shadow(color: .black.opacity(0.20), radius: 10, x: 0, y: 3)
+                    Spacer(minLength: 12)
 
-                        Text("a real desktop.")
-                            .font(.system(size: 56, weight: .bold))
-                            .tracking(-1.7)
-                            .foregroundStyle(.white.opacity(0.84))
-                            .shadow(color: .black.opacity(0.16), radius: 10, x: 0, y: 3)
-                    }
-                    .padding(.bottom, 16)
-
-                    // Crisp Use-Case Subtitle (Geometric scale step: 56 -> 26 -> 22.5 -> 19 -> 16.5)
-                    Text("Spin up isolated Debian Linux VMs on macOS\nvia MCP — let agents install apps, run code,\nand control any GUI.")
-                        .font(.system(size: 22.5, weight: .medium))
-                        .tracking(-0.3)
-                        .foregroundStyle(.white.opacity(0.90))
-                        .lineSpacing(4.5)
-                        .fixedSize(horizontal: true, vertical: true)
-                        .padding(.bottom, 22)
-
-                    // Larger, High-Impact 2x2 Single-Line Frosted Glass Pills
-                    VStack(alignment: .leading, spacing: 12) {
-                        HStack(spacing: 12) {
-                            featureTile(
-                                icon: "lock.desktopcomputer",
-                                iconTint: Color(red: 0.42, green: 0.94, blue: 0.66),
-                                title: "Agent Sandbox"
+                    // Right-hand 2x2 proof pills
+                    VStack(alignment: .trailing, spacing: 9) {
+                        HStack(spacing: 9) {
+                            featurePill(
+                                icon: "bolt.fill",
+                                tint: Color(red: 0.42, green: 0.94, blue: 0.66),
+                                title: "~10ms APFS Fork"
                             )
-                            featureTile(
+                            featurePill(
                                 icon: "server.rack",
-                                iconTint: Color(red: 0.52, green: 0.86, blue: 1.0),
-                                title: "MCP Server"
+                                tint: Color(red: 0.52, green: 0.86, blue: 1.0),
+                                title: "13 MCP Tools"
                             )
                         }
-                        HStack(spacing: 12) {
-                            featureTile(
+                        HStack(spacing: 9) {
+                            featurePill(
                                 icon: "macwindow.and.cursorarrow",
-                                iconTint: Color(red: 1.0, green: 0.70, blue: 0.44),
-                                title: "Computer Use"
+                                tint: Color(red: 1.0, green: 0.72, blue: 0.44),
+                                title: "AT-SPI2 GUI"
                             )
-                            featureTile(
-                                icon: "externaldrive.badge.timemachine",
-                                iconTint: Color(red: 1.0, green: 0.58, blue: 0.76),
-                                title: "Fork & Backup"
+                            featurePill(
+                                icon: "lock.shield.fill",
+                                tint: Color(red: 1.0, green: 0.58, blue: 0.76),
+                                title: "Encrypted Borg"
                             )
                         }
                     }
                 }
-                .frame(width: 506, alignment: .leading)
-                .padding(.leading, 43)
+                .frame(width: 1055)
+                .padding(.top, 24)
 
-                // ================= RIGHT HAND SIDE (REAL LIVE APP WINDOW + LIVE MCP AGENT ACTION) =================
+                // ================= 3-PANE WIDESCREEN NATIVE MACOS WORKSPACE =================
                 let winAspect = windowShot.size.width / max(1, windowShot.size.height)
-                let targetH: CGFloat = 425
-                let targetW: CGFloat = targetH * winAspect
-                // Exact normalized bounds of the "Good" button in docs/assets/app-window-anki.png (2048x1332)
-                let goodCenterX: CGFloat = (1100.0 / 2048.0) * targetW
-                let goodCenterY: CGFloat = (1286.5 / 1332.0) * targetH
-                let goodW: CGFloat = (120.0 / 2048.0) * targetW + 6
-                let goodH: CGFloat = (49.0 / 1332.0) * targetH + 5
+                let targetH: CGFloat = 446
+                let targetW: CGFloat = min(1192, targetH * winAspect)
 
-                VStack(alignment: .center, spacing: 22) {
+                // Normalized bounds around "Forwarded :1111 -> Mac" badge inside Chromium in 02-ssh-terminal-dark.png (3080x1302)
+                let badgeCenterX: CGFloat = (1606.0 / 3080.0) * targetW
+                let badgeCenterY: CGFloat = (762.0 / 1302.0) * targetH
+
+                ZStack(alignment: .bottom) {
                     ZStack(alignment: .topLeading) {
                         Image(nsImage: windowShot)
                             .resizable()
                             .interpolation(.high)
                             .frame(width: targetW, height: targetH)
-                            .clipShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
-                            .shadow(color: .black.opacity(0.45), radius: 32, x: 0, y: 18)
-                            .shadow(color: .black.opacity(0.22), radius: 6, x: 0, y: 3)
+                            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 1.1)
+                            )
+                            .shadow(color: .black.opacity(0.52), radius: 28, x: 0, y: 14)
 
-                        // AT-SPI2 Semantic Target Highlight around Anki's "Good" button
-                        ZStack {
-                            Capsule(style: .continuous)
-                                .stroke(Color(red: 0.48, green: 0.32, blue: 0.98).opacity(0.38), lineWidth: 6)
-                                .frame(width: goodW + 6, height: goodH + 6)
-
-                            Capsule(style: .continuous)
-                                .fill(Color(red: 0.48, green: 0.32, blue: 0.98).opacity(0.14))
-                                .frame(width: goodW, height: goodH)
-
-                            Capsule(style: .continuous)
-                                .strokeBorder(Color(red: 0.45, green: 0.28, blue: 0.96), lineWidth: 2.4)
-                                .frame(width: goodW, height: goodH)
-                        }
-                        .position(x: goodCenterX, y: goodCenterY)
-
-                        // Larger Multiplayer-style AI Agent Cursor + Badge pinned by exact pointer tip
+                        // AI Agent multiplayer cursor + badge inside the live Debian Chromium window
                         HStack(alignment: .top, spacing: 4) {
                             AgentPointerCursor()
-                                .frame(width: 24, height: 28)
-                                .shadow(color: .black.opacity(0.40), radius: 4, x: 0, y: 2)
+                                .frame(width: 22, height: 26)
+                                .shadow(color: .black.opacity(0.45), radius: 4, x: 0, y: 2)
 
                             Text("AI Agent")
-                                .font(.system(size: 14.5, weight: .bold))
-                                .tracking(-0.15)
+                                .font(.system(size: 13.5, weight: .bold))
+                                .tracking(-0.1)
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4.5)
                                 .background(
                                     Capsule(style: .continuous)
                                         .fill(
@@ -223,145 +199,120 @@ struct ColorfulHeroView: View {
                                 )
                                 .overlay(
                                     Capsule(style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.48), lineWidth: 1.1)
+                                        .strokeBorder(Color.white.opacity(0.48), lineWidth: 1)
                                 )
-                                .shadow(color: .black.opacity(0.34), radius: 7, x: 0, y: 3)
+                                .shadow(color: .black.opacity(0.36), radius: 6, x: 0, y: 3)
                                 .offset(y: 7)
                         }
-                        .offset(x: goodCenterX + 14, y: goodCenterY + 1)
+                        .offset(x: badgeCenterX, y: badgeCenterY)
                     }
                     .frame(width: targetW, height: targetH)
 
-                    // Sleek Live MCP Tool Call Pill
+                    // Floating Live MCP Call Bar anchored cleanly at bottom center
                     mcpCallBar
+                        .offset(y: -12)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Spacer(minLength: 0)
             }
         }
         .frame(width: 1280, height: 640)
         .clipped()
     }
 
-    private func featureTile(icon: String, iconTint: Color, title: String) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                    .fill(Color.black.opacity(0.20))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                            .fill(iconTint.opacity(0.20))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 11.5, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(
-                                    colors: [iconTint.opacity(0.55), iconTint.opacity(0.18)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 1
-                            )
-                    )
-                    .frame(width: 44, height: 44)
-
-                Image(systemName: icon)
-                    .symbolRenderingMode(.monochrome)
-                    .font(.system(size: 20.5, weight: .semibold))
-                    .foregroundStyle(iconTint)
-            }
+    private func featurePill(icon: String, tint: Color, title: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .symbolRenderingMode(.monochrome)
+                .font(.system(size: 13.5, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(tint.opacity(0.18))
+                )
 
             Text(title)
-                .font(.system(size: 19, weight: .bold))
-                .tracking(-0.25)
+                .font(.system(size: 13.5, weight: .bold))
+                .tracking(-0.2)
                 .foregroundStyle(.white)
                 .lineLimit(1)
 
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 11)
-        .frame(width: 247)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 7)
+        .frame(width: 192)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.black.opacity(0.24))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.black.opacity(0.28))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.white.opacity(0.10))
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(Color.white.opacity(0.08))
                 )
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.38), Color.white.opacity(0.12)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1
-                )
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
         )
-        .shadow(color: .black.opacity(0.18), radius: 10, x: 0, y: 5)
     }
 
     private var mcpCallBar: some View {
-        HStack(spacing: 12) {
-            // Live MCP Badge
-            HStack(spacing: 7) {
+        HStack(spacing: 11) {
+            HStack(spacing: 6) {
                 Circle()
                     .fill(Color(red: 0.30, green: 0.92, blue: 0.60))
-                    .frame(width: 9, height: 9)
+                    .frame(width: 8, height: 8)
                     .shadow(color: Color(red: 0.30, green: 0.92, blue: 0.60).opacity(0.85), radius: 4)
                 Text("MCP")
-                    .font(.system(size: 14.5, weight: .heavy))
+                    .font(.system(size: 13, weight: .heavy))
                     .tracking(0.4)
                     .foregroundStyle(.white)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
             .background(
                 Capsule(style: .continuous)
                     .fill(Color(red: 0.46, green: 0.30, blue: 0.95))
             )
 
-            // Real Monospaced MCP Tool Call
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Text("virtual_machine_gui")
                     .foregroundStyle(Color(red: 0.50, green: 0.88, blue: 1.0))
 
                 HStack(spacing: 0) {
-                    Text("click_element(")
+                    Text("snapshot(")
                         .foregroundStyle(.white.opacity(0.95))
-                    Text("\"Good\"")
+                    Text("\"research-sandbox\"")
                         .foregroundStyle(Color(red: 0.52, green: 0.95, blue: 0.70))
                     Text(")")
                         .foregroundStyle(.white.opacity(0.95))
                 }
             }
-            .font(.system(size: 16.5, weight: .semibold, design: .monospaced))
+            .font(.system(size: 14.5, weight: .semibold, design: .monospaced))
 
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 18, weight: .bold))
+                .font(.system(size: 16, weight: .bold))
                 .foregroundStyle(Color(red: 0.34, green: 0.92, blue: 0.62))
-                .padding(.leading, 2)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8.5)
         .background(
             Capsule(style: .continuous)
-                .fill(Color(red: 0.05, green: 0.07, blue: 0.14).opacity(0.90))
+                .fill(Color(red: 0.05, green: 0.07, blue: 0.14).opacity(0.94))
         )
         .overlay(
             Capsule(style: .continuous)
                 .strokeBorder(
                     LinearGradient(
-                        colors: [Color.white.opacity(0.36), Color.white.opacity(0.14)],
+                        colors: [Color.white.opacity(0.40), Color.white.opacity(0.16)],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     ),
                     lineWidth: 1.1
                 )
         )
-        .shadow(color: .black.opacity(0.38), radius: 16, x: 0, y: 8)
+        .shadow(color: .black.opacity(0.45), radius: 14, x: 0, y: 6)
     }
 }
 
@@ -450,9 +401,10 @@ enum RenderViralHero {
 
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         let assetsDir = root.appendingPathComponent("docs/assets", isDirectory: true)
+        let shotURL = root.appendingPathComponent("site/static/assets/gallery/02-ssh-terminal-dark.png")
         guard let icon = NSImage(contentsOf: root.appendingPathComponent("Resources/AppIcon.png")),
-              let winShot = NSImage(contentsOf: assetsDir.appendingPathComponent("app-window-anki.png")) else {
-            throw NSError(domain: "ViralHero", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing AppIcon.png or docs/assets/app-window-anki.png"])
+              let winShot = NSImage(contentsOf: shotURL) else {
+            throw NSError(domain: "ViralHero", code: 3, userInfo: [NSLocalizedDescriptionKey: "Missing AppIcon.png or 02-ssh-terminal-dark.png"])
         }
 
         // Single unified 2x Retina Hero Banner for README.md (looks great on both Dark and Light GitHub themes)

@@ -1,0 +1,50 @@
+name: Deploy Website (vmm.whs.hk)
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - "site/**"
+      - "docs/assets/**"
+      - "Resources/AppIcon.png"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      ZOLA_VERSION: "v0.23.6"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zola (${{ env.ZOLA_VERSION }})
+        run: |
+          curl -fL "https://github.com/getzola/zola/releases/download/${ZOLA_VERSION}/zola-${ZOLA_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin zola
+          zola --version
+
+      - name: Check and build Zola site (dereference asset symlinks)
+        run: |
+          cp -RL site _zola_src
+          zola --root _zola_src check --skip-external-links
+          zola --root _zola_src build --output-dir _site
+          ls -la _site _site/docs _site/assets
+
+      - name: Deploy to Cloudflare Pages
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy _site --project-name=${{ vars.CLOUDFLARE_PAGES_PROJECT || 'virtual-machine-manager' }} --branch=${{ github.ref_name }}

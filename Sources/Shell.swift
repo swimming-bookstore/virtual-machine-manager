@@ -1237,6 +1237,7 @@ struct MachineShellPane: View {
     var sshReady: Bool = false
     var active: Bool = true
     @ObservedObject var slot: ShellSlot
+    var onStartMachine: (() -> Void)? = nil
 
     private var shell: ShellSession { slot.session }
     private var activeIP: String? { GuestSSH.activeIP(running: running, paused: paused, primary: ip, fallback: shell.ip) }
@@ -1255,7 +1256,9 @@ struct MachineShellPane: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
 
-            if (running || transitioning) && !shell.connected && !shell.exitedRemotely && shell.terminal.plainText().isEmpty {
+            if !running && !transitioning {
+                stoppedOrPausedOverlay
+            } else if (running || transitioning) && !shell.connected && !shell.exitedRemotely && shell.terminal.plainText().isEmpty {
                 connectingOverlay
             } else if running, let err = shell.error, !shell.connected {
                 errorBanner(err)
@@ -1297,6 +1300,24 @@ struct MachineShellPane: View {
             if paused { shell.notePausedIfNeeded() } else { shell.noteStoppedIfNeeded() }
         }
         shell.syncMachineAddress(disk: targetDisk, ip: ip, sshReady: sshReady, autoConnect: active && running)
+    }
+
+    private var stoppedOrPausedOverlay: some View {
+        ZStack {
+            Color(nsColor: TerminalPalette.background)
+            VStack(spacing: 10) {
+                Text(paused ? "Virtual machine paused" : "Virtual machine stopped")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.white.opacity(0.58))
+                if let onStartMachine {
+                    Button(paused ? "Resume" : "Start", action: onStartMachine)
+                        .controlSize(.small)
+                        .vmmGlassProminentButtonStyle()
+                        .environment(\.colorScheme, .dark)
+                }
+            }
+            .padding(20)
+        }
     }
 
     private var connectingOverlay: some View {

@@ -1,0 +1,9 @@
+{
+  "id": "vmm-share",
+  "name": "Shared Folders",
+  "version": "0.1.0",
+  "description": "Live VirtioFS folder sharing via MCP",
+  "binary": "vmm-share",
+  "mcp": true,
+  "events": ["clone"]
+}

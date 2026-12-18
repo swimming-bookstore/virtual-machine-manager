@@ -222,13 +222,13 @@ users:
         "  - [ sh, -c, \"export PATH=/usr/sbin:/sbin:/usr/bin:/bin; PV=$(pvs --noheadings -o pv_name 2>/dev/null | awk 'NR==1{print $1}'); LV=$(findmnt -no SOURCE / 2>/dev/null); if [ -n \\\"$PV\\\" ] && [ -n \\\"$LV\\\" ]; then DISK=$(lsblk -dno PKNAME \\\"$PV\\\" 2>/dev/null); PART=$(cat \\\"/sys/class/block/$(basename \\\"$PV\\\")/partition\\\" 2>/dev/null); if [ -n \\\"$DISK\\\" ] && [ -n \\\"$PART\\\" ]; then growpart \\\"/dev/$DISK\\\" \\\"$PART\\\" >/dev/null 2>&1; pvresize \\\"$PV\\\" >/dev/null 2>&1; lvextend -r -l +100%FREE \\\"$LV\\\" >/dev/null 2>&1; fi; fi; true\" ]\n",
     );
     if let Some(items) = shares {
-        out.push_str("  - [ sh, -ceu, \"sed -i '/# vmm-virtiofs$/d' /etc/fstab\" ]\n");
-        for item in items {
+        out.push_str("  - [ sh, -ceu, \"sed -i '/# vmm-virtiofs$/d' /etc/fstab && : > /run/vmm-shares.mounted && mkdir -p /run/vmm-shares && (mountpoint -q /run/vmm-shares || mount -t virtiofs vmmshares /run/vmm-shares 2>/dev/null || true)\" ]\n");
+        for item in items.iter().filter(|i| i.enabled) {
             let mode = if item.read_only { "ro" } else { "rw" };
             let tag = &item.tag;
             let gp = &item.guest_path;
             out.push_str(&format!(
-                "  - [ sh, -ceu, \"mkdir -p '{gp}' && printf '%s\\\\n' '{tag} {gp} virtiofs {mode},nofail 0 0 # vmm-virtiofs' >> /etc/fstab && (mountpoint -q '{gp}' && mount -o remount,{mode} '{gp}' || mount -t virtiofs -o {mode} '{tag}' '{gp}')\" ]\n"
+                "  - [ sh, -ceu, \"mkdir -p '{gp}' && if mountpoint -q /run/vmm-shares && [ -d '/run/vmm-shares/{tag}' ]; then (mountpoint -q '{gp}' || mount --bind '/run/vmm-shares/{tag}' '{gp}') && (mount -o remount,bind,{mode} '{gp}' 2>/dev/null || true) && printf '%s\\\\n' '/run/vmm-shares/{tag} {gp} none bind,{mode},nofail 0 0 # vmm-virtiofs' >> /etc/fstab; else printf '%s\\\\n' '{tag} {gp} virtiofs {mode},nofail 0 0 # vmm-virtiofs' >> /etc/fstab && (mountpoint -q '{gp}' && mount -o remount,{mode} '{gp}' || mount -t virtiofs -o {mode} '{tag}' '{gp}' 2>/dev/null || true); fi\" ]\n"
             ));
         }
     }
@@ -253,7 +253,9 @@ pub fn ready(support: &Path, dir: &Path, instance_id: &str, name: &str) -> bool 
 fn rendered_user_data(dir: &Path, name: &str) -> (String, String) {
     let disk = dir.join(DISK);
     let host = hostname_for(name);
-    let loaded_shares = share::path(&disk).is_file().then(|| share::load(&disk));
+    let loaded_shares = share::path(&disk)
+        .is_file()
+        .then(|| share::active_for_hypervisor(&disk));
     let user = user_data_with_shares(&host, loaded_shares.as_deref());
     (host, user)
 }

@@ -8,6 +8,8 @@
 
 typedef void (*vmm_notify_fn)(uint64_t ctx);
 
+uint64_t vmm_next_callback_id(void);
+
 typedef struct VmmVt VmmVt;
 typedef struct VmmDownload VmmDownload;
 typedef struct VmmShell VmmShell;

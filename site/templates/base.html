@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {% set meta_title = config.title ~ " — Linux Desktop Sandbox & MCP Server for macOS" %}
+  {% set meta_desc = config.description %}
+  {% if page is defined and page.title %}
+    {% set meta_title = page.title ~ " — " ~ config.title %}
+  {% elif section is defined and section.title and current_path is defined and current_path != "/" %}
+    {% set meta_title = section.title ~ " — " ~ config.title %}
+  {% endif %}
+  {% if page is defined and page.description %}
+    {% set meta_desc = page.description %}
+  {% elif section is defined and section.description %}
+    {% set meta_desc = section.description %}
+  {% endif %}
+  <title>{% block title %}{{ meta_title }}{% endblock title %}</title>
+  <meta name="description" content="{{ meta_desc }}">
+  <link rel="canonical" href="{{ current_url | default(value=config.base_url) }}">
+  <link rel="icon" type="image/png" href="/assets/app-icon.png">
+  <link rel="apple-touch-icon" href="/assets/app-icon.png">
+
+  <!-- Open Graph / X / Hacker News / Discord Social Card -->
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="{{ current_url | default(value=config.base_url) }}">
+  <meta property="og:title" content="{{ meta_title }}">
+  <meta property="og:description" content="{{ meta_desc }}">
+  <meta property="og:image" content="{{ config.base_url }}/assets/social-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="{{ meta_title }}">
+  <meta name="twitter:description" content="{{ meta_desc }}">
+  <meta name="twitter:image" content="{{ config.base_url }}/assets/social-preview.png">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <script>
+    (function () {
+      var saved = localStorage.getItem('vmm-theme');
+      var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+    })();
+  </script>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  {% set cur_path = current_path | default(value="") %}
+  {% set is_gallery = cur_path == "/gallery/" %}
+  {% set is_docs = cur_path != "" and cur_path != "/" and not is_gallery %}
+  {% set tab_manual = cur_path == "/docs/" or cur_path == "/docs/installation/" or cur_path == "/docs/app-guide/" %}
+  {% set tab_mcp = cur_path == "/docs/mcp-quickstart/" or cur_path == "/docs/mcp-tools/" or cur_path == "/docs/gui-automation/" %}
+  {% set tab_data = cur_path == "/docs/per-app-vms-backups/" or cur_path == "/docs/vm-memory-plugins/" %}
+  {% set tab_sys = cur_path == "/docs/ssh-networking-console/" or cur_path == "/docs/cli-architecture/" %}
+
+  <!-- Two-Tier Sticky Header (modeled on docs.ankiweb.net) -->
+  <header class="topbar">
+    <div class="topbar-row1">
+      <div class="shell-container topbar-inner">
+        <div class="brand-group">
+          {% if is_docs %}
+          <button class="mobile-menu-btn" id="mobileMenuBtn" type="button" aria-label="Toggle documentation menu">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+          </button>
+          {% endif %}
+          <a href="/" class="brand">
+            <img src="/assets/app-icon.png" alt="Virtual Machine Manager icon">
+            <span>Virtual Machine Manager</span>
+          </a>
+        </div>
+
+        <div class="topbar-search-slot">
+          <button class="search-trigger" id="openSearchBtn" type="button" aria-label="Search documentation">
+            <span class="search-left">
+              <svg width="14.5" height="14.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+              <span class="search-label-text">Search...</span>
+            </span>
+            <span class="search-kbd">&#8984;K</span>
+          </button>
+        </div>
+
+        <div class="nav-actions">
+          <a class="nav-gh" href="{{ config.extra.github_repo }}" target="_blank" rel="noopener" title="View on GitHub">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            <span class="gh-text">GitHub</span>
+            <span class="star-pill num" id="navStars">MIT</span>
+          </a>
+          <button class="icon-btn" id="themeToggle" type="button" aria-label="Change theme preference" title="Toggle light/dark theme">
+            <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-row2">
+      <div class="shell-container">
+        <nav class="section-tabs" aria-label="Primary sections">
+          <a href="/" class="{% if cur_path == "/" or cur_path == "" %}active{% endif %}">Overview</a>
+          <a href="/gallery/" class="{% if is_gallery %}active{% endif %}">Gallery</a>
+          <a href="/docs/" class="{% if tab_manual %}active{% endif %}">Manual</a>
+          <a href="/docs/mcp-quickstart/" class="{% if tab_mcp %}active{% endif %}">AI Agents &amp; MCP</a>
+          <a href="/docs/per-app-vms-backups/" class="{% if tab_data %}active{% endif %}">Plugins &amp; Backups</a>
+          <a href="/docs/ssh-networking-console/" class="{% if tab_sys %}active{% endif %}">System &amp; CLI</a>
+          <a href="{{ config.extra.github_repo }}/releases" target="_blank" rel="noopener">Releases</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  {% block content %}{% endblock content %}
+
+  <footer>
+    <div class="shell-container foot-inner">
+      <div>
+        <strong>Virtual Machine Manager</strong> &middot; MIT License &middot; Native SwiftUI, <code>Virtualization.framework</code>, and Rust.
+      </div>
+      <div class="foot-links">
+        <a href="/gallery/">Gallery</a>
+        <a href="/docs/">Manual</a>
+        <a href="/docs/mcp-tools/">14-Tool MCP Reference</a>
+        <a href="/docs/per-app-vms-backups/">Borg Backups</a>
+        <a href="/docs/cli-architecture/">Architecture</a>
+        <a href="{{ config.extra.github_repo }}/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="/install.sh">install.sh</a>
+      </div>
+    </div>
+  </footer>
+
+  <!-- Instant Cmd+K Search Modal -->
+  <div class="search-backdrop" id="searchBackdrop" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-modal">
+      <div class="search-input-row">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        <input class="search-input" id="searchInput" type="search" placeholder="Search guides, MCP tools, CLI commands, AT-SPI2, Borg…" autocomplete="off">
+        <span class="search-kbd">ESC</span>
+      </div>
+      <div class="search-results" id="searchResults"></div>
+      <div class="search-foot">
+        <span>&#8593;&#8595; to navigate &middot; &#8629; to open</span>
+        <span>Zola Instant Search</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive 2x Retina Screenshot Lightbox Modal -->
+  <div class="lb-backdrop" id="lightboxBackdrop" role="dialog" aria-modal="true" aria-label="Screenshot viewer">
+    <div class="lb-modal">
+      <div class="lb-top">
+        <div class="lb-title-group">
+          <span class="lb-counter num" id="lbCounter">1 / 10</span>
+          <h3 class="lb-title" id="lbTitle">3-Pane Liquid Glass Workspace</h3>
+          <span class="lb-shortcut" id="lbShortcut"></span>
+        </div>
+        <div class="lb-controls">
+          <div class="lb-theme-pill" role="group" aria-label="Preview screenshot appearance">
+            <button type="button" class="lb-tbtn" data-lb-theme="light">Light</button>
+            <button type="button" class="lb-tbtn" data-lb-theme="dark">Dark</button>
+          </div>
+          <button type="button" class="lb-nav-btn" id="lbPrevBtn" aria-label="Previous screenshot" title="Previous (←)">&#8592;</button>
+          <button type="button" class="lb-nav-btn" id="lbNextBtn" aria-label="Next screenshot" title="Next (→)">&#8594;</button>
+          <button type="button" class="lb-close-btn" id="lbCloseBtn" aria-label="Close viewer" title="Close (Esc)">&#10005;</button>
+        </div>
+      </div>
+      <div class="lb-stage">
+        <img id="lbImage" src="" alt="">
+      </div>
+      <div class="lb-foot">
+        <p class="lb-desc" id="lbDesc"></p>
+        <a class="lb-doc-link" id="lbDocLink" href="/docs/">Read Guide &rarr;</a>
+      </div>
+    </div>
+  </div>
+
+  <script src="/site.js"></script>
+  {% block scripts %}{% endblock scripts %}
+</body>
+</html>

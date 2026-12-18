@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+
+{% block title %}Page Not Found — {{ config.title }}{% endblock title %}
+
+{% block content %}
+<main class="wrap" style="padding: 96px 24px; text-align: center;">
+  <div class="sec-eyebrow">404</div>
+  <h1 class="sec-title">Page not found.</h1>
+  <p class="sec-sub" style="margin: 0 auto 28px;">
+    The page you requested does not exist or moved inside the documentation portal.
+  </p>
+  <div class="cta-row">
+    <a class="btn btn-primary" href="/docs/">Browse Documentation</a>
+    <a class="btn btn-secondary" href="/">Back to Home</a>
+  </div>
+</main>
+{% endblock content %}

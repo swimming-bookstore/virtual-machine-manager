@@ -32,17 +32,44 @@ struct WizardStep: Codable, Identifiable, Equatable {
     }
 }
 
-struct SharedFolderItem: Codable, Equatable {
+struct SharedFolderItem: Codable, Equatable, Identifiable {
     var tag: String
     var hostPath: String
     var guestPath: String
     var readOnly: Bool
+    var enabled: Bool
 
-    init(tag: String = "", hostPath: String, guestPath: String, readOnly: Bool = true) {
+    var id: String { guestPath }
+
+    enum CodingKeys: String, CodingKey {
+        case tag
+        case hostPath
+        case guestPath
+        case readOnly
+        case enabled
+    }
+
+    init(
+        tag: String = "",
+        hostPath: String,
+        guestPath: String,
+        readOnly: Bool = true,
+        enabled: Bool = true
+    ) {
         self.tag = tag
         self.hostPath = hostPath
         self.guestPath = guestPath
         self.readOnly = readOnly
+        self.enabled = enabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tag = (try? c.decode(String.self, forKey: .tag)) ?? ""
+        self.hostPath = try c.decode(String.self, forKey: .hostPath)
+        self.guestPath = try c.decode(String.self, forKey: .guestPath)
+        self.readOnly = (try? c.decode(Bool.self, forKey: .readOnly)) ?? true
+        self.enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
     }
 
     func toPayload() -> [String: Any] {
@@ -51,8 +78,41 @@ struct SharedFolderItem: Codable, Equatable {
             "hostPath": hostPath,
             "guestPath": guestPath,
             "readOnly": readOnly,
+            "enabled": enabled,
         ]
     }
+}
+
+struct PortForwardItem: Codable, Equatable, Identifiable {
+    var hostPort: Int
+    var guestPort: Int
+    var label: String
+    var enabled: Bool
+
+    var id: Int { hostPort }
+
+    init(hostPort: Int, guestPort: Int, label: String = "", enabled: Bool = true) {
+        self.hostPort = hostPort
+        self.guestPort = guestPort
+        self.label = label
+        self.enabled = enabled
+    }
+
+    func toPayload() -> [String: Any] {
+        [
+            "hostPort": hostPort,
+            "guestPort": guestPort,
+            "label": label,
+            "enabled": enabled,
+        ]
+    }
+}
+
+struct CheckpointItem: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var createdAt: UInt64
+    var paused: Bool
 }
 
 struct WorkerMachine: Decodable, Equatable {
@@ -60,6 +120,7 @@ struct WorkerMachine: Decodable, Equatable {
     var disk: String
     var key: String?
     var paused: Bool?
+    var deleteProtected: Bool?
     var preview: String?
 }
 
@@ -85,12 +146,16 @@ struct WorkerEvent: Decodable {
     var loggedIn: Bool?
     var installed: Bool?
     var paused: Bool?
+    var deleteProtected: Bool?
     var preview: String?
     var machineID: Bool?
     var snapshotReady: Bool?
     var goldenReady: Bool?
     var machines: [WorkerMachine]?
     var shares: [SharedFolderItem]?
+    var ports: [PortForwardItem]?
+    var tunnelArgv: [String]?
+    var checkpoints: [CheckpointItem]?
     var backupCount: Int?
     var backupConfigured: Bool?
     var backupApp: String?
@@ -931,6 +996,7 @@ struct DiskStatus {
     var loggedIn = false
     var installed = false
     var paused = false
+    var deleteProtected = false
     var preview: String?
     var machineID = false
     var shares: [SharedFolderItem] = []
@@ -976,6 +1042,7 @@ enum Worker {
             loggedIn: event.loggedIn ?? false,
             installed: event.installed ?? false,
             paused: event.paused ?? false,
+            deleteProtected: event.deleteProtected ?? false,
             preview: event.preview,
             machineID: event.machineID ?? false,
             shares: event.shares ?? [],
@@ -1022,6 +1089,23 @@ enum Worker {
         return code == 0 ? nil : (message(text) ?? "Could not clear the pause.")
     }
 
+    static func isDeleteProtected(disk: URL) -> Bool {
+        let (code, text) = RustBridge.call(["cmd": "delete-protection", "disk": disk.path])
+        guard code == 0, let event = firstEvent(text) else { return false }
+        return event.deleteProtected ?? false
+    }
+
+    @discardableResult
+    static func setDeleteProtected(disk: URL, protected: Bool) -> String? {
+        let req: [String: Any] = [
+            "cmd": "delete-protection",
+            "disk": disk.path,
+            "protected": protected,
+        ]
+        let (code, text) = RustBridge.call(req)
+        return code == 0 ? nil : (message(text) ?? "Could not update delete protection.")
+    }
+
     static func hardware(disk: URL, cpu: Int? = nil, memoryGB: Int? = nil) -> (Int, Int)? {
         var req: [String: Any] = ["cmd": "hardware", "disk": disk.path]
         if let cpu, let memoryGB {
@@ -1061,17 +1145,101 @@ enum Worker {
         return event.shares ?? []
     }
 
-    static func saveShares(disk: URL, items: [SharedFolderItem]) -> ([SharedFolderItem], String?) {
-        let req: [String: Any] = [
+    static func saveShares(
+        disk: URL,
+        items: [SharedFolderItem],
+        applyLive: Bool = false,
+        ip: String? = nil
+    ) -> ([SharedFolderItem], String?) {
+        var req: [String: Any] = [
             "cmd": "shares",
             "disk": disk.path,
             "shares": items.map { $0.toPayload() },
+            "applyLive": applyLive,
         ]
+        if let ip, !ip.isEmpty {
+            req["ip"] = ip
+        }
         let (code, text) = RustBridge.call(req)
         guard code == 0, let event = firstEvent(text) else {
             return ([], message(text) ?? "Could not update shared folders.")
         }
         return (event.shares ?? [], nil)
+    }
+
+    static func syncLiveShares(disk: URL, ip: String? = nil) -> String? {
+        var req: [String: Any] = [
+            "cmd": "shares",
+            "disk": disk.path,
+            "applyLive": true,
+        ]
+        if let ip, !ip.isEmpty {
+            req["ip"] = ip
+        }
+        let (code, text) = RustBridge.call(req)
+        guard code == 0 else {
+            return message(text) ?? "Could not synchronize shared folders in the running VM."
+        }
+        return nil
+    }
+
+    static func ports(disk: URL, activeOnly: Bool = false) -> [PortForwardItem] {
+        let req: [String: Any] = [
+            "cmd": "ports",
+            "disk": disk.path,
+            "activeOnly": activeOnly,
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0, let event = firstEvent(text) else { return [] }
+        return event.ports ?? []
+    }
+
+    static func savePorts(disk: URL, items: [PortForwardItem]) -> ([PortForwardItem], String?) {
+        let req: [String: Any] = [
+            "cmd": "ports",
+            "disk": disk.path,
+            "ports": items.map { $0.toPayload() },
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0, let event = firstEvent(text) else {
+            return ([], message(text) ?? "Could not update port forwards.")
+        }
+        return (event.ports ?? [], nil)
+    }
+
+    static func sshTunnelArgv(disk: URL, ip: String, hostPort: Int, guestPort: Int) -> [String]? {
+        let req: [String: Any] = [
+            "cmd": "ports",
+            "disk": disk.path,
+            "tunnelIP": ip,
+            "hostPort": hostPort,
+            "guestPort": guestPort,
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0, let argv = firstEvent(text)?.tunnelArgv, !argv.isEmpty else { return nil }
+        return argv
+    }
+
+    static func checkpoints(
+        disk: URL,
+        op: String = "list",
+        id: String? = nil,
+        name: String? = nil,
+        viaControl: Bool = false
+    ) -> ([CheckpointItem], String?) {
+        var req: [String: Any] = [
+            "cmd": "checkpoints",
+            "disk": disk.path,
+            "op": op,
+            "viaControl": viaControl,
+        ]
+        if let id, !id.isEmpty { req["id"] = id }
+        if let name, !name.isEmpty { req["name"] = name }
+        let (code, text) = RustBridge.call(req)
+        guard code == 0, let event = firstEvent(text) else {
+            return ([], message(text) ?? "Checkpoint operation failed.")
+        }
+        return (event.checkpoints ?? [], nil)
     }
 
     static func suggestName() -> String {
@@ -1505,7 +1673,7 @@ struct InstallerPreviewPanel: NSViewRepresentable {
         private func anchorWindow(host: NSView?) -> NSWindow? {
             let hostWindow = host?.window.flatMap { $0.isVisible && !$0.isMiniaturized ? $0 : nil }
             return hostWindow ?? NSApp.windows.first {
-                AppWindow.isQuickStart($0) && $0.isVisible && !$0.isMiniaturized
+                (AppWindow.isQuickStart($0) || AppWindow.isMain($0)) && $0.isVisible && !$0.isMiniaturized
             }
         }
 
@@ -1693,8 +1861,7 @@ struct QuickStart: View {
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        page
-            .background { InstallerPreviewPanel(wizard: wizard) }
+        QuickStartChecklistView(wizard: wizard, compactWindow: false)
             .background { FitWindowHeight() }
             .onAppear {
                 wizard.bindSceneActions(
@@ -1710,24 +1877,35 @@ struct QuickStart: View {
                 if finished { wizard.presentLibraryAndCloseWizard() }
             }
     }
+}
 
-    private var page: some View {
+struct QuickStartChecklistView: View {
+    @ObservedObject var wizard: Wizard
+    var compactWindow: Bool = false
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Set Up Debian 13").font(.title2.weight(.semibold))
                 Text("About 10 minutes")
                     .foregroundStyle(.secondary)
             }
-            ScrollViewReader { proxy in
-                ScrollView {
+            Group {
+                if compactWindow {
                     stepList
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            stepList
+                        }
+                        .onChange(of: currentStepID) { _, id in
+                            scrollToCurrent(proxy, id)
+                        }
+                        .onAppear { scrollToCurrent(proxy, currentStepID) }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                .onChange(of: currentStepID) { _, id in
-                    scrollToCurrent(proxy, id)
-                }
-                .onAppear { scrollToCurrent(proxy, currentStepID) }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             HStack(spacing: 8) {
                 Spacer(minLength: 12)
                 Button("Reset", action: wizard.resetWizard)
@@ -1748,14 +1926,15 @@ struct QuickStart: View {
         }
         .padding(WindowMetrics.pagePad)
         .frame(
-            minWidth: WindowMetrics.quickStartWidth,
-            idealWidth: WindowMetrics.quickStart.width,
-            maxWidth: .infinity,
-            minHeight: WindowMetrics.quickStartMinHeight,
-            idealHeight: WindowMetrics.quickStart.height,
-            maxHeight: .infinity,
+            minWidth: compactWindow ? WindowMetrics.splashWidth : WindowMetrics.quickStartWidth,
+            idealWidth: compactWindow ? WindowMetrics.splashWidth : WindowMetrics.quickStart.width,
+            maxWidth: compactWindow ? WindowMetrics.splashWidth : .infinity,
+            minHeight: compactWindow ? nil : WindowMetrics.quickStartMinHeight,
+            idealHeight: compactWindow ? nil : WindowMetrics.quickStart.height,
+            maxHeight: compactWindow ? nil : .infinity,
             alignment: .topLeading
         )
+        .background { InstallerPreviewPanel(wizard: wizard) }
     }
 
     private var currentStepID: String? {

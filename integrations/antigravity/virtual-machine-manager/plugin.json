@@ -1,0 +1,14 @@
+{
+  "name": "virtual-machine-manager",
+  "displayName": "Virtual Machine Manager",
+  "version": "1.0.0",
+  "description": "VM-first isolated Debian 13 Linux sandbox rules and workflows for writing, building, testing, and running code and desktop apps inside Virtual Machine Manager.",
+  "logo": "assets/logo.svg",
+  "homepage": "https://vmm.whs.hk",
+  "repository": "https://github.com/swimming-bookstore/virtual-machine-manager",
+  "suggestedPrompts": [
+    "Create a fresh Debian 13 VM and build a new Rust web app inside /home/debian",
+    "Set up an isolated Debian VM for PostgreSQL integration tests and forward its port",
+    "Create an app-specific Debian VM with encrypted Borg backups configured"
+  ]
+}

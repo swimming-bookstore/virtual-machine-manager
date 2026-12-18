@@ -153,24 +153,148 @@ fn bundled_roots() -> Vec<PathBuf> {
         }
         return vec![PathBuf::from(trimmed)];
     }
-    let Ok(exe) = env::current_exe() else {
-        return Vec::new();
-    };
-    let Some(exe_dir) = exe.parent() else {
-        return Vec::new();
-    };
     let mut roots = Vec::new();
-    // 1. Inside `virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker`
-    let app_resources = exe_dir.join("../Resources/plugins");
-    if app_resources.is_dir() {
-        roots.push(app_resources);
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            // 1. Inside `virtual-machine-manager.app/Contents/MacOS/virtual-machine-worker`
+            //    or `Contents/Resources/antigravity/virtual-machine-manager/bin/virtual-machine-worker`
+            for rel in [
+                "../Resources/plugins",
+                "../../../plugins",
+                "../../plugins",
+            ] {
+                let candidate = exe_dir.join(rel);
+                if candidate.is_dir() && !roots.contains(&candidate) {
+                    roots.push(candidate);
+                }
+            }
+        }
     }
-    // 2. Inside Cargo checkout (`target/{release,debug}/virtual-machine-worker` -> `<repo>/plugins`)
-    let repo_plugins = exe_dir.join("../../plugins");
-    if repo_plugins.is_dir() {
-        roots.push(repo_plugins);
+    let installed_app = PathBuf::from("/Applications/virtual-machine-manager.app/Contents/Resources/plugins");
+    if installed_app.is_dir() && !roots.contains(&installed_app) {
+        roots.push(installed_app);
     }
     roots
+}
+
+struct BuiltinPluginSpec {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    events: &'static [&'static str],
+}
+
+const BUILTIN_SPECS: &[BuiltinPluginSpec] = &[
+    BuiltinPluginSpec {
+        id: crate::memory::PLUGIN_ID,
+        name: "Memory",
+        description: "Persistent per-VM maintenance memory (MEMORY.md, SOUL.md, skills/, daily/, SQLite FTS5).",
+        events: &["clone"],
+    },
+    BuiltinPluginSpec {
+        id: crate::share::PLUGIN_ID,
+        name: "Shared Folders",
+        description: "Live VirtioFS shared folders backed by VZMultipleDirectoryShare.",
+        events: &["clone"],
+    },
+    BuiltinPluginSpec {
+        id: crate::ports::PLUGIN_ID,
+        name: "Port Forwards",
+        description: "Persisted localhost SSH port forwards supervised live by Virtual Machine Manager.",
+        events: &["clone"],
+    },
+    BuiltinPluginSpec {
+        id: crate::checkpoint::PLUGIN_ID,
+        name: "Checkpoints",
+        description: "Instant APFS copy-on-write full-VM disk and live RAM checkpoints.",
+        events: &[],
+    },
+];
+
+pub fn is_builtin_plugin_id(id: &str) -> bool {
+    BUILTIN_SPECS.iter().any(|s| s.id == id)
+}
+
+pub fn invoke_builtin_cli(
+    support: &Path,
+    id: &str,
+    args: &[String],
+    stdin_body: Option<&str>,
+) -> Result<Option<Value>> {
+    match id {
+        crate::memory::PLUGIN_ID => crate::memory::invoke_cli(support, args, stdin_body),
+        crate::share::PLUGIN_ID => crate::share::invoke_cli(support, args, stdin_body),
+        crate::ports::PLUGIN_ID => crate::ports::invoke_cli(support, args, stdin_body),
+        crate::checkpoint::PLUGIN_ID => crate::checkpoint::invoke_cli(support, args, stdin_body),
+        _ => bail!("unknown built-in plugin '{id}'"),
+    }
+}
+
+pub fn run_builtin_cli(id: &str, args: &[String]) -> Result<()> {
+    let support = env::var("VMM_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::support_dir);
+    if let Some(val) = invoke_builtin_cli(&support, id, args, None)? {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    }
+    Ok(())
+}
+
+fn builtin_tool_for(id: &str) -> Option<(&'static str, Value)> {
+    match id {
+        crate::memory::PLUGIN_ID => {
+            Some((crate::memory::TOOL_NAME, crate::memory::tool_definition()))
+        }
+        crate::share::PLUGIN_ID => Some((crate::share::TOOL_NAME, crate::share::tool_definition())),
+        crate::ports::PLUGIN_ID => Some((crate::ports::TOOL_NAME, crate::ports::tool_definition())),
+        crate::checkpoint::PLUGIN_ID => Some((
+            crate::checkpoint::TOOL_NAME,
+            crate::checkpoint::tool_definition(),
+        )),
+        _ => None,
+    }
+}
+
+fn dispatch_builtin_tool(support: &Path, id: &str, args: &Value) -> Result<Value> {
+    match id {
+        crate::memory::PLUGIN_ID => crate::memory::dispatch_tool(support, args),
+        crate::share::PLUGIN_ID => crate::share::dispatch_tool(support, args),
+        crate::ports::PLUGIN_ID => crate::ports::dispatch_tool(support, args),
+        crate::checkpoint::PLUGIN_ID => crate::checkpoint::dispatch_tool(support, args),
+        _ => bail!("unknown built-in plugin '{id}'"),
+    }
+}
+
+fn dispatch_builtin_event(support: &Path, id: &str, event: &LifecycleEvent) {
+    if let LifecycleEvent::Clone {
+        from_key,
+        from_name,
+        to_key,
+        to_name,
+    } = event
+    {
+        let from = from_key.as_deref().or(from_name.as_deref());
+        let to = if !to_key.is_empty() {
+            Some(to_key.as_str())
+        } else if !to_name.is_empty() {
+            Some(to_name.as_str())
+        } else {
+            None
+        };
+        if let (Some(src), Some(dst)) = (from, to) {
+            match id {
+                crate::memory::PLUGIN_ID => {
+                    let _ = crate::memory::clone_vm_memory(support, src, dst);
+                }
+                crate::share::PLUGIN_ID => crate::share::clone_vm_shares(support, src, dst),
+                crate::ports::PLUGIN_ID => crate::ports::clone_vm_ports(support, src, dst),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn resolve_binary(plugin_dir: &Path, bin_name: &str) -> Option<PathBuf> {
@@ -313,6 +437,40 @@ pub fn discover_for(support: &Path, disk: Option<&Path>) -> Vec<PluginInfo> {
             &mut out,
         );
     }
+    // Synthesize built-in Rust plugins even when `virtual-machine-worker` runs from a standalone
+    // location (e.g. `~/.gemini/config/plugins/virtual-machine-manager/bin/virtual-machine-worker`),
+    // unless `VMM_PLUGINS_DIR` was explicitly set to empty.
+    let suppress_builtins = env::var("VMM_PLUGINS_DIR")
+        .ok()
+        .is_some_and(|v| v.trim().is_empty());
+    if !suppress_builtins {
+        let exe_bin = env::current_exe().ok();
+        for spec in BUILTIN_SPECS {
+            if !seen.insert(spec.id.to_string()) {
+                continue;
+            }
+            let global_enabled = global_state.enabled.get(spec.id).copied().unwrap_or(true);
+            let machine_enabled = machine_state
+                .as_ref()
+                .and_then(|ms| ms.enabled.get(spec.id).copied())
+                .unwrap_or(true);
+            out.push(PluginInfo {
+                id: spec.id.to_string(),
+                name: spec.name.to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                description: spec.description.to_string(),
+                enabled: global_enabled && machine_enabled,
+                global_enabled,
+                machine_enabled,
+                source: "bundled",
+                mcp: true,
+                events: spec.events.iter().map(|s| (*s).to_string()).collect(),
+                dir: support.join("plugin-data").join(spec.id),
+                binary: exe_bin.clone(),
+                data_dir: support.join("plugin-data").join(spec.id),
+            });
+        }
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
@@ -435,6 +593,12 @@ pub fn run_cli(support: &Path, id: &str, args: &[String]) -> Result<i32> {
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| anyhow!("plugin '{id}' not found"))?;
+    if info.source == "bundled" && is_builtin_plugin_id(&info.id) {
+        if let Some(val) = invoke_builtin_cli(support, &info.id, args, None)? {
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        return Ok(0);
+    }
     let bin = info
         .binary
         .as_ref()
@@ -463,6 +627,10 @@ pub fn invoke_json(
         .ok_or_else(|| anyhow!("plugin '{id}' not found"))?;
     if !info.global_enabled {
         bail!("plugin '{id}' is disabled");
+    }
+    if info.source == "bundled" && is_builtin_plugin_id(&info.id) {
+        return Ok(invoke_builtin_cli(support, &info.id, args, stdin_body)?
+            .unwrap_or_else(|| json!({})));
     }
     let bin = info
         .binary
@@ -606,6 +774,10 @@ fn dispatch_to_plugins<I: Iterator<Item = PluginInfo>>(
     };
     for info in plugins {
         if !info.events.iter().any(|e| e == kind) {
+            continue;
+        }
+        if info.source == "bundled" && is_builtin_plugin_id(&info.id) {
+            dispatch_builtin_event(support, &info.id, event);
             continue;
         }
         let Some(bin) = &info.binary else {
@@ -779,6 +951,7 @@ impl Drop for McpSession {
 #[derive(Default)]
 pub struct PluginHost {
     sessions: BTreeMap<String, McpSession>,
+    builtin_tools: BTreeMap<String, (String, Value)>,
     tool_owners: BTreeMap<String, String>,
 }
 
@@ -786,12 +959,17 @@ impl PluginHost {
     pub fn list_tools(&mut self, support: &Path, reserved: &BTreeSet<String>) -> Vec<Value> {
         self.refresh(support, reserved);
         let mut out = Vec::new();
+        for (name, (_, def)) in &self.builtin_tools {
+            if !reserved.contains(name) {
+                out.push(def.clone());
+            }
+        }
         for session in self.sessions.values() {
             for tool in &session.tools {
                 let Some(name) = tool.get("name").and_then(Value::as_str) else {
                     continue;
                 };
-                if !reserved.contains(name) {
+                if !reserved.contains(name) && !self.builtin_tools.contains_key(name) {
                     out.push(tool.clone());
                 }
             }
@@ -806,8 +984,16 @@ impl PluginHost {
         tool_name: &str,
         args: &Value,
     ) -> Option<Result<Vec<Value>>> {
-        if !self.tool_owners.contains_key(tool_name) {
+        if !self.tool_owners.contains_key(tool_name) && !self.builtin_tools.contains_key(tool_name) {
             self.refresh(support, reserved);
+        }
+        if let Some((plugin_id, _)) = self.builtin_tools.get(tool_name) {
+            let pid = plugin_id.clone();
+            let res = dispatch_builtin_tool(support, &pid, args).map(|val| {
+                let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".into());
+                vec![json!({ "type": "text", "text": text })]
+            });
+            return Some(res);
         }
         let plugin_id = self.tool_owners.get(tool_name)?.clone();
         let rpc = (|| -> Result<Value> {
@@ -856,14 +1042,26 @@ impl PluginHost {
     }
 
     fn refresh(&mut self, support: &Path, reserved: &BTreeSet<String>) {
-        let active: BTreeMap<String, PluginInfo> = discover(support)
-            .into_iter()
-            .filter(|p| p.enabled && p.mcp && p.binary.is_some())
-            .map(|p| (p.id.clone(), p))
-            .collect();
+        self.builtin_tools.clear();
+        let mut active_external: BTreeMap<String, PluginInfo> = BTreeMap::new();
+        for p in discover(support) {
+            if !p.enabled || !p.mcp {
+                continue;
+            }
+            if p.source == "bundled" && is_builtin_plugin_id(&p.id) {
+                if let Some((tool_name, def)) = builtin_tool_for(&p.id) {
+                    if !reserved.contains(tool_name) {
+                        self.builtin_tools
+                            .insert(tool_name.to_string(), (p.id, def));
+                    }
+                }
+            } else if p.binary.is_some() {
+                active_external.insert(p.id.clone(), p);
+            }
+        }
 
-        self.sessions.retain(|id, _| active.contains_key(id));
-        for (id, info) in &active {
+        self.sessions.retain(|id, _| active_external.contains_key(id));
+        for (id, info) in &active_external {
             if !self.sessions.contains_key(id) {
                 if let Ok(session) = McpSession::spawn(support, info) {
                     self.sessions.insert(id.clone(), session);
@@ -877,7 +1075,10 @@ impl PluginHost {
                 let Some(name) = tool.get("name").and_then(Value::as_str) else {
                     continue;
                 };
-                if !reserved.contains(name) && !self.tool_owners.contains_key(name) {
+                if !reserved.contains(name)
+                    && !self.builtin_tools.contains_key(name)
+                    && !self.tool_owners.contains_key(name)
+                {
                     self.tool_owners.insert(name.to_string(), id.clone());
                 }
             }

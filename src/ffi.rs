@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -181,6 +181,18 @@ pub(crate) unsafe fn borrow_str<'a>(ptr: *const u8, len: usize) -> std::borrow::
     String::from_utf8_lossy(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
+/// Monotonic lock-free callback ID generator for `RustBridge` notifications.
+#[no_mangle]
+pub extern "C" fn vmm_next_callback_id() -> u64 {
+    static NEXT_CALLBACK_ID: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT_CALLBACK_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
 /// Free a heap buffer previously returned by a `vmm_*` FFI call.
 ///
 /// # Safety
@@ -249,6 +261,10 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                 FfiRequest::Unpause { disk } => Action::Unpause {
                     disk: PathBuf::from(disk),
                 },
+                FfiRequest::DeleteProtection { disk, protected } => Action::DeleteProtection {
+                    disk: PathBuf::from(disk),
+                    protected,
+                },
                 FfiRequest::Hardware {
                     disk,
                     cpu,
@@ -262,9 +278,44 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                     disk: PathBuf::from(disk),
                     gb,
                 },
-                FfiRequest::Shares { disk, shares } => Action::Shares {
+                FfiRequest::Shares {
+                    disk,
+                    shares,
+                    apply_live,
+                    ip,
+                } => Action::Shares {
                     disk: PathBuf::from(disk),
                     shares,
+                    apply_live,
+                    ip,
+                },
+                FfiRequest::Ports {
+                    disk,
+                    ports,
+                    active_only,
+                    tunnel_ip,
+                    host_port,
+                    guest_port,
+                } => Action::Ports {
+                    disk: PathBuf::from(disk),
+                    ports,
+                    active_only,
+                    tunnel_ip,
+                    host_port,
+                    guest_port,
+                },
+                FfiRequest::Checkpoints {
+                    disk,
+                    op,
+                    id,
+                    name,
+                    via_control,
+                } => Action::Checkpoints {
+                    disk: PathBuf::from(disk),
+                    op: op.unwrap_or_default(),
+                    id,
+                    name,
+                    via_control,
                 },
                 FfiRequest::AuthorizedKeys {
                     disk,
@@ -1459,6 +1510,10 @@ enum FfiRequest {
     Unpause {
         disk: String,
     },
+    DeleteProtection {
+        disk: String,
+        protected: Option<bool>,
+    },
     Hardware {
         disk: String,
         cpu: Option<u32>,
@@ -1472,6 +1527,29 @@ enum FfiRequest {
     Shares {
         disk: String,
         shares: Option<Vec<crate::share::SharedFolder>>,
+        #[serde(default, rename = "applyLive")]
+        apply_live: bool,
+        ip: Option<String>,
+    },
+    Ports {
+        disk: String,
+        ports: Option<Vec<crate::ports::PortForwardRule>>,
+        #[serde(default, rename = "activeOnly")]
+        active_only: bool,
+        #[serde(rename = "tunnelIP")]
+        tunnel_ip: Option<String>,
+        #[serde(rename = "hostPort")]
+        host_port: Option<u16>,
+        #[serde(rename = "guestPort")]
+        guest_port: Option<u16>,
+    },
+    Checkpoints {
+        disk: String,
+        op: Option<String>,
+        id: Option<String>,
+        name: Option<String>,
+        #[serde(default, rename = "viaControl")]
+        via_control: bool,
     },
     AuthorizedKeys {
         disk: String,

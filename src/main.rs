@@ -131,12 +131,25 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         dir: Option<PathBuf>,
     },
+    /// Handle Antigravity lifecycle hooks (`PreToolUse` destructive-operation guard).
+    #[command(name = "antigravity-hook")]
+    AntigravityHook {
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+    },
     /// Discover, manage, and invoke Virtual Machine Manager plugins.
     Plugin {
         #[arg(long, value_name = "PATH", global = true)]
         dir: Option<PathBuf>,
         #[command(subcommand)]
         action: PluginCommand,
+    },
+    /// Execute a built-in plugin CLI (`vmm-memory`, `vmm-share`, `vmm-ports`, `vmm-checkpoints`) in-process.
+    #[command(hide = true, name = "builtin")]
+    Builtin {
+        id: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -238,9 +251,20 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Command::AntigravityHook { dir } => {
+            if mcp::run_antigravity_hook(dir).is_err() {
+                let _ = writeln!(io::stdout().lock(), "{{}}");
+            }
+        }
         Command::Plugin { dir, action } => {
             let support = dir.unwrap_or_else(support_dir);
             if let Err(err) = run_plugin_cmd(&support, action) {
+                let _ = writeln!(io::stderr().lock(), "error: {err}");
+                std::process::exit(1);
+            }
+        }
+        Command::Builtin { id, args } => {
+            if let Err(err) = plugin::run_builtin_cli(&id, &args) {
                 let _ = writeln!(io::stderr().lock(), "error: {err}");
                 std::process::exit(1);
             }

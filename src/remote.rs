@@ -492,7 +492,211 @@ pub fn file_operation(
             }))
         }
         other => bail!(
-            "unsupported file action '{other}' (use 'read', 'write', 'upload', or 'download')"
+            "unsupported file action '{other}' (use 'read', 'write', 'write_batch', 'edit', 'list', 'upload', or 'download')"
+        ),
+    }
+}
+
+/// Extended file operation dispatcher supporting in-VM development actions (`edit`, `write_batch`,
+/// `list`) in addition to `read`, `write`, `upload`, and `download`, so AI coding agents can write
+/// and refactor entire projects directly on guest `ext4` without touching the Mac host filesystem.
+pub fn file_operation_ext(
+    disk: &Path,
+    action: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let guest_path = args
+        .get("guestPath")
+        .or_else(|| args.get("guest_path"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let host_path = args
+        .get("hostPath")
+        .or_else(|| args.get("host_path"))
+        .and_then(serde_json::Value::as_str);
+    let content = args.get("content").and_then(serde_json::Value::as_str);
+
+    match action {
+        "read" | "write" | "upload" | "download" => {
+            file_operation(disk, action, guest_path, host_path, content)
+        }
+        "edit" => {
+            let gp = guest_path.trim();
+            if gp.is_empty() {
+                bail!("guestPath is required for 'edit'");
+            }
+            let mut pairs: Vec<serde_json::Value> = Vec::new();
+            if let Some(arr) = args.get("edits").and_then(serde_json::Value::as_array) {
+                if arr.is_empty() {
+                    bail!("'edits' array must not be empty");
+                }
+                for item in arr {
+                    let t = item
+                        .get("target")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| anyhow!("each item in 'edits' requires a 'target' string"))?;
+                    if t.is_empty() {
+                        bail!("'target' in 'edits' must not be empty");
+                    }
+                    let r = item
+                        .get("replacement")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| {
+                            anyhow!("each item in 'edits' requires a 'replacement' string")
+                        })?;
+                    pairs.push(serde_json::json!({ "target": t, "replacement": r }));
+                }
+            } else {
+                let t = args
+                    .get("target")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        anyhow!("'target' (non-empty string) or 'edits' array is required for 'edit'")
+                    })?;
+                let r = args
+                    .get("replacement")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("'replacement' string is required for 'edit'"))?;
+                pairs.push(serde_json::json!({ "target": t, "replacement": r }));
+            }
+
+            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
+            let key = ssh::private_key(disk)
+                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "guestPath": gp,
+                "edits": pairs,
+            }))?;
+            let py = r#"
+import json, os, stat, sys
+req = json.load(sys.stdin)
+p = req["guestPath"]
+if not os.path.isfile(p):
+    sys.stderr.write(f"file does not exist: {p}\n")
+    sys.exit(2)
+with open(p, "r", encoding="utf-8") as f:
+    src = f.read()
+missing = [i for i, e in enumerate(req["edits"]) if e["target"] not in src]
+if missing:
+    sys.stderr.write(f"edit target not found at indices {missing} in {p}\n")
+    sys.exit(3)
+out = src
+count = 0
+for e in req["edits"]:
+    c = out.count(e["target"])
+    out = out.replace(e["target"], e["replacement"])
+    count += c
+st = os.stat(p)
+tmp = f"{p}.vmm.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    f.write(out)
+os.chmod(tmp, stat.S_IMODE(st.st_mode))
+os.replace(tmp, p)
+print(json.dumps({"guestPath": p, "replacementsApplied": count, "bytesWritten": len(out.encode("utf-8"))}))
+"#;
+            let cmd = format!("python3 -c {}", shell_quote(py));
+            let out = run_ssh_raw(&key, &ip, &cmd, Some(&payload), Duration::from_secs(30))?;
+            if out.exit_code != 0 {
+                bail!("cannot edit {}: {}", gp, out.stderr.trim());
+            }
+            serde_json::from_str(out.stdout.trim())
+                .map_err(|e| anyhow!("invalid edit response from guest: {e}"))
+        }
+        "write_batch" => {
+            let arr = args
+                .get("files")
+                .and_then(serde_json::Value::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| {
+                    anyhow!("non-empty 'files' array ([{{guestPath, content}}]) is required for 'write_batch'")
+                })?;
+            if arr.len() > 200 {
+                bail!("'files' batch size cannot exceed 200 files per call");
+            }
+            let mut normalized = Vec::with_capacity(arr.len());
+            for item in arr {
+                let p = item
+                    .get("guestPath")
+                    .or_else(|| item.get("guest_path"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("each item in 'files' requires a non-empty 'guestPath'"))?;
+                let c = item
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| anyhow!("each item in 'files' requires a UTF-8 'content' string"))?;
+                normalized.push(serde_json::json!({ "guestPath": p, "content": c }));
+            }
+
+            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
+            let key = ssh::private_key(disk)
+                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
+            let payload = serde_json::to_vec(&serde_json::json!({ "files": normalized }))?;
+            let py = r#"
+import json, os, sys
+req = json.load(sys.stdin)
+written = []
+total = 0
+for item in req["files"]:
+    p = item["guestPath"]
+    d = os.path.dirname(p)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    data = item["content"].encode("utf-8")
+    tmp = f"{p}.vmm.{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, p)
+    written.append(p)
+    total += len(data)
+print(json.dumps({"filesWritten": len(written), "totalBytesWritten": total, "paths": written}))
+"#;
+            let cmd = format!("python3 -c {}", shell_quote(py));
+            let out = run_ssh_raw(&key, &ip, &cmd, Some(&payload), Duration::from_secs(60))?;
+            if out.exit_code != 0 {
+                bail!("write_batch failed: {}", out.stderr.trim());
+            }
+            serde_json::from_str(out.stdout.trim())
+                .map_err(|e| anyhow!("invalid write_batch response from guest: {e}"))
+        }
+        "list" => {
+            let gp = if guest_path.trim().is_empty() {
+                "/home/debian"
+            } else {
+                guest_path.trim()
+            };
+            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
+            let key = ssh::private_key(disk)
+                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
+            let py = r#"
+import json, os, sys
+p = sys.argv[1]
+if not os.path.exists(p):
+    sys.stderr.write(f"path does not exist: {p}\n")
+    sys.exit(2)
+if not os.path.isdir(p):
+    st = os.lstat(p)
+    print(json.dumps({"guestPath": p, "entries": [{"name": os.path.basename(p), "type": "file", "size": st.st_size}]}))
+    sys.exit(0)
+entries = []
+for entry in sorted(os.scandir(p), key=lambda e: e.name):
+    st = entry.stat(follow_symlinks=False)
+    kind = "symlink" if entry.is_symlink() else ("dir" if entry.is_dir(follow_symlinks=False) else "file")
+    entries.append({"name": entry.name, "type": kind, "size": st.st_size})
+print(json.dumps({"guestPath": p, "entries": entries}))
+"#;
+            let cmd = format!("python3 -c {} {}", shell_quote(py), shell_quote(gp));
+            let out = run_ssh_raw(&key, &ip, &cmd, None, Duration::from_secs(20))?;
+            if out.exit_code != 0 {
+                bail!("cannot list {}: {}", gp, out.stderr.trim());
+            }
+            serde_json::from_str(out.stdout.trim())
+                .map_err(|e| anyhow!("invalid list response from guest: {e}"))
+        }
+        other => bail!(
+            "unsupported file action '{other}' (use 'read', 'write', 'write_batch', 'edit', 'list', 'upload', or 'download')"
         ),
     }
 }
