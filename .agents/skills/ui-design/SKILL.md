@@ -30,7 +30,7 @@ Follow these rules whenever designing, prototyping, or implementing UI for Virtu
 ## 3. Spatial Stability & Single-Purpose Organization
 
 - **Never cluster unrelated features into `Settings`:** Keep `Hardware` focused on hardware (`CPU`, `Memory`, `Storage`, `Show in Finder`), and give each tool its own dedicated view.
-- **Zero icon jumping (`0px` shift):** Keep top-right window controls (`Play/Pause`, `Stop`, `Inspector`) anchored at invariant coordinates across all states and panel toggles.
+- **Zero icon jumping (`0px` shift):** Keep top-right window controls (`Inspector`) anchored at invariant coordinates across all states and panel toggles.
 
 ## 4. Prototyping & Verification Workflow
 
