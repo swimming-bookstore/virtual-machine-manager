@@ -62,7 +62,7 @@ flowchart TD
     HasBase -->|Ready| Workspace
 
     Workspace --> LeftSB["Full-Height Left Sidebar (216pt, ⌃⌘S)<br/>Own 50pt Top Bar (traffic lights + Hide Sidebar)<br/>Search + Running (n) & Paused (n) 16:10 Previews + Stopped (n) Rows<br/>Footer: + New"]
-    Workspace --> TopBar["Main Content 50pt Top Bar (right of Sidebar)<br/>Left: (Show Sidebar when collapsed) + Active VM name/⋯<br/>Right: Inspector (⌥⌘I)"]
+    Workspace --> TopBar["Main Content 50pt Top Bar (right of Sidebar)<br/>Left: (Show Sidebar when collapsed) + Active VM name<br/>Right: Inspector (⌥⌘I)"]
     Workspace --> Canvas["Center Guest Canvas<br/>(Sources/Install.swift)"]
     Workspace --> Inspector["Right Inspector (340pt, ⌥⌘I)<br/>42pt [ Tool ▾ ] Jump-Bar + Bar Actions + Switch<br/>(Sources/SidePanel.swift)"]
 
@@ -70,7 +70,7 @@ flowchart TD
     LeftSB -->|Rename…| RenameSheet["Sheet: Rename Virtual Machine"]
     LeftSB -->|Delete…| DeleteAlert["Alert: Delete “name”?"]
     LeftSB -->|Open in New Window / ⌘N| Workspace
-    TopBar -->|Stop…| StopAlert["Alert: Stop “name”?"]
+    LeftSB -->|Stop…| StopAlert["Alert: Stop “name”?"]
 
     Inspector --> Terminal["⌥⌘1 Terminal (Plugin)<br/>Auto-hiding sub-tabs (Sources/Shell.swift)"]
     Inspector --> Backups["⌥⌘2 Backups (Plugin)<br/>History | Configure (Sources/Backups.swift)"]
@@ -112,7 +112,7 @@ flowchart TD
   1. Collapsible Full-Height Left Sidebar (`216pt` wide, toggled via `⌃⌘S`), with its own `50pt` top bar and full-height trailing divider.
   2. Main Workspace Column (`VStack`): `50pt` main top bar over `[Center Guest Canvas | Collapsible Right Inspector (340pt, ⌥⌘I)]`.
 - **Main Content `50pt` Top Bar (strictly over the main column, never overflowing over the sidebar):**
-  - **Leading:** When the sidebar is collapsed, live traffic-light clearance (`zoomButton.maxX + 14pt`, or `14pt` in full screen) + circular `Show Sidebar` (`sidebar.leading`, `.glass`) button; when the sidebar is open, starts cleanly at `14pt` leading inset. Followed by active VM header (semibold VM name and `⋯` machine actions menu; no state dot or lock badge).
+  - **Leading:** When the sidebar is collapsed, live traffic-light clearance (`zoomButton.maxX + 14pt`, or `14pt` in full screen) + circular `Show Sidebar` (`sidebar.leading`, `.glass`) button; when the sidebar is open, starts cleanly at `14pt` leading inset. Followed by active VM name (semibold; no `⋯` menu, state dot, or lock badge).
   - **Trailing (locked at invariant coordinates — `0px` horizontal shift across all states):**
     - Circular `Toggle Inspector` (`sidebar.trailing`, `⌥⌘I`, `.glassProminent` when open, `.glass` when closed).
 - **Multi-Window Support (`WindowGroup`):**

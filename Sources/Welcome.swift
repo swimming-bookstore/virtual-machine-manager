@@ -416,11 +416,17 @@ struct BrowserWindowContent: View {
     @State private var trafficLightInset: CGFloat = 96
     @State private var stoppingSidebarMachine: Machine?
 
-    init(library: LibraryModel, windowTabs: BrowserWindowTabs, panel: Binding<MachineSidePanelState>) {
+    init(
+        library: LibraryModel,
+        windowTabs: BrowserWindowTabs,
+        panel: Binding<MachineSidePanelState>,
+        initialSidebarOpen: Bool = true
+    ) {
         self.library = library
         self.windowTabs = windowTabs
         self.guestSlot = windowTabs.guestSlot
         self._panel = panel
+        self._sidebarOpen = State(initialValue: initialSidebarOpen)
     }
 
     private var guest: GuestSession { guestSlot.session }
@@ -736,24 +742,11 @@ struct BrowserWindowContent: View {
                     }
 
                     if let machine = activeMachine {
-                        HStack(spacing: 6) {
-                            Text(machine.name)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            WorkspaceMachineMoreMenu(
-                                machine: machine,
-                                session: guest,
-                                pinned: library.isPinned(machine.key),
-                                onToggleRun: { toggleRunState(for: machine) },
-                                onStop: { requestStop(for: machine) },
-                                onTogglePin: { library.togglePin(machine.key) },
-                                onOpenInNewWindow: { openMachineInNewWindow(key: machine.key) },
-                                onRename: { library.askRename(machine.disk) },
-                                onDelete: { library.askDelete(machine.disk) }
-                            )
-                        }
-                        .padding(.leading, sidebarOpen ? 0 : 2)
+                        Text(machine.name)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.leading, sidebarOpen ? 0 : 2)
                     }
                 }
 
@@ -1564,7 +1557,7 @@ private struct SidebarStoppedMachineRow: View {
     }
 }
 
-/// Shared `⋯` Machine Actions pop-up button used in the 50pt Top Bar and Left Sidebar items.
+/// Shared `⋯` Machine Actions pop-up button used in Left Sidebar items.
 private struct WorkspaceMachineMoreMenu: View {
     let machine: Machine
     @ObservedObject var session: GuestSession

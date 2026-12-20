@@ -1638,7 +1638,6 @@ function renderStage() {
   const running = vm.status === "running";
   const stopped = vm.status === "stopped";
   const dotCls = running ? "green" : (vm.status === "paused" ? "orange" : "off");
-  const topMenuId = "top:" + vm.key;
 
   stage.innerHTML = `
     <div class="mac-win w-full flex flex-col min-h-[520px] relative">
@@ -1650,8 +1649,6 @@ function renderStage() {
           <div class="flex items-center gap-2 pl-1 relative">
             <span class="dot ${dotCls}"></span>
             <span class="font-semibold text-[13.5px] truncate">${escapeHtml(vm.name)}</span>
-            <button data-vm-menu="${topMenuId}" class="row-ibtn" title="Machine Actions">${IC.dots}</button>
-            ${renderVmMenu(vm, topMenuId, false)}
           </div>
         </div>
 

@@ -36,3 +36,15 @@ Follow these rules whenever designing, prototyping, or implementing UI for Virtu
 
 1. **Strictly ONE single component per turn (3 complete options for that 1 component only):** Hold the rest of the window constant, vary **only one component** across Option 1 / Option 2 / Option 3 (all 3 functionally complete), and explain every design choice and trade-off *outside* the mockup window.
 2. **Verify every HTML prototype before presenting:** Extract and execute `<script>` blocks against macOS JavaScriptCore (`/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc`) across all design states so missing helpers or runtime errors never break the preview.
+
+## 5. Screenshot & Visual Asset Regeneration (After Approved UI Changes)
+
+Whenever a user-approved UI change affects the workspace chrome (top bar, sidebar, canvas, inspector, setup, or plugins):
+
+1. **UI Snapshot Baselines (`tests/__Snapshots__/`):** Run `./scripts/test-ui-snapshots.sh` (use `--record` only when golden baselines intentionally change, then re-run without `--record`).
+2. **Website Gallery & Playground Screenshots (`site/static/assets/gallery/*.png`, `docs/assets/app-window-anki.png`):** Run `./scripts/generate-gallery-assets.sh` to deterministically re-render all 20 Light/Dark Retina gallery PNGs plus `docs/assets/app-window-anki.png` from the real SwiftUI views.
+3. **Hero & Social Preview (`docs/assets/hero.png`, `docs/assets/social-preview.png`):** Re-render from the updated `02-ssh-terminal-dark.png` (also updates the symlinks under `site/static/assets/`):
+   ```sh
+   swiftc -parse-as-library -O -module-cache-path target/swift-module-cache -o .build/vmm-render-hero scripts/render_hero.swift && .build/vmm-render-hero
+   ```
+4. **Visual check:** Inspect `docs/assets/app-window-anki.png`, at least one regenerated gallery PNG, and `docs/assets/hero.png` to confirm the updated UI renders cleanly.
