@@ -48,7 +48,16 @@ func writePartitionedDisk(at url: URL, gib: UInt64 = 8) throws {
 }
 
 func pumpMainRunLoop(_ seconds: TimeInterval = 0.05) {
-    RunLoop.main.run(until: Date().addingTimeInterval(seconds))
+    var drained = false
+    DispatchQueue.main.async { drained = true }
+    let minDeadline = Date().addingTimeInterval(seconds)
+    let maxDeadline = Date().addingTimeInterval(max(seconds, 2.0))
+    while (!drained || Date() < minDeadline) && Date() < maxDeadline {
+        let slice = drained ? min(minDeadline, Date().addingTimeInterval(0.01)) : Date().addingTimeInterval(0.01)
+        if !RunLoop.main.run(mode: .default, before: slice) {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+    }
 }
 
 func testWizardStateAndProgress() throws {

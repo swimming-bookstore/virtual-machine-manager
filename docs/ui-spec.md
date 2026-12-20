@@ -23,7 +23,7 @@ Authoritative references:
    - **Content layer = minimal.** Grouped sections use one shared quiet container (`VMMGroup`) with soft fill, `16pt` corner radius, subtle `0.5pt` top specular hairline, and inset row separators—never glass-on-glass. The guest framebuffer, terminal canvas, and logs are content.
 2. **Spatial stability (`0px` toolbar shift).**
    - The full-height collapsible `LeftSidebar` (`216pt`, `⌃⌘S`) owns its own `50pt` top bar (window traffic lights on leading edge, `Hide Sidebar` button on trailing edge) separated from the main pane by a full-height vertical divider.
-   - The main content `50pt` top bar sits strictly over `[GuestCanvas + RightInspector]` (showing `Show Sidebar` beside the traffic lights only when the sidebar is collapsed). Top-right `[Play/Pause | Stop]` and `[Show/Hide Inspector]` (`⌥⌘I`) never shift horizontally when switching VMs, toggling the left sidebar, or opening/closing the right inspector.
+   - The main content `50pt` top bar sits strictly over `[GuestCanvas + RightInspector]` (showing `Show Sidebar` beside the traffic lights only when the sidebar is collapsed). Top-right `[Show/Hide Inspector]` (`⌥⌘I`) never shifts horizontally when switching VMs, toggling the left sidebar, or opening/closing the right inspector.
    - Inside the `42pt` Right Inspector header bar, the per-VM plugin switch (`Toggle` `.switch`) stays at invariant coordinates on the bar whether the plugin is `On` or `Off`—never inside a body hero card.
 3. **Unified Embedded Row-1 Composer Grammar.**
    - **Zero floating always-open creation forms** above cards, and **zero On/Off gatekeeper hero cards** inside plugin bodies.
@@ -62,7 +62,7 @@ flowchart TD
     HasBase -->|Ready| Workspace
 
     Workspace --> LeftSB["Full-Height Left Sidebar (216pt, ⌃⌘S)<br/>Own 50pt Top Bar (traffic lights + Hide Sidebar)<br/>Search + Running (n) & Paused (n) 16:10 Previews + Stopped (n) Rows<br/>Footer: + New"]
-    Workspace --> TopBar["Main Content 50pt Top Bar (right of Sidebar)<br/>Left: (Show Sidebar when collapsed) + Active VM name/⋯<br/>Right: [Play/Pause | Stop] + Inspector (⌥⌘I)"]
+    Workspace --> TopBar["Main Content 50pt Top Bar (right of Sidebar)<br/>Left: (Show Sidebar when collapsed) + Active VM name<br/>Right: Inspector (⌥⌘I)"]
     Workspace --> Canvas["Center Guest Canvas<br/>(Sources/Install.swift)"]
     Workspace --> Inspector["Right Inspector (340pt, ⌥⌘I)<br/>42pt [ Tool ▾ ] Jump-Bar + Bar Actions + Switch<br/>(Sources/SidePanel.swift)"]
 
@@ -70,7 +70,7 @@ flowchart TD
     LeftSB -->|Rename…| RenameSheet["Sheet: Rename Virtual Machine"]
     LeftSB -->|Delete…| DeleteAlert["Alert: Delete “name”?"]
     LeftSB -->|Open in New Window / ⌘N| Workspace
-    TopBar -->|Stop…| StopAlert["Alert: Stop “name”?"]
+    LeftSB -->|Stop…| StopAlert["Alert: Stop “name”?"]
 
     Inspector --> Terminal["⌥⌘1 Terminal (Plugin)<br/>Auto-hiding sub-tabs (Sources/Shell.swift)"]
     Inspector --> Backups["⌥⌘2 Backups (Plugin)<br/>History | Configure (Sources/Backups.swift)"]
@@ -112,9 +112,8 @@ flowchart TD
   1. Collapsible Full-Height Left Sidebar (`216pt` wide, toggled via `⌃⌘S`), with its own `50pt` top bar and full-height trailing divider.
   2. Main Workspace Column (`VStack`): `50pt` main top bar over `[Center Guest Canvas | Collapsible Right Inspector (340pt, ⌥⌘I)]`.
 - **Main Content `50pt` Top Bar (strictly over the main column, never overflowing over the sidebar):**
-  - **Leading:** When the sidebar is collapsed, live traffic-light clearance (`zoomButton.maxX + 14pt`, or `14pt` in full screen) + circular `Show Sidebar` (`sidebar.leading`, `.glass`) button; when the sidebar is open, starts cleanly at `14pt` leading inset. Followed by active VM header (semibold VM name and `⋯` machine actions menu; no state dot or lock badge).
+  - **Leading:** When the sidebar is collapsed, live traffic-light clearance (`zoomButton.maxX + 14pt`, or `14pt` in full screen) + circular `Show Sidebar` (`sidebar.leading`, `.glass`) button; when the sidebar is open, starts cleanly at `14pt` leading inset. Followed by active VM name (semibold; no `⋯` menu, state dot, or lock badge).
   - **Trailing (locked at invariant coordinates — `0px` horizontal shift across all states):**
-    - Unified `[ Play/Pause | Stop ]` Liquid Glass capsule (`play.fill` / `pause.fill` on left; `0.5pt` hairline divider; `stop.fill` on right, disabled when stopped or no VM exists).
     - Circular `Toggle Inspector` (`sidebar.trailing`, `⌥⌘I`, `.glassProminent` when open, `.glass` when closed).
 - **Multi-Window Support (`WindowGroup`):**
   - Any number of workspace windows may be open simultaneously, each selecting an active VM independently.

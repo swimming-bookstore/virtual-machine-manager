@@ -416,11 +416,17 @@ struct BrowserWindowContent: View {
     @State private var trafficLightInset: CGFloat = 96
     @State private var stoppingSidebarMachine: Machine?
 
-    init(library: LibraryModel, windowTabs: BrowserWindowTabs, panel: Binding<MachineSidePanelState>) {
+    init(
+        library: LibraryModel,
+        windowTabs: BrowserWindowTabs,
+        panel: Binding<MachineSidePanelState>,
+        initialSidebarOpen: Bool = true
+    ) {
         self.library = library
         self.windowTabs = windowTabs
         self.guestSlot = windowTabs.guestSlot
         self._panel = panel
+        self._sidebarOpen = State(initialValue: initialSidebarOpen)
     }
 
     private var guest: GuestSession { guestSlot.session }
@@ -715,18 +721,6 @@ struct BrowserWindowContent: View {
 
     // MARK: - Full-Width 50pt Stationary Top Bar (0px Right-Control Shift)
 
-    private var showPauseIcon: Bool {
-        activeMachine != nil && !guest.stopped && !guest.paused && !guest.starting && !guest.stopping
-    }
-
-    private var playPauseDisabled: Bool {
-        activeMachine == nil || guest.starting || guest.pausing || guest.stopping
-    }
-
-    private var stopDisabled: Bool {
-        activeMachine == nil || guest.stopping || (guest.stopped && !guest.paused && !guest.pausing)
-    }
-
     private var topBar: some View {
         ZStack {
             WindowDragHandle()
@@ -748,79 +742,24 @@ struct BrowserWindowContent: View {
                     }
 
                     if let machine = activeMachine {
-                        HStack(spacing: 6) {
-                            Text(machine.name)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            WorkspaceMachineMoreMenu(
-                                machine: machine,
-                                session: guest,
-                                pinned: library.isPinned(machine.key),
-                                onToggleRun: { toggleRunState(for: machine) },
-                                onStop: { requestStop(for: machine) },
-                                onTogglePin: { library.togglePin(machine.key) },
-                                onOpenInNewWindow: { openMachineInNewWindow(key: machine.key) },
-                                onRename: { library.askRename(machine.disk) },
-                                onDelete: { library.askDelete(machine.disk) }
-                            )
-                        }
-                        .padding(.leading, sidebarOpen ? 0 : 2)
+                        Text(machine.name)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .padding(.leading, sidebarOpen ? 0 : 2)
                     }
                 }
 
                 Spacer(minLength: 12)
 
-                // Stationary right-anchored controls: [ Play/Pause | Stop ] + [ Inspector ] (0px shift)
-                HStack(spacing: 8) {
-                    HStack(spacing: 0) {
-                        Button {
-                            if let machine = activeMachine {
-                                toggleRunState(for: machine)
-                            }
-                        } label: {
-                            Image(systemName: showPauseIcon ? "pause.fill" : "play.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(playPauseDisabled ? .tertiary : .primary)
-                                .frame(width: 30, height: 28)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(playPauseDisabled)
-                        .help(showPauseIcon ? "Pause" : (activeMachine != nil && guest.paused ? "Resume" : "Start"))
-                        .accessibilityLabel(showPauseIcon ? "Pause" : (activeMachine != nil && guest.paused ? "Resume" : "Start"))
-
-                        Rectangle()
-                            .fill(Color.primary.opacity(0.12))
-                            .frame(width: 0.5, height: 14)
-
-                        Button {
-                            if let machine = activeMachine {
-                                requestStop(for: machine)
-                            }
-                        } label: {
-                            Image(systemName: "stop.fill")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(stopDisabled ? .tertiary : .primary)
-                                .frame(width: 30, height: 28)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(stopDisabled)
-                        .help("Stop…")
-                        .accessibilityLabel("Stop")
-                    }
-                    .frame(width: 62, height: 30)
-                    .vmmGlassCapsule(interactive: true)
-
-                    WorkspaceTopCircleButton(
-                        systemImage: "sidebar.trailing",
-                        active: panel.isPresented && activeMachine != nil,
-                        disabled: activeMachine == nil,
-                        help: panel.isPresented ? "Hide Inspector" : "Show Inspector"
-                    ) {
-                        toggleInspector()
-                    }
+                // Stationary right-anchored control: [ Inspector ] (0px shift)
+                WorkspaceTopCircleButton(
+                    systemImage: "sidebar.trailing",
+                    active: panel.isPresented && activeMachine != nil,
+                    disabled: activeMachine == nil,
+                    help: panel.isPresented ? "Hide Inspector" : "Show Inspector"
+                ) {
+                    toggleInspector()
                 }
             }
             .padding(.leading, sidebarOpen ? 14 : (isFullScreen ? 14 : trafficLightInset))
@@ -1618,7 +1557,7 @@ private struct SidebarStoppedMachineRow: View {
     }
 }
 
-/// Shared `⋯` Machine Actions pop-up button used in the 50pt Top Bar and Left Sidebar items.
+/// Shared `⋯` Machine Actions pop-up button used in Left Sidebar items.
 private struct WorkspaceMachineMoreMenu: View {
     let machine: Machine
     @ObservedObject var session: GuestSession

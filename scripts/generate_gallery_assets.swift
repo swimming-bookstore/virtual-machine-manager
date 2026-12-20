@@ -172,7 +172,12 @@ private func loadRealAnkiFramebuffer(root: URL) throws -> (full: NSImage, topPan
     guard let cg = srcImg.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
         throw GalleryFailure("Could not decode \(srcURL.path)")
     }
-    let cropRect = CGRect(x: 40, y: 104, width: 1968, height: 1228)
+    let cropRect: CGRect
+    if cg.width == 1968 && cg.height == 1328 {
+        cropRect = CGRect(x: 0, y: 100, width: 1968, height: 1228)
+    } else {
+        cropRect = CGRect(x: 40, y: 104, width: 1968, height: 1228)
+    }
     guard let cropped = cg.cropping(to: cropRect) else {
         throw GalleryFailure("Could not crop guest desktop")
     }
@@ -968,6 +973,43 @@ enum GenerateGalleryAssets {
         guard let ankiMachine = probeLib.machines.first(where: { $0.name == "My Debian Anki" }),
               let sandboxMachine = probeLib.machines.first(where: { $0.name == "research-sandbox" }) else {
             throw GalleryFailure("Expected seeded machines in probeLib")
+        }
+
+        // --- SHOT 00: Standalone Anki Window for Interactive AT-SPI2 Playground (`docs/assets/app-window-anki.png`) ---
+        do {
+            let lib = LibraryModel()
+            retainedLibraries.append(lib)
+            lib.snapshotReady = true
+            lib.refresh()
+            if let ankiM = lib.machines.first(where: { $0.name == "My Debian Anki" }) {
+                let ankiSess = lib.session(for: ankiM.disk)
+                ankiSess.stopped = false
+                ankiSess.paused = false
+                ankiSess.pausePreview = ankiDesktop
+
+                let tabs = lib.sideTabs(for: ankiM.disk)
+                lib.selected = ankiM.disk
+                let winTabs = BrowserWindowTabs(
+                    isPrimary: true,
+                    initialMachineKey: ankiM.key,
+                    guestSlot: GuestSlot(ankiSess),
+                    sideTabsSlot: SideTabsSlot(tabs)
+                )
+                var panelState = MachineSidePanelState()
+                panelState.isPresented = false
+
+                let view = WorkspaceWindowFrame(dark: false) {
+                    BrowserWindowContent(
+                        library: lib,
+                        windowTabs: winTabs,
+                        panel: .constant(panelState),
+                        initialSidebarOpen: false
+                    )
+                }
+                // Exact 984x664 @ 2x = 1968x1328 (50pt top bar + 984x614 guest framebuffer, zero pillarboxes)
+                let rep = try rasterizeView(view, pointSize: CGSize(width: 984, height: 664), scale: 2.0, dark: false)
+                try writePNG(rep, to: root.appendingPathComponent("docs/assets/app-window-anki.png"))
+            }
         }
 
         // --- SHOT 01 (AND HOMEPAGE HERO): 3-Pane Liquid Glass Workspace (Anki + Checkpoints) ---

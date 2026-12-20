@@ -1638,7 +1638,6 @@ function renderStage() {
   const running = vm.status === "running";
   const stopped = vm.status === "stopped";
   const dotCls = running ? "green" : (vm.status === "paused" ? "orange" : "off");
-  const topMenuId = "top:" + vm.key;
 
   stage.innerHTML = `
     <div class="mac-win w-full flex flex-col min-h-[520px] relative">
@@ -1650,21 +1649,10 @@ function renderStage() {
           <div class="flex items-center gap-2 pl-1 relative">
             <span class="dot ${dotCls}"></span>
             <span class="font-semibold text-[13.5px] truncate">${escapeHtml(vm.name)}</span>
-            <button data-vm-menu="${topMenuId}" class="row-ibtn" title="Machine Actions">${IC.dots}</button>
-            ${renderVmMenu(vm, topMenuId, false)}
           </div>
         </div>
 
         <div class="flex items-center gap-2 shrink-0">
-          <div class="glass rounded-full h-[30px] w-[62px] px-1 flex items-center justify-between">
-            <button data-quick-vm="${vm.key}" class="gbtn sm circle" style="width:27px;height:24px;min-width:27px;" title="${running ? "Pause" : "Start"}">
-              ${running ? IC.pause : IC.play}
-            </button>
-            <div class="w-[0.5px] h-3.5" style="background: var(--sep);"></div>
-            <button id="topStopBtn" class="gbtn sm circle ${stopped ? "disabled" : ""}" style="width:25px;height:24px;min-width:25px;" title="Stop…">
-              ${IC.stop}
-            </button>
-          </div>
           <button id="toggleRightBtn" class="gbtn circle ${state.rightOpen ? "prominent" : "glass"}" title="Toggle Inspector (⌥⌘I)">
             ${IC.sidebarRight}
           </button>
@@ -1792,19 +1780,6 @@ function bindWorkspaceEvents() {
 
   const sew = document.getElementById("showElsewhereWinBtn");
   if (sew) sew.onclick = () => { getVm().openElsewhere = false; renderStage(); };
-
-  const tsb = document.getElementById("topStopBtn");
-  if (tsb) tsb.onclick = () => {
-    const v = getVm();
-    state.confirmAlert = {
-      title: `Stop “${v.name}”?`,
-      body: "The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.",
-      cta: "Stop",
-      act: "stop",
-      key: v.key
-    };
-    renderStage();
-  };
 
   stage.querySelectorAll("[data-vm-menu]").forEach(b => {
     b.onclick = (e) => {
