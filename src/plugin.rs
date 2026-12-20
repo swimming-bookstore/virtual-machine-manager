@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
@@ -266,6 +266,103 @@ fn dispatch_builtin_tool(support: &Path, id: &str, args: &Value) -> Result<Value
         crate::checkpoint::PLUGIN_ID => crate::checkpoint::dispatch_tool(support, args),
         _ => bail!("unknown built-in plugin '{id}'"),
     }
+}
+
+/// True when `plugin_id` is enabled globally and for `disk` (defaults to `true` when `disk`
+/// is outside a managed support directory, such as isolated unit tests).
+pub fn is_enabled_for_disk(disk: &Path, plugin_id: &str) -> bool {
+    let Some(support) = crate::ssh::support_dir_for_disk(disk) else {
+        return true;
+    };
+    is_enabled_or_default(&support, disk, plugin_id)
+}
+
+/// Copy a per-VM sidecar JSON file (`shares.json`, `ports.json`) from `from_vm` to `to_vm` on fork.
+pub fn clone_sidecar_file(vmm_dir: &Path, file_name: &str, from_vm: &str, to_vm: &str) {
+    if let (Ok(src_m), Ok(dst_m)) = (
+        crate::snapshot::resolve_machine(vmm_dir, from_vm),
+        crate::snapshot::resolve_machine(vmm_dir, to_vm),
+    ) {
+        let src_file = Path::new(&src_m.disk)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(file_name);
+        let dst_file = Path::new(&dst_m.disk)
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(file_name);
+        if src_file.is_file() && !dst_file.exists() {
+            let _ = fs::copy(src_file, dst_file);
+        }
+    }
+}
+
+/// Parse a `vmm-event` JSON payload from `stdin_body` (or `io::stdin()`) and return `(from, to)`
+/// when the event is `"clone"`.
+pub fn parse_clone_event_stdin(stdin_body: Option<&str>) -> Result<Option<(String, String)>> {
+    let raw = match stdin_body {
+        Some(s) => s.to_string(),
+        None => {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+    };
+    let Ok(val) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Ok(None);
+    };
+    if val.get("event").and_then(Value::as_str) != Some("clone") {
+        return Ok(None);
+    }
+    let from = val
+        .get("fromKey")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("fromName").and_then(Value::as_str));
+    let to = val
+        .get("toKey")
+        .and_then(Value::as_str)
+        .or_else(|| val.get("toName").and_then(Value::as_str));
+    Ok(match (from, to) {
+        (Some(src), Some(dst)) => Some((src.to_string(), dst.to_string())),
+        _ => None,
+    })
+}
+
+/// Send a live host control sync (`"sync-ports"`, `"sync-shares"`) when the macOS app is running.
+pub fn sync_live_control(
+    vmm_dir: &Path,
+    op: &str,
+    key: &str,
+    default_err: &str,
+) -> Result<bool> {
+    let Some(res) = crate::control::try_send_control(
+        vmm_dir,
+        json!({"op": op, "vm": key}),
+        std::time::Duration::from_secs(30),
+    ) else {
+        return Ok(false);
+    };
+    let reply = res?;
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or(default_err);
+        bail!("{msg}");
+    }
+    Ok(true)
+}
+
+/// Shared CLI runner for built-in plugins (`vmm-memory`, `vmm-share`, `vmm-ports`, `vmm-checkpoints`).
+pub fn run_cli_json(
+    args: &[String],
+    invoke: fn(&Path, &[String], Option<&str>) -> Result<Option<Value>>,
+) -> Result<()> {
+    let default_dir = crate::support_dir();
+    if let Some(val) = invoke(&default_dir, args, None)? {
+        println!("{}", serde_json::to_string_pretty(&val)?);
+    }
+    Ok(())
 }
 
 fn dispatch_builtin_event(support: &Path, id: &str, event: &LifecycleEvent) {

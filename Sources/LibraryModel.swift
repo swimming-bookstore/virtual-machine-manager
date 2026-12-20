@@ -688,16 +688,46 @@ final class LibraryModel: ObservableObject {
         return GuestPause.isPaused(beside: URL(fileURLWithPath: disk)) ? "paused" : "stopped"
     }
 
-    func removeHeadless(_ disk: String) -> String? {
-        release(disk)
-        let result = Worker.deleteMachine(dir: SupportDir.url, disk: disk)
+    private func deleteProtectionRejection(for disk: String, dir: URL) -> String? {
+        guard isDeleteProtected(disk) else { return nil }
+        if case .failure(let message) = Worker.deleteMachine(dir: dir, disk: disk) {
+            return message
+        }
+        return nil
+    }
+
+    private func finishDeleteResult(_ result: ClonedDisk) -> String? {
+        refresh()
         switch result {
         case .success:
-            refresh()
             return nil
         case .failure(let message):
-            refresh()
             return message
+        }
+    }
+
+    func removeHeadless(_ disk: String) -> String? {
+        let dir = SupportDir.url
+        if let err = deleteProtectionRejection(for: disk, dir: dir) {
+            return err
+        }
+        release(disk)
+        return finishDeleteResult(Worker.deleteMachine(dir: dir, disk: disk))
+    }
+
+    func removeHeadless(_ disk: String, completion: @escaping (String?) -> Void) {
+        let dir = SupportDir.url
+        if let err = deleteProtectionRejection(for: disk, dir: dir) {
+            completion(err)
+            return
+        }
+        release(disk) {
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Worker.deleteMachine(dir: dir, disk: disk)
+                DispatchQueue.main.async {
+                    completion(self.finishDeleteResult(result))
+                }
+            }
         }
     }
 

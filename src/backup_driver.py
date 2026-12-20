@@ -52,7 +52,7 @@ def install_guest_config(yaml_text):
     parent = os.path.dirname(config_path) or "/etc/borgmatic"
     run_sudo(["mkdir", "-p", parent])
     tmp_path = write_temp_yaml(yaml_text)
-    staged = config_path + ".vmm-new"
+    staged = f"{config_path}.vmm-new.{os.getpid()}"
     try:
         # Stage beside the target, then rename, so a failure never leaves a truncated config.
         run_sudo(["install", "-m", "600", tmp_path, staged])
@@ -356,8 +356,9 @@ elif op == "create":
     archive = payload.get("archive", {}) if isinstance(payload, dict) else {}
     stats = archive.get("stats", {}) if isinstance(archive, dict) else {}
 
-    run_sudo(["borgmatic", "-c", config_path, "prune"], check=False)
-    run_sudo(["borgmatic", "-c", config_path, "compact"], check=False)
+    if bool(req.get("prune", True)):
+        run_sudo(["borgmatic", "-c", config_path, "prune"], check=False)
+        run_sudo(["borgmatic", "-c", config_path, "compact"], check=False)
 
     archives = list_repo_archives()
     archive_name = archive.get("name") or (archives[-1]["name"] if archives else "")
@@ -379,15 +380,14 @@ elif op == "create":
 
 elif op == "restore":
     archive_name = req["archiveName"]
+    if not archive_name or archive_name.startswith("-") or "::" in archive_name or "/" in archive_name:
+        fail(f"invalid archive name: {archive_name}")
     has_sources = bool(req.get("hasSources", True))
     has_sqlite = bool(req.get("hasSqlite", False))
     if has_sources:
-        r = run_sudo(
+        run_sudo(
             ["borgmatic", "-c", config_path, "extract", "--archive", archive_name, "--destination", "/"],
-            check=False,
         )
-        if r.returncode != 0:
-            run_sudo(["borg", "extract", repo_path + "::" + archive_name], cwd="/")
     if has_sqlite:
         run_sudo(["borgmatic", "-c", config_path, "restore", "--archive", archive_name])
     print(json.dumps({"restored": True, "archiveName": archive_name}))

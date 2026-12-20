@@ -211,11 +211,7 @@ pub fn effective_keys(support: &Path, disk: &Path) -> Vec<String> {
 /// so cloud-init bumps `instance-id` and updates guest `authorized_keys` on next boot.
 pub fn seed_digest(disk: &Path) -> Option<String> {
     let bytes = fs::read(path(disk)).ok()?;
-    let digest = Sha256::digest(&bytes);
-    Some(format!(
-        "k{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    ))
+    Some(crate::short_sha256_hex("k", &bytes))
 }
 
 /// Parse one OpenSSH public key line into structured metadata with a SHA256 fingerprint.

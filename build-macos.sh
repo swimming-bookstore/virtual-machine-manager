@@ -17,7 +17,8 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
 ICTOOL="/Applications/Xcode.app/Contents/Applications/Icon Composer.app/Contents/Executables/ictool"
 if [ -x "$ICTOOL" ] && [ -d Resources/AppIcon.icon ] && { [ ! -f Resources/AppIcon.icns ] || [ ! -f Resources/AppIcon.png ] || [ Resources/AppIcon.icon/icon.json -nt Resources/AppIcon.icns ] || [ scripts/generate_icon.swift -nt Resources/AppIcon.icns ]; }; then
-  ICTOOL_TMP="${TMPDIR:-/tmp}/vmm-ictool-$$.png"
+  ICTOOL_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vmm-ictool.XXXXXX")"
+  ICTOOL_TMP="$ICTOOL_TMP_DIR/icon.png"
   if "$ICTOOL" Resources/AppIcon.icon --export-image \
     --output-file "$ICTOOL_TMP" \
     --platform macOS --rendition Default --width 512 --height 512 --scale 2 >/dev/null 2>&1; then
@@ -32,7 +33,7 @@ if [ -x "$ICTOOL" ] && [ -d Resources/AppIcon.icon ] && { [ ! -f Resources/AppIc
     "$APP/Contents/MacOS/generate-icon" Resources/AppIcon.icns "$ICTOOL_TMP"
     rm -f "$APP/Contents/MacOS/generate-icon"
   fi
-  rm -f "$ICTOOL_TMP"
+  rm -rf "$ICTOOL_TMP_DIR"
 fi
 if [ -d Resources/AppIcon.icon ] && xcrun --find actool >/dev/null 2>&1; then
   xcrun actool \
@@ -75,20 +76,9 @@ if [ -z "$STATICLIB" ]; then
   echo "libvirtual_machine_worker.a not found. Install Rust and run: cargo build --release" >&2
   exit 1
 fi
-mkdir -p target/swift-module-cache target/swift-pch
-swiftc -parse-as-library -O -warnings-as-errors -disable-sandbox \
-  -module-cache-path target/swift-module-cache \
-  -pch-output-dir target/swift-pch \
-  -target "$(uname -m)-apple-macosx14.0" \
-  -import-objc-header Sources/Bridge.h \
-  -framework SwiftUI \
-  -framework Combine \
-  -framework AppKit \
-  -framework Virtualization \
-  -lsqlite3 \
+VMM_STATICLIB="$STATICLIB" ./scripts/swiftc-vmm.sh -parse-as-library -O \
   -o "$APP/Contents/MacOS/virtual-machine-manager" \
-  Sources/App.swift Sources/LibraryModel.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/GuestSession.swift Sources/Install.swift Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/GlassComponents.swift Sources/SidePanel.swift Sources/InspectorPanes.swift Sources/ControlServer.swift \
-  "$STATICLIB"
+  Sources/App.swift
 chmod +x "$APP/Contents/MacOS/virtual-machine-manager"
 if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then
   cp "$WORKER" "$APP/Contents/MacOS/virtual-machine-worker"
@@ -106,14 +96,14 @@ if [ -d plugins ]; then
         [ -e "$item" ] || continue
         iname="$(basename "$item")"
         [ "$iname" = "src" ] && continue
-        cp -R "$item" "$APP/Contents/Resources/plugins/$pname/$iname"
+        cp -RL "$item" "$APP/Contents/Resources/plugins/$pname/$iname"
       done
     fi
   done
 fi
 if [ -d integrations/antigravity/virtual-machine-manager ]; then
   mkdir -p "$APP/Contents/Resources/antigravity"
-  cp -R integrations/antigravity/virtual-machine-manager "$APP/Contents/Resources/antigravity/virtual-machine-manager"
+  cp -RL integrations/antigravity/virtual-machine-manager "$APP/Contents/Resources/antigravity/virtual-machine-manager"
   chmod +x "$APP/Contents/Resources/antigravity/virtual-machine-manager/bin/virtual-machine-worker"
 fi
 codesign --force --deep --sign - --entitlements virtual-machine-manager.entitlements "$APP"

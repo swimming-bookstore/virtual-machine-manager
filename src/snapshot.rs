@@ -147,25 +147,6 @@ pub fn describe_machine(
     obj
 }
 
-fn vm_memory_skills(memory_dir: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(memory_dir.join("skills")) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if !p.is_file() {
-                return None;
-            }
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".md").map(str::to_string)
-        })
-        .collect();
-    names.sort();
-    names
-}
-
 fn read_trimmed_capped(path: &Path, max_chars: usize) -> String {
     let Ok(raw) = fs::read_to_string(path) else {
         return String::new();
@@ -212,7 +193,7 @@ pub fn read_vm_memory_summary(support: &Path, disk_path: &Path) -> Option<serde_
     let mem_path = memory_dir.join("MEMORY.md");
     let has_memory = !read_trimmed_capped(&mem_path, 16).is_empty();
     let has_soul = !read_trimmed_capped(&memory_dir.join("SOUL.md"), 16).is_empty();
-    let skills = vm_memory_skills(&memory_dir);
+    let skills = crate::memory::list_skill_names(&memory_dir);
     let overridden = crate::plugin::has_machine_override(disk_path, "vmm-memory");
     if !has_memory && !has_soul && skills.is_empty() && !overridden {
         return None;
@@ -241,7 +222,7 @@ pub fn read_vm_memory_bootstrap(support: &Path, disk_path: &Path) -> Option<serd
     let memory_dir = disk_path.parent()?.join("memory");
     let soul = read_trimmed_capped(&memory_dir.join("SOUL.md"), 4_096);
     let memory = read_trimmed_capped(&memory_dir.join("MEMORY.md"), 4_096);
-    let skills = vm_memory_skills(&memory_dir);
+    let skills = crate::memory::list_skill_names(&memory_dir);
     if soul.is_empty() && memory.is_empty() && skills.is_empty() {
         return None;
     }
@@ -800,11 +781,17 @@ fn installed(disk: &Path) -> Result<()> {
 }
 
 fn place(src: &Path, dest: &Path) -> Result<()> {
-    let tmp = crate::partial_path(dest);
-    copy_sparse(src, &tmp)
-        .map_err(|err| anyhow!("cannot copy {} to {}: {err}", src.display(), dest.display()))?;
-    fs::rename(&tmp, dest)?;
-    Ok(())
+    let tmp = crate::unique_partial_path(dest);
+    let res = (|| -> Result<()> {
+        copy_sparse(src, &tmp)
+            .map_err(|err| anyhow!("cannot copy {} to {}: {err}", src.display(), dest.display()))?;
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 const FIRST: &str = "My Debian";

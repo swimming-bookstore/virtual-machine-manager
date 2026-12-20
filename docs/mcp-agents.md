@@ -24,7 +24,7 @@ Add `virtual-machine-worker` with the `mcp` subcommand to your MCP client config
 
 For agents that support **Agent Skills** and **Antigravity Plugins**:
 - Repository Agent Skill: [`.agents/skills/virtual-machine/SKILL.md`](../.agents/skills/virtual-machine/SKILL.md)
-- Global Antigravity Plugin (enforces the **VM-First Isolated Sandbox Rule** globally across all sessions, even when no host workspace is open): copy or symlink [`integrations/antigravity/virtual-machine-manager`](../integrations/antigravity/virtual-machine-manager) to `~/.gemini/config/plugins/virtual-machine-manager`.
+- Global Antigravity Plugin (enforces the **VM-First Isolated Sandbox Rule** globally across all sessions, even when no host workspace is open): copy (`cp -RL`) or symlink [`integrations/antigravity/virtual-machine-manager`](../integrations/antigravity/virtual-machine-manager) to `~/.gemini/config/plugins/virtual-machine-manager`.
 
 ---
 
@@ -77,7 +77,7 @@ Bundled out of the box, **`vmm-memory`** adds **`virtual_machine_memory`** so an
 
 - **Stored with the VM (`machines/<VM>/memory/`):** Human-editable `MEMORY.md` (~4 KB budget), `SOUL.md` (maintenance rules), `skills/*.md` (verified upgrade/maintenance runbooks), and `daily/YYYY-MM-DD.md` change logs indexed locally with SQLite WAL + FTS5 BM25 (`memory.sqlite`).
 - **Automatic MCP discovery & session bootstrap:** `virtual_machine_list` surfaces each VM's `memory` summary, and `virtual_machine_exec` auto-injects `SOUL.md` + `MEMORY.md` once on first interaction if the agent did not call `virtual_machine_memory(action: "bootstrap")` first.
-- **Per-VM toggle & fork sync:** Toggle per VM in **Inspector ▸ Memory (`⌥⌘5`)**; forking a VM checkpoints SQLite WAL and copies `memory/` into the clone. See [`plugins/vmm-memory/README.md`](../plugins/vmm-memory/README.md).
+- **Per-VM toggle & fork sync:** Toggle per VM in **Inspector ▸ Memory (`⌥⌘7`)**; forking a VM checkpoints SQLite WAL and copies `memory/` into the clone. See [`plugins/vmm-memory/README.md`](../plugins/vmm-memory/README.md).
 
 ### Official Plugin: Live VirtioFS Folder Sharing (`plugins/vmm-share`)
 Bundled out of the box, **`vmm-share`** adds **`virtual_machine_share`** (`list`, `add`, `remove`, `toggle`, `enable_vm`, `disable_vm`) backed by Apple `Virtualization.framework`'s `VZMultipleDirectoryShare` so Mac folders can be shared, toggled, or unshared **on the fly while a VM is running** without restarting:
@@ -87,9 +87,9 @@ Bundled out of the box, **`vmm-share`** adds **`virtual_machine_share`** (`list`
 ### Official Plugin: Persisted & Ephemeral Port Forwards (`plugins/vmm-ports`)
 Bundled out of the box, **`vmm-ports`** exposes **`virtual_machine_port_forward`** (`list`, `add`/`open`, `remove`/`close`, `toggle`, `enable_vm`, `disable_vm`) storing persisted `127.0.0.1:<hostPort> → <guestPort>` rules in `machines/<VM>/ports.json` (or session-only tunnels when `persist: false`) and supervising background SSH tunnels automatically whenever the VM is running inside Virtual Machine Manager:
 
-- **Global & per-VM toggle:** Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Port Forwards (`⌥⌘7`)** (with one-click **Open in Browser**). See [`plugins/vmm-ports/README.md`](../plugins/vmm-ports/README.md).
+- **Global & per-VM toggle:** Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Port Forwards (`⌥⌘5`)** (with one-click **Open in Browser**). See [`plugins/vmm-ports/README.md`](../plugins/vmm-ports/README.md).
 
 ### Official Plugin: Instant APFS Checkpoints (`plugins/vmm-checkpoints`)
 Bundled out of the box, **`vmm-checkpoints`** adds **`virtual_machine_checkpoint`** (`list`, `create`, `restore`, `delete`, `enable_vm`, `disable_vm`) for `~10ms` zero-copy APFS `clonefile(2)` full-VM snapshots (`disk.img`, `nvram.bin`, `machine-id`, hardware/share/port sidecars, and live/paused `.vzvmsave` RAM state) and in-place rollback:
 
-- **Works while running, paused, or stopped:** On running VMs, Rust flushes guest buffers over SSH (`sync`), coordinates a sub-second hypervisor freeze + RAM state save + ~10 ms APFS clone, and resumes automatically (and auto-resumes on live rollback). Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Checkpoints (`⌥⌘8`)**. See [`plugins/vmm-checkpoints/README.md`](../plugins/vmm-checkpoints/README.md).
+- **Works while running, paused, or stopped:** On running VMs, Rust flushes guest buffers over SSH (`sync`), coordinates a sub-second hypervisor freeze + RAM state save + ~10 ms APFS clone, and resumes automatically (and auto-resumes on live rollback). Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Checkpoints (`⌥⌘3`)**. See [`plugins/vmm-checkpoints/README.md`](../plugins/vmm-checkpoints/README.md).

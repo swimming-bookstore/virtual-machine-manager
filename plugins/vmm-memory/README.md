@@ -18,7 +18,7 @@ Stored beside `disk.img`, `hardware.json`, `shares.json`, and `plugins.json`:
 2. **Visible in `virtual_machine_list`:** Whenever a VM has maintenance memory files, `virtual_machine_list` includes `"memory": { "enabled": true, "hasMemory": ..., "hasSoul": ..., "skills": [...], "summary": "..." }`.
 3. **Automatic first-command bootstrap:** If an agent runs `virtual_machine_exec` (or `virtual_machine_console` with input) on a VM before calling `virtual_machine_memory(action: "bootstrap")`, `McpServer` automatically attaches `"vmMemory"` (`SOUL.md`, `MEMORY.md`, and `skills` names) once for that session.
 4. **Automatic lifecycle sync:** Renaming or deleting a VM moves or deletes `machines/<VM>/memory/` automatically with the VM folder. Forking a VM via `cloneFrom` checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) and copies `memory/` into the forked VM.
-5. **Per-VM toggle:** Toggle **Memory** per virtual machine in **Inspector ▸ Memory (`⌥⌘5`)** or via CLI:
+5. **Per-VM toggle:** Toggle **Memory** per virtual machine in **Inspector ▸ Memory (`⌥⌘7`)** or via CLI:
    ```sh
    virtual-machine-worker plugin disable vmm-memory --vm "Disposable VM"
    virtual-machine-worker plugin enable vmm-memory --vm "My Debian Anki"

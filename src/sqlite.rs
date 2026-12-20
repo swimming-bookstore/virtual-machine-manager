@@ -159,6 +159,29 @@ impl Db {
     pub fn checkpoint_truncate(&self) -> Result<()> {
         self.exec("PRAGMA wal_checkpoint(TRUNCATE);")
     }
+
+    pub fn with_immediate_tx<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.exec("BEGIN IMMEDIATE;")?;
+        match f() {
+            Ok(val) => {
+                self.exec("COMMIT;")?;
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = self.exec("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn vacuum_into(&self, dest: &Path) -> Result<()> {
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| anyhow!("non-UTF-8 SQLite destination path: {}", dest.display()))?;
+        let mut stmt = self.prepare("VACUUM INTO ?1;")?;
+        stmt.bind_str(1, dest_str)?;
+        stmt.run()
+    }
 }
 
 impl Drop for Db {

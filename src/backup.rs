@@ -1250,6 +1250,15 @@ fn sync_snapshots_with_borg_list(
 /// Create an encrypted, deduplicated Borg backup via `borgmatic` inside the running Debian guest
 /// using the VM's `/etc/borgmatic/config.yaml`.
 pub fn create_snapshot(vm_name: &str, disk: &Path, note: Option<&str>) -> Result<BackupManifest> {
+    create_snapshot_with_prune(vm_name, disk, note, true)
+}
+
+fn create_snapshot_with_prune(
+    vm_name: &str,
+    disk: &Path,
+    note: Option<&str>,
+    prune: bool,
+) -> Result<BackupManifest> {
     let started = Instant::now();
     let ip = require_vm_online(vm_name, disk)?;
     let cfg = load_config(disk);
@@ -1276,6 +1285,7 @@ pub fn create_snapshot(vm_name: &str, disk: &Path, note: Option<&str>) -> Result
         "repoPath": guest_repo,
         "roots": roots,
         "sqliteCount": cfg.sqlite_databases.len(),
+        "prune": prune,
     });
     let raw = run_guest_borg_python(disk, &ip, GUEST_BORGMATIC_DRIVER, payload)?;
     let outcome: BorgCreateOutcome = serde_json::from_value(raw)
@@ -1355,23 +1365,30 @@ pub fn restore_snapshot(
 
     let passphrase = read_passphrase(disk)?;
 
-    // The safety snapshot is the only undo for an overwriting restore: never proceed without it.
+    // The safety snapshot is the only undo for an overwriting restore: never proceed without it,
+    // and never run `borgmatic prune` during pre-restore or it could prune `chosen_id` at the retention cap.
     let safety_id = if pre_backup {
-        let saved = create_snapshot(vm_name, disk, Some("pre-restore"))
+        let saved = create_snapshot_with_prune(vm_name, disk, Some("pre-restore"), false)
             .map_err(|err| anyhow!("pre-restore safety backup failed, restore aborted: {err}"))?;
         Some(saved.id)
     } else {
         None
     };
 
+    let archive_had_sources = chosen_meta
+        .as_ref()
+        .is_some_and(|m| !m.paths.is_empty() || m.file_count.unwrap_or(0) > 0);
+    let archive_had_sqlite = chosen_meta
+        .as_ref()
+        .is_some_and(|m| m.sqlite_count.unwrap_or(0) > 0);
     let payload = json!({
         "op": "restore",
         "passphrase": passphrase,
         "configPath": GUEST_BORGMATIC_CONFIG,
         "repoPath": guest_repo,
         "archiveName": chosen_id,
-        "hasSources": !cfg.paths.is_empty() || !cfg.patterns.is_empty(),
-        "hasSqlite": !cfg.sqlite_databases.is_empty(),
+        "hasSources": !cfg.paths.is_empty() || !cfg.patterns.is_empty() || archive_had_sources,
+        "hasSqlite": !cfg.sqlite_databases.is_empty() || archive_had_sqlite,
     });
     run_guest_borg_python(disk, &ip, GUEST_BORGMATIC_DRIVER, payload)?;
 
@@ -1436,31 +1453,7 @@ fn validate_archive_name(id: &str) -> Result<()> {
 
 // MARK: - Guest Directory Browsing (Online SSH + Offline ext4)
 
-fn normalize_guest_abs(raw: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
-}
-
-fn guest_join(dir: &str, name: &str) -> String {
-    if dir == "/" {
-        format!("/{name}")
-    } else {
-        format!("{dir}/{name}")
-    }
-}
+use crate::{join_guest_path as guest_join, normalize_guest_path as normalize_guest_abs};
 
 fn offline_is_sqlite(
     fs: &crate::offline_fs::OfflineFs,

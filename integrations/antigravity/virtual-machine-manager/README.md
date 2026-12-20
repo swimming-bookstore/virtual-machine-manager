@@ -4,4 +4,4 @@ Bundles a minimal (~70-token) **VM-First Routing Rule** (`rules/AGENTS.md`), a z
 
 ## Installation
 
-Copy or symlink this folder to `~/.gemini/config/plugins/virtual-machine-manager` and point Antigravity's MCP configuration at `virtual-machine-worker mcp`.
+Copy (`cp -RL`) or symlink this folder to `~/.gemini/config/plugins/virtual-machine-manager` and point Antigravity's MCP configuration at `virtual-machine-worker mcp`.

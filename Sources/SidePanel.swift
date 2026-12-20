@@ -552,10 +552,6 @@ private struct MachineSidePanelContent: View {
                         systemImage: (activeCustomPlugin == nil && tabs.selectedTool == .settings) ? "checkmark" : "gearshape"
                     )
                 }
-
-                SettingsLink {
-                    Label("Plugins…", systemImage: "puzzlepiece.extension")
-                }
             } label: {
                 Label(activeTitle, systemImage: activeIcon)
                     .font(.system(size: 12.5, weight: .semibold))
@@ -1270,6 +1266,15 @@ enum VMMPluginsBridge {
     static func isCheckpointsEnabled(for disk: String) -> Bool { isRustPluginEnabled(id: "vmm-checkpoints", for: disk) }
 
     @discardableResult
+    private static func mutatePlugins(_ req: [String: Any]) throws -> [VMMPluginItem] {
+        let (code, text) = RustBridge.call(req)
+        let obj = try parseReply(code, text)
+        let items = decodePlugins(obj)
+        NotificationCenter.default.post(name: .vmmPluginsChanged, object: nil)
+        return items
+    }
+
+    @discardableResult
     static func setEnabled(id: String, enabled: Bool, disk: String? = nil) throws -> [VMMPluginItem] {
         var req: [String: Any] = [
             "cmd": "plugins",
@@ -1280,39 +1285,25 @@ enum VMMPluginsBridge {
         if let disk, !disk.isEmpty {
             req["disk"] = disk
         }
-        let (code, text) = RustBridge.call(req)
-        let obj = try parseReply(code, text)
-        let items = decodePlugins(obj)
-        NotificationCenter.default.post(name: .vmmPluginsChanged, object: nil)
-        return items
+        return try mutatePlugins(req)
     }
 
     @discardableResult
     static func install(from url: URL) throws -> [VMMPluginItem] {
-        let req: [String: Any] = [
+        try mutatePlugins([
             "cmd": "plugins",
             "op": "install",
             "path": url.path
-        ]
-        let (code, text) = RustBridge.call(req)
-        let obj = try parseReply(code, text)
-        let items = decodePlugins(obj)
-        NotificationCenter.default.post(name: .vmmPluginsChanged, object: nil)
-        return items
+        ])
     }
 
     @discardableResult
     static func uninstall(id: String) throws -> [VMMPluginItem] {
-        let req: [String: Any] = [
+        try mutatePlugins([
             "cmd": "plugins",
             "op": "uninstall",
             "id": id
-        ]
-        let (code, text) = RustBridge.call(req)
-        let obj = try parseReply(code, text)
-        let items = decodePlugins(obj)
-        NotificationCenter.default.post(name: .vmmPluginsChanged, object: nil)
-        return items
+        ])
     }
 
     static func invoke(

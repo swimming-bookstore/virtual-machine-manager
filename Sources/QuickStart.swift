@@ -946,7 +946,7 @@ final class Wizard: ObservableObject {
     }
 
     private func byteCount(_ n: Double) -> String {
-        RustBridge.unpackShort(vmm_format_bytes(n))
+        RustBridge.formatBytes(n)
     }
 }
 

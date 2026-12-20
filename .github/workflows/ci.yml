@@ -9,6 +9,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build-and-test:
     name: macOS Build & Tests
@@ -31,28 +34,8 @@ jobs:
       - name: Build Native macOS App Bundle (-warnings-as-errors)
         run: ./build-macos.sh
 
-      - name: Compile Swift Test Suites (-warnings-as-errors)
-        run: |
-          mkdir -p .build target/swift-module-cache target/swift-pch
-          swiftc -warnings-as-errors -disable-sandbox \
-            -module-cache-path target/swift-module-cache \
-            -pch-output-dir target/swift-pch \
-            -target "$(uname -m)-apple-macosx14.0" \
-            -import-objc-header Sources/Bridge.h \
-            -framework SwiftUI -framework Combine -framework AppKit -framework Virtualization -lsqlite3 \
-            -o .build/vmm-ui-snapshots \
-            Sources/LibraryModel.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/GuestSession.swift Sources/Install.swift \
-            Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/GlassComponents.swift Sources/SidePanel.swift Sources/InspectorPanes.swift \
-            Sources/ControlServer.swift tests/ui_snapshots.swift \
-            target/release/libvirtual_machine_worker.a
-          swiftc -warnings-as-errors -disable-sandbox \
-            -module-cache-path target/swift-module-cache \
-            -pch-output-dir target/swift-pch \
-            -target "$(uname -m)-apple-macosx14.0" \
-            -import-objc-header Sources/Bridge.h \
-            -framework SwiftUI -framework Combine -framework AppKit -framework Virtualization -lsqlite3 \
-            -o .build/vmm-app-tests \
-            Sources/LibraryModel.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/GuestSession.swift Sources/Install.swift \
-            Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/GlassComponents.swift Sources/SidePanel.swift Sources/InspectorPanes.swift \
-            Sources/ControlServer.swift tests/app_test.swift \
-            target/release/libvirtual_machine_worker.a
+      - name: Compile UI Snapshot Test Suite (-warnings-as-errors)
+        run: ./scripts/test-ui-snapshots.sh --build-only
+
+      - name: Compile & Run Isolated Swift Integration Tests (-warnings-as-errors)
+        run: ./scripts/test-app.sh

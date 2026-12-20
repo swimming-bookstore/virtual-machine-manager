@@ -97,15 +97,19 @@ trap cleanup EXIT
 info "Downloading Virtual Machine Manager v${VERSION} (${ARCH})..."
 curl -fL --progress-bar "$ZIP_URL" -o "${TMP_DIR}/${ZIP_NAME}"
 
-# 3. Verify SHA-256 checksum when published alongside release
-if curl -fsSL "$SHA_URL" -o "${TMP_DIR}/${ZIP_NAME}.sha256" 2>/dev/null; then
-  EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/${ZIP_NAME}.sha256")"
-  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ZIP_NAME}" | awk '{print $1}')"
-  if [ -n "$EXPECTED_SHA" ] && [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-    err "SHA-256 checksum mismatch! Expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}."
-  fi
-  ok "Verified SHA-256 checksum (${ACTUAL_SHA:0:12}…)"
+# 3. Verify SHA-256 checksum (fail closed if missing or mismatched)
+if ! curl -fsSL "$SHA_URL" -o "${TMP_DIR}/${ZIP_NAME}.sha256"; then
+  err "Failed to download SHA-256 checksum from ${SHA_URL} (aborting unverified install)."
 fi
+EXPECTED_SHA="$(awk '{print tolower($1)}' "${TMP_DIR}/${ZIP_NAME}.sha256")"
+ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ZIP_NAME}" | awk '{print tolower($1)}')"
+if [[ ! "$EXPECTED_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+  err "Invalid SHA-256 checksum file at ${SHA_URL}."
+fi
+if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+  err "SHA-256 checksum mismatch! Expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}."
+fi
+ok "Verified SHA-256 checksum (${ACTUAL_SHA:0:12}…)"
 
 # 4. Extract and install into /Applications (or ~/Applications if unwritable)
 info "Extracting ${APP_NAME}..."
@@ -121,6 +125,9 @@ if [ ! -w "$INSTALL_DIR" ]; then
 fi
 
 DEST="${INSTALL_DIR}/${APP_NAME}"
+if pgrep -x "virtual-machine-manager" >/dev/null 2>&1; then
+  err "Virtual Machine Manager is currently running. Quit the app first so running VMs can pause cleanly, then re-run this installer."
+fi
 if [ -d "$DEST" ]; then
   info "Replacing existing installation at ${DEST}..."
   rm -rf "$DEST"

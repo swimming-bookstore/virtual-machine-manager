@@ -359,10 +359,12 @@ final class ControlServer {
             }
 
         case "delete":
-            if let err = library.removeHeadless(disk) {
-                done(["ok": false, "error": err])
-            } else {
-                done(["ok": true, "deleted": name, "key": key])
+            library.removeHeadless(disk) { err in
+                if let err {
+                    done(["ok": false, "error": err])
+                } else {
+                    done(["ok": true, "deleted": name, "key": key])
+                }
             }
 
         case "rename":

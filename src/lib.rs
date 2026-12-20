@@ -53,14 +53,32 @@ pub(crate) fn partial_path(dest: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+pub(crate) fn unique_partial_path(dest: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(format!(".partial.{}-{n}", std::process::id()));
+    PathBuf::from(os)
+}
+
 pub(crate) fn write_atomic(dest: &Path, body: &[u8]) -> Result<()> {
-    let tmp = partial_path(dest);
-    let mut file = File::create(&tmp)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, dest)?;
-    Ok(())
+    let tmp = unique_partial_path(dest);
+    let res = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
 }
 
 pub(crate) fn le_u32(buf: &[u8], at: usize) -> Option<u32> {
@@ -69,6 +87,50 @@ pub(crate) fn le_u32(buf: &[u8], at: usize) -> Option<u32> {
 
 pub(crate) fn le_u64(buf: &[u8], at: usize) -> Option<u64> {
     buf.get(at..at + 8)?.try_into().ok().map(u64::from_le_bytes)
+}
+
+pub(crate) fn short_sha256_hex(prefix: &str, data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(data);
+    format!("{prefix}{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+}
+
+/// Howard Hinnant's civil-from-days algorithm: zero-dependency UTC `(year, month, day)`.
+pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+/// Collapse `.`, `..`, and empty segments into an absolute guest path that never escapes `/`.
+pub(crate) fn normalize_guest_path(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+pub(crate) fn join_guest_path(dir: &str, name: &str) -> String {
+    if dir == "/" {
+        format!("/{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
 }
 
 /// Standard RFC 4648 base64 encoder (zero extra crate dependencies).

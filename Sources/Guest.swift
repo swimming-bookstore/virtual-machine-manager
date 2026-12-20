@@ -104,6 +104,28 @@ enum RustBridge {
             alpha: CGFloat(rgba & 0xFF) / 255.0
         )
     }
+
+    /// Format byte counts via Rust (`vmm_format_bytes`).
+    static func formatBytes(_ n: Double, fallback: String = "") -> String {
+        unpackOptionalShort(vmm_format_bytes(n)) ?? fallback
+    }
+
+    /// "Today, 18:02", "Yesterday, 18:00", "Dec 9, 18:01", or "Dec 9, 2025" for older years.
+    static func formatRelativeDate(_ epochSec: UInt64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(epochSec))
+        let cal = Calendar.current
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if cal.isDateInToday(date) {
+            return "Today, \(time)"
+        }
+        if cal.isDateInYesterday(date) {
+            return "Yesterday, \(time)"
+        }
+        if cal.isDate(date, equalTo: Date(), toGranularity: .year) {
+            return "\(date.formatted(.dateTime.month(.abbreviated).day())), \(time)"
+        }
+        return date.formatted(.dateTime.month(.abbreviated).day().year())
+    }
 }
 
 /// Shared window sizes across scenes and views.

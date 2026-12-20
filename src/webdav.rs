@@ -640,33 +640,12 @@ fn is_macos_synthetic_probe(norm_path: &str) -> bool {
         )
 }
 
-/// Collapse `.`, `..`, and empty segments into an absolute path that can never escape `/`.
-fn normalize_guest_path(raw: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            other => parts.push(other),
-        }
-    }
-    format!("/{}", parts.join("/"))
-}
+use crate::{join_guest_path, normalize_guest_path};
 
 fn parent_guest_path(norm: &str) -> String {
     match norm.rsplit_once('/') {
         Some((parent, _)) if !parent.is_empty() => parent.to_string(),
         _ => "/".to_string(),
-    }
-}
-
-fn join_guest_path(dir: &str, name: &str) -> String {
-    if dir == "/" {
-        format!("/{name}")
-    } else {
-        format!("{dir}/{name}")
     }
 }
 
@@ -771,7 +750,6 @@ fn parse_byte_range(header: &str, total: u64) -> Option<(u64, u64)> {
     }
 }
 
-/// Howard Hinnant's civil-from-days algorithm: zero-dependency UTC date formatting.
 fn civil_from_epoch(epoch_sec: i64) -> (i64, u32, u32, u32, u32, u32, usize) {
     let secs = epoch_sec.max(0);
     let days = secs.div_euclid(86_400);
@@ -780,17 +758,7 @@ fn civil_from_epoch(epoch_sec: i64) -> (i64, u32, u32, u32, u32, u32, usize) {
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
     let wday = ((days + 4).rem_euclid(7)) as usize; // 1970-01-01 was Thursday (4)
-
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let year = y + if m <= 2 { 1 } else { 0 };
+    let (year, m, d) = crate::civil_from_days(days);
     (year, m, d, hour, min, sec, wday)
 }
 
