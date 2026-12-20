@@ -1628,19 +1628,7 @@ struct MachineCheckpointsView: View {
     }
 
     private func formatCheckpointDate(_ epochSec: UInt64) -> String {
-        let date = Date(timeIntervalSince1970: TimeInterval(epochSec))
-        let cal = Calendar.current
-        let time = date.formatted(date: .omitted, time: .shortened)
-        if cal.isDateInToday(date) {
-            return "Today, \(time)"
-        }
-        if cal.isDateInYesterday(date) {
-            return "Yesterday, \(time)"
-        }
-        if cal.isDate(date, equalTo: Date(), toGranularity: .year) {
-            return "\(date.formatted(.dateTime.month(.abbreviated).day())), \(time)"
-        }
-        return date.formatted(.dateTime.month(.abbreviated).day().year())
+        RustBridge.formatRelativeDate(epochSec)
     }
 
     private func reloadCheckpoints() {

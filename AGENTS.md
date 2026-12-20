@@ -54,13 +54,5 @@ Follow Apple's official [Human Interface Guidelines — Patterns](https://develo
   ```
 - **Run full Swift integration tests** (auto-isolated to temp `VMM_DIR` in `tests/app_test.swift`):
   ```sh
-  swiftc -warnings-as-errors -disable-sandbox \
-    -module-cache-path target/swift-module-cache -pch-output-dir target/swift-pch \
-    -target "$(uname -m)-apple-macosx14.0" -import-objc-header Sources/Bridge.h \
-    -framework SwiftUI -framework Combine -framework AppKit -framework Virtualization -lsqlite3 \
-    -o .build/vmm-app-tests \
-    Sources/LibraryModel.swift Sources/Welcome.swift Sources/QuickStart.swift Sources/Guest.swift Sources/GuestSession.swift Sources/Install.swift \
-    Sources/Shell.swift Sources/Backups.swift Sources/Updates.swift Sources/GlassComponents.swift Sources/SidePanel.swift Sources/InspectorPanes.swift \
-    Sources/ControlServer.swift tests/app_test.swift target/release/libvirtual_machine_worker.a
-  .build/vmm-app-tests
+  ./scripts/test-app.sh
   ```

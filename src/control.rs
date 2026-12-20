@@ -540,6 +540,15 @@ fn handle_control(inner: &Inner, req: &Value) -> Result<Value> {
             Ok(attach_machine_to_reply(&inner.support, target_disk, &post))
         }
         "delete" => {
+            if snapshot::is_delete_protected(Path::new(&entry.disk)) {
+                return Ok(json!({
+                    "ok": false,
+                    "error": format!(
+                        "Virtual machine '{}' is delete-protected. Unlock delete protection first.",
+                        entry.name
+                    )
+                }));
+            }
             let post = ask_host(
                 inner,
                 json!({

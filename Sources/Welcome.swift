@@ -161,8 +161,8 @@ struct FuzzyMatchResult: Equatable {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return FuzzyMatchResult(score: 0, matchedIndices: []) }
         let chars = Array(text)
-        let lowerChars = Array(text.lowercased())
-        let qChars = Array(trimmed.lowercased())
+        let lowerChars = chars.map { String($0).lowercased() }
+        let qChars = Array(trimmed).map { String($0).lowercased() }
         var qi = 0
         var score = 0
         var prev = -2
@@ -1359,37 +1359,23 @@ private struct WorkspaceLeftSidebar: View {
 
             Divider()
 
-            // Pinned Footer: [ + New ] + [ 🧩 Plugins ]
-            HStack(spacing: 8) {
-                Button {
-                    library.cloneNew()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("New")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 22)
-                }
-                .vmmGlassButtonStyle(shape: .capsule)
-                .controlSize(.small)
-                .disabled(!library.snapshotReady || library.cloning || library.naming)
-                .help("New Virtual Machine (⇧⌘N)")
-
-                SettingsLink {
-                    Image(systemName: "puzzlepiece.extension")
+            // Pinned Footer: [ + New ]
+            Button {
+                library.cloneNew()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("New")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .frame(width: 26, height: 26)
-                        .vmmGlassCircleSurface()
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .help("Plugins (⌘,)")
-                .accessibilityLabel("Plugins")
+                .frame(maxWidth: .infinity)
+                .frame(height: 22)
             }
+            .vmmGlassButtonStyle(shape: .capsule)
+            .controlSize(.small)
+            .disabled(!library.snapshotReady || library.cloning || library.naming)
+            .help("New Virtual Machine (⇧⌘N)")
             .padding(10)
         }
         .background(

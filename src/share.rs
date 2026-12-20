@@ -6,9 +6,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
@@ -61,10 +59,7 @@ pub fn has_mux_marker(disk: &Path) -> bool {
 /// True when the `vmm-share` plugin is enabled globally and for `disk` (defaults to `true`
 /// when `disk` is outside a managed support directory, such as isolated unit tests).
 pub fn is_plugin_enabled_for_disk(disk: &Path) -> bool {
-    let Some(support) = crate::ssh::support_dir_for_disk(disk) else {
-        return true;
-    };
-    crate::plugin::is_enabled_or_default(&support, disk, PLUGIN_ID)
+    crate::plugin::is_enabled_for_disk(disk, PLUGIN_ID)
 }
 
 pub fn load(disk: &Path) -> Vec<SharedFolder> {
@@ -268,7 +263,9 @@ pub fn clean_host_dir(raw: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("hostPath cannot be empty");
     }
-    let expanded = if let Some(rest) = trimmed.strip_prefix("~/") {
+    let expanded = if trimmed == "~" {
+        std::env::var("HOME").unwrap_or_else(|_| trimmed.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
             format!("{}/{rest}", home.trim_end_matches('/'))
         } else {
@@ -286,14 +283,34 @@ pub fn clean_host_dir(raw: &str) -> Result<String> {
     if !canonical.is_dir() {
         bail!("hostPath must be a directory: {}", canonical.display());
     }
-    if canonical == Path::new("/") {
-        bail!("sharing the root directory '/' is not allowed");
+    if canonical == Path::new("/")
+        || canonical == Path::new("/Users")
+        || canonical == Path::new("/System/Volumes/Data/Users")
+    {
+        bail!("sharing '{}' is not allowed", canonical.display());
     }
     if let Ok(home) = std::env::var("HOME") {
-        let ssh_dir = Path::new(&home).join(".ssh");
+        let home_path = PathBuf::from(&home);
+        let home_canonical = fs::canonicalize(&home_path).unwrap_or(home_path);
+        if canonical == home_canonical || home_canonical.starts_with(&canonical) {
+            bail!("sharing the entire home directory (or its parent) is not allowed; share a specific subfolder instead");
+        }
+        let ssh_dir = home_canonical.join(".ssh");
         let ssh_dir = fs::canonicalize(&ssh_dir).unwrap_or(ssh_dir);
         if canonical.starts_with(&ssh_dir) {
             bail!("sharing ~/.ssh is not allowed");
+        }
+    }
+    let support = crate::support_dir();
+    let support_canonical = fs::canonicalize(&support).unwrap_or(support);
+    if canonical == support_canonical || support_canonical.starts_with(&canonical) {
+        bail!("sharing the Virtual Machine Manager data directory is not allowed");
+    }
+    for sub in ["ssh", "plugins", "machines", "snapshots"] {
+        let sub_dir = support_canonical.join(sub);
+        let sub_canonical = fs::canonicalize(&sub_dir).unwrap_or(sub_dir);
+        if canonical.starts_with(&sub_canonical) {
+            bail!("sharing Virtual Machine Manager internal '{sub}' directory is not allowed");
         }
     }
     Ok(canonical.display().to_string())
@@ -342,16 +359,7 @@ pub fn clean_guest_path(raw: &str) -> Result<String> {
 }
 
 pub fn clone_vm_shares(vmm_dir: &Path, from_vm: &str, to_vm: &str) {
-    if let (Ok(src_m), Ok(dst_m)) = (
-        crate::snapshot::resolve_machine(vmm_dir, from_vm),
-        crate::snapshot::resolve_machine(vmm_dir, to_vm),
-    ) {
-        let src_file = path(Path::new(&src_m.disk));
-        let dst_file = path(Path::new(&dst_m.disk));
-        if src_file.is_file() && !dst_file.exists() {
-            let _ = fs::copy(src_file, dst_file);
-        }
-    }
+    crate::plugin::clone_sidecar_file(vmm_dir, FILE, from_vm, to_vm);
 }
 
 pub fn tool_definition() -> Value {
@@ -524,22 +532,12 @@ fn default_guest_path_for(host: &str) -> Result<String> {
 }
 
 fn sync_live_if_running(vmm_dir: &Path, key: &str) -> Result<bool> {
-    let Some(res) = crate::control::try_send_control(
+    crate::plugin::sync_live_control(
         vmm_dir,
-        json!({"op": "sync-shares", "vm": key}),
-        Duration::from_secs(30),
-    ) else {
-        return Ok(false);
-    };
-    let reply = res?;
-    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-        let msg = reply
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("failed to synchronize live VirtioFS shares");
-        bail!("{msg}");
-    }
-    Ok(true)
+        "sync-shares",
+        key,
+        "failed to synchronize live VirtioFS shares",
+    )
 }
 
 fn build_status(vmm_dir: &Path, vm_name: &str, disk: &Path, live_synced: bool) -> Value {
@@ -591,28 +589,8 @@ pub fn invoke_cli(
             Ok(None)
         }
         Cmd::VmmEvent => {
-            let raw = match stdin_body {
-                Some(s) => s.to_string(),
-                None => {
-                    let mut buf = String::new();
-                    io::stdin().read_to_string(&mut buf)?;
-                    buf
-                }
-            };
-            if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
-                if val.get("event").and_then(Value::as_str) == Some("clone") {
-                    let from = val
-                        .get("fromKey")
-                        .and_then(Value::as_str)
-                        .or_else(|| val.get("fromName").and_then(Value::as_str));
-                    let to = val
-                        .get("toKey")
-                        .and_then(Value::as_str)
-                        .or_else(|| val.get("toName").and_then(Value::as_str));
-                    if let (Some(src), Some(dst)) = (from, to) {
-                        clone_vm_shares(vmm_dir, src, dst);
-                    }
-                }
+            if let Some((src, dst)) = crate::plugin::parse_clone_event_stdin(stdin_body)? {
+                clone_vm_shares(vmm_dir, &src, &dst);
             }
             Ok(None)
         }
@@ -624,11 +602,7 @@ pub fn invoke_cli(
 }
 
 pub fn run_cli(args: &[String]) -> Result<()> {
-    let default_dir = crate::support_dir();
-    if let Some(val) = invoke_cli(&default_dir, args, None)? {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    }
-    Ok(())
+    crate::plugin::run_cli_json(args, invoke_cli)
 }
 
 #[cfg(test)]
@@ -689,6 +663,13 @@ mod tests {
             }],
         )
         .is_err());
+
+        if let Ok(home) = std::env::var("HOME") {
+            if Path::new(&home).is_dir() {
+                assert!(clean_host_dir("~").is_err());
+                assert!(clean_host_dir(&home).is_err());
+            }
+        }
 
         assert!(save(
             &disk,

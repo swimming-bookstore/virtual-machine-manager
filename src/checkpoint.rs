@@ -58,10 +58,7 @@ pub fn root_dir(disk: &Path) -> PathBuf {
 }
 
 pub fn is_plugin_enabled_for_disk(disk: &Path) -> bool {
-    let Some(support) = crate::ssh::support_dir_for_disk(disk) else {
-        return true;
-    };
-    crate::plugin::is_enabled_or_default(&support, disk, PLUGIN_ID)
+    crate::plugin::is_enabled_for_disk(disk, PLUGIN_ID)
 }
 
 pub fn list(disk: &Path) -> Vec<CheckpointEntry> {
@@ -217,8 +214,18 @@ fn create_internal(
             );
         }
     }
+    let is_auto_pre_restore =
+        label.map(str::trim) == Some(AUTO_PRE_RESTORE_NAME);
     let existing = list(disk);
-    if existing.len() >= MAX_CHECKPOINTS {
+    let retained_count = if is_auto_pre_restore {
+        existing
+            .iter()
+            .filter(|cp| cp.name != AUTO_PRE_RESTORE_NAME)
+            .count()
+    } else {
+        existing.len()
+    };
+    if retained_count >= MAX_CHECKPOINTS {
         bail!("at most {MAX_CHECKPOINTS} checkpoints are retained per virtual machine; delete an older checkpoint first");
     }
 
@@ -493,9 +500,12 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
                 .any(|c| c.id == id && c.name == AUTO_PRE_RESTORE_NAME);
 
             if pre_cp && !restoring_auto_slot && has_auto_checkpoint_headroom(disk) {
-                prune_auto_pre_restore(disk, None);
-                if list(disk).len() < MAX_CHECKPOINTS {
-                    if let Some(Ok(reply)) = crate::control::try_send_control(
+                let non_auto_count = list(disk)
+                    .iter()
+                    .filter(|c| c.name != AUTO_PRE_RESTORE_NAME)
+                    .count();
+                if non_auto_count < MAX_CHECKPOINTS {
+                    match crate::control::try_send_control(
                         vmm_dir,
                         json!({
                             "op": "checkpoint",
@@ -505,13 +515,32 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
                         }),
                         Duration::from_secs(30),
                     ) {
-                        let new_id = reply
-                            .get("checkpoint")
-                            .and_then(|c| c.get("id"))
-                            .and_then(Value::as_str);
-                        prune_auto_pre_restore(disk, new_id);
-                    } else if let Ok(created) = create(disk, Some(AUTO_PRE_RESTORE_NAME)) {
-                        prune_auto_pre_restore(disk, Some(&created.id));
+                        Some(Ok(reply)) => {
+                            if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+                                let msg = reply
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("failed to create pre-restore safety checkpoint");
+                                bail!("pre-restore safety checkpoint failed, restore aborted: {msg}");
+                            }
+                            let new_id = reply
+                                .get("checkpoint")
+                                .and_then(|c| c.get("id"))
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    anyhow!("pre-restore safety checkpoint failed, restore aborted: missing checkpoint ID")
+                                })?;
+                            prune_auto_pre_restore(disk, Some(new_id));
+                        }
+                        Some(Err(err)) => {
+                            bail!("pre-restore safety checkpoint failed, restore aborted: {err}");
+                        }
+                        None => {
+                            let created = create(disk, Some(AUTO_PRE_RESTORE_NAME)).map_err(|err| {
+                                anyhow!("pre-restore safety checkpoint failed, restore aborted: {err}")
+                            })?;
+                            prune_auto_pre_restore(disk, Some(&created.id));
+                        }
                     }
                 }
             }
@@ -643,11 +672,7 @@ pub fn invoke_cli(
 }
 
 pub fn run_cli(args: &[String]) -> Result<()> {
-    let default_dir = crate::support_dir();
-    if let Some(val) = invoke_cli(&default_dir, args, None)? {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    }
-    Ok(())
+    crate::plugin::run_cli_json(args, invoke_cli)
 }
 
 #[cfg(test)]
@@ -709,6 +734,20 @@ mod tests {
         assert!(crate::pause::is_paused(&disk));
         assert_eq!(fs::read(crate::pause::state(&disk))?, b"vz-ram-save-bytes");
         assert_eq!(fs::read(dir.join("machine-id"))?, b"vz-machine-id-bytes");
+
+        // Rolling `auto-pre-restore` can replace an existing `auto-pre-restore` slot even at MAX_CHECKPOINTS.
+        let old_auto = create(&disk, Some(AUTO_PRE_RESTORE_NAME))?;
+        while list(&disk).len() < MAX_CHECKPOINTS {
+            create(&disk, None)?;
+        }
+        assert_eq!(list(&disk).len(), MAX_CHECKPOINTS);
+        assert!(create(&disk, Some("user-extra")).is_err());
+        let new_auto = create(&disk, Some(AUTO_PRE_RESTORE_NAME))?;
+        prune_auto_pre_restore(&disk, Some(&new_auto.id));
+        let after = list(&disk);
+        assert_eq!(after.len(), MAX_CHECKPOINTS);
+        assert!(!after.iter().any(|c| c.id == old_auto.id));
+        assert!(after.iter().any(|c| c.id == new_auto.id));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

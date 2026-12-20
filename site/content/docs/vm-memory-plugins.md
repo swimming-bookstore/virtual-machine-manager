@@ -34,7 +34,7 @@ Virtual Machine Manager ships with **`vmm-memory`** (`plugins/vmm-memory`), an o
 <div class="callout tip">
 <div class="callout-title">100% Human-Editable Markdown</div>
 
-You can edit `SOUL.md`, `MEMORY.md`, or any file in `skills/` directly in your favorite text editor or **Inspector ▸ Memory (`⌥⌘5`)**. `vmm-memory` automatically detects external file changes and re-indexes `memory.sqlite` on the next read or search.
+You can edit `SOUL.md`, `MEMORY.md`, or any file in `skills/` directly in your favorite text editor or **Inspector ▸ Memory (`⌥⌘7`)**. `vmm-memory` automatically detects external file changes and re-indexes `memory.sqlite` on the next read or search.
 
 </div>
 
@@ -105,7 +105,7 @@ Search across semantic memory, skills, and daily logs using SQLite FTS5 BM25:
 
 ### Enabling or Disabling Memory Per VM
 
-Toggle **Memory** per VM in **Inspector ▸ Memory (`⌥⌘5`)**, or from the command line (for example, disabling memory on short-lived throwaway test VMs):
+Toggle **Memory** per VM in **Inspector ▸ Memory (`⌥⌘7`)**, or from the command line (for example, disabling memory on short-lived throwaway test VMs):
 
 ```bash
 virtual-machine-worker plugin disable vmm-memory --vm "Disposable CI Sandbox"
@@ -120,10 +120,10 @@ Out of the box, `virtual-machine-manager.app` ships four zero-daemon Rust plugin
 
 | Plugin ID | Inspector Tab | MCP Tool | Purpose |
 | :--- | :--- | :--- | :--- |
-| `vmm-memory` | **Memory (`⌥⌘5`)** | `virtual_machine_memory` | Human-editable `SOUL.md`, `MEMORY.md`, `skills/*.md`, and daily logs with SQLite FTS5 search. |
+| `vmm-checkpoints` | **Checkpoints (`⌥⌘3`)** | `virtual_machine_checkpoint` | Instant ~10ms APFS `clonefile(2)` full-VM disk + RAM-state snapshots & rollback. |
+| `vmm-ports` | **Port Forwards (`⌥⌘5`)** | `virtual_machine_port_forward` | Persisted (`ports.json`) or ephemeral (`persist: false`) `127.0.0.1:<hostPort> → <guestPort>` SSH tunnels supervised automatically on VM boot/resume. |
 | `vmm-share` | **Shared Folders (`⌥⌘6`)** | `virtual_machine_share` | Zero-reboot live VirtioFS Mac folder sharing via `VZMultipleDirectoryShare` (`0 ms`). |
-| `vmm-ports` | **Port Forwards (`⌥⌘7`)** | `virtual_machine_port_forward` | Persisted (`ports.json`) or ephemeral (`persist: false`) `127.0.0.1:<hostPort> → <guestPort>` SSH tunnels supervised automatically on VM boot/resume. |
-| `vmm-checkpoints` | **Checkpoints (`⌥⌘8`)** | `virtual_machine_checkpoint` | Instant ~10ms APFS `clonefile(2)` full-VM disk + RAM-state snapshots & rollback. |
+| `vmm-memory` | **Memory (`⌥⌘7`)** | `virtual_machine_memory` | Human-editable `SOUL.md`, `MEMORY.md`, `skills/*.md`, and daily logs with SQLite FTS5 search. |
 
 ---
 

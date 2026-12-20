@@ -28,8 +28,25 @@ if [ "$SKIP_BUILD" -eq 0 ] || [ ! -d "$APP" ]; then
   ./build-macos.sh
 fi
 
+if [ -x /usr/libexec/PlistBuddy ] && [ -f "$APP/Contents/Info.plist" ]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
+  if [ -z "${APPLE_SIGN_IDENTITY:-}" ]; then
+    codesign --force --deep --sign - --entitlements virtual-machine-manager.entitlements "$APP"
+  fi
+fi
+
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
-  echo "Signing $APP with Developer ID: $APPLE_SIGN_IDENTITY"
+  echo "Signing $APP inside-out with Developer ID: $APPLE_SIGN_IDENTITY"
+  for nested_script in \
+    "$APP"/Contents/Resources/plugins/*/bin/* \
+    "$APP/Contents/Resources/antigravity/virtual-machine-manager/bin/virtual-machine-worker"; do
+    if [ -f "$nested_script" ]; then
+      codesign --force --options runtime --timestamp \
+        --sign "$APPLE_SIGN_IDENTITY" \
+        "$nested_script"
+    fi
+  done
   if [ -x "$APP/Contents/MacOS/virtual-machine-worker" ]; then
     codesign --force --options runtime --timestamp \
       --sign "$APPLE_SIGN_IDENTITY" \
@@ -48,6 +65,20 @@ rm -f "$DIST_DIR/$DMG_NAME" "$DIST_DIR/$DMG_NAME.sha256" \
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vmm-dmg-stage.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
+if [ -n "${APPLE_SIGN_IDENTITY:-}" ] && [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+  echo "Submitting $APP for Apple notarization and stapling before archiving..."
+  NOTARY_ZIP="$STAGE_DIR/notary-app.zip"
+  ditto -c -k --sequesterRsrc --keepParent "$APP" "$NOTARY_ZIP"
+  xcrun notarytool submit "$NOTARY_ZIP" \
+    --keychain-profile "$APPLE_NOTARY_PROFILE" \
+    --wait
+  rm -f "$NOTARY_ZIP"
+  xcrun stapler staple "$APP"
+fi
+
+echo "Creating $DIST_DIR/$ZIP_NAME..."
+ditto -c -k --sequesterRsrc --keepParent "$APP" "$DIST_DIR/$ZIP_NAME"
+
 cp -R "$APP" "$STAGE_DIR/$APP"
 ln -s /Applications "$STAGE_DIR/Applications"
 
@@ -59,8 +90,9 @@ hdiutil create \
   -format UDZO \
   "$DIST_DIR/$DMG_NAME" >/dev/null
 
-echo "Creating $DIST_DIR/$ZIP_NAME..."
-ditto -c -k --sequesterRsrc --keepParent "$APP" "$DIST_DIR/$ZIP_NAME"
+if [ -n "${APPLE_SIGN_IDENTITY:-}" ]; then
+  codesign --force --timestamp --sign "$APPLE_SIGN_IDENTITY" "$DIST_DIR/$DMG_NAME"
+fi
 
 if [ -n "${APPLE_SIGN_IDENTITY:-}" ] && [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
   echo "Submitting $DMG_NAME for Apple notarization..."

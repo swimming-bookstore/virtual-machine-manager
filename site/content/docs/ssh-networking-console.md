@@ -68,7 +68,7 @@ When running a web server, API, or database inside a VM (for example Zola on por
 ```
 
 - Omit `hostPort` to prefer `guestPort` if available on `127.0.0.1` (or auto-assign a free localhost port).
-- Rules are persisted in `ports.json` by default (`persist: true`), appear in **Inspector ▸ Port Forwards (`⌥⌘7`)**, and reconnect automatically every time the VM starts or resumes. Pass `"persist": false` for an ephemeral session-only tunnel.
+- Rules are persisted in `ports.json` by default (`persist: true`), appear in **Inspector ▸ Port Forwards (`⌥⌘5`)**, and reconnect automatically every time the VM starts or resumes. Pass `"persist": false` for an ephemeral session-only tunnel.
 - Call `{"action": "list"}` to view all rules and active tunnels across VMs, or `{"action": "remove", "vm": "web-dev-sandbox", "guestPort": 5173}` to remove a forward.
 
 ---

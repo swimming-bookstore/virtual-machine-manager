@@ -5,7 +5,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use sha2::{Digest, Sha256};
 
 use crate::preseed::{DISK, USER};
 use crate::share::{self, SharedFolder};
@@ -115,7 +114,10 @@ const VSOCK_SHELL_SCRIPT: &str = r#"      #!/usr/bin/env python3
           srv.bind((socket.VMADDR_CID_ANY, PORT))
           srv.listen(16)
           while True:
-              conn, _ = srv.accept()
+              conn, addr = srv.accept()
+              if not isinstance(addr, tuple) or len(addr) < 1 or addr[0] != 2:
+                  conn.close()
+                  continue
               threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
       if __name__ == "__main__":
           main()
@@ -170,6 +172,8 @@ write_files:
       PerSourcePenalties no
       UseDNS no
       MaxStartups 64:30:128
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
       AuthorizedKeysCommand /usr/local/bin/vmm-authorized-keys %u
       AuthorizedKeysCommandUser root
   - path: /usr/local/bin/vmm-vsock-shell
@@ -265,11 +269,7 @@ fn rendered_user_data(dir: &Path, name: &str) -> (String, String) {
 /// cloud-init's `instance-id` and re-applies on next boot.
 pub fn user_data_digest(_support: &Path, dir: &Path, name: &str) -> String {
     let (_, user) = rendered_user_data(dir, name);
-    let digest = Sha256::digest(user.as_bytes());
-    format!(
-        "u{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    )
+    crate::short_sha256_hex("u", user.as_bytes())
 }
 
 fn image(_support: &Path, dir: &Path, instance_id: &str, name: &str) -> Result<Vec<u8>> {
@@ -329,6 +329,15 @@ mod tests {
         assert!(bytes
             .windows(b"MaxStartups 64:30:128".len())
             .any(|w| w == b"MaxStartups 64:30:128"));
+        assert!(bytes
+            .windows(b"PasswordAuthentication no".len())
+            .any(|w| w == b"PasswordAuthentication no"));
+        assert!(bytes
+            .windows(b"KbdInteractiveAuthentication no".len())
+            .any(|w| w == b"KbdInteractiveAuthentication no"));
+        assert!(bytes
+            .windows(b"addr[0] != 2".len())
+            .any(|w| w == b"addr[0] != 2"));
         assert!(bytes
             .windows(b"AuthorizedKeysCommand /usr/local/bin/vmm-authorized-keys %u".len())
             .any(|w| w == b"AuthorizedKeysCommand /usr/local/bin/vmm-authorized-keys %u"));

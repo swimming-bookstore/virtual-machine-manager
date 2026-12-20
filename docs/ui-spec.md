@@ -3,7 +3,7 @@
 This document is the **single source of truth** for the macOS app's visual layout, navigation storyboard, interaction states, and HIG rules. AI agents must read this file before modifying any UI in `Sources/` and must not deviate from it without explicit user approval.
 
 **Approved master visual reference:**
-- [`docs/mockups/app-ui.html`](mockups/app-ui.html) — Authoritative interactive specification covering the Full-Width 50pt Stationary Top Bar (`0px` right-control shift), State-Adaptive Collapsible Left Sidebar (`Search`, `Running (n)` and `Paused (n)` `16:10` preview cards, `Stopped (n)` compact rows, `+ New`, `Plugins`), Center Guest Canvas, Unified Plugin Architecture (`42pt` `[ Tool ▾ ]` Jump-Bar + stationary per-VM switch), consistent embedded Row 1 `+` composers across `Checkpoints` / `Shared Folders` / `Port Forwards` / `Backups` / `Memory`, built-in `Settings`, `⌘,` `Plugins` window (`Installed` + `Built-In`), `+ New Virtual Machine` & `Rename` sheets, and Single-Window First-Run Debian 13 Setup.
+- [`docs/mockups/app-ui.html`](mockups/app-ui.html) — Authoritative interactive specification covering the Full-Width 50pt Stationary Top Bar (`0px` right-control shift), State-Adaptive Collapsible Left Sidebar (`Search`, `Running (n)` and `Paused (n)` `16:10` preview cards, `Stopped (n)` compact rows, `+ New`), Center Guest Canvas, Unified Plugin Architecture (`42pt` `[ Tool ▾ ]` Jump-Bar + stationary per-VM switch), consistent embedded Row 1 `+` composers across `Checkpoints` / `Shared Folders` / `Port Forwards` / `Backups` / `Memory`, built-in `Settings`, `⌘,` `Plugins` window (`Installed` + `Built-In`), `+ New Virtual Machine` & `Rename` sheets, and Single-Window First-Run Debian 13 Setup.
 - Supporting Liquid Glass component catalogs: [`docs/mockups/liquid-glass-components.html`](mockups/liquid-glass-components.html) and [`docs/mockups/liquid-glass-forms.html`](mockups/liquid-glass-forms.html).
 
 Where this document and any mockup disagree, this document wins; update the mockup to match.
@@ -61,7 +61,7 @@ flowchart TD
     SetupWin -->|Complete| Workspace["Workspace Window (multi-window)<br/>(Sources/Welcome.swift)"]
     HasBase -->|Ready| Workspace
 
-    Workspace --> LeftSB["Full-Height Left Sidebar (216pt, ⌃⌘S)<br/>Own 50pt Top Bar (traffic lights + Hide Sidebar)<br/>Search + Running (n) & Paused (n) 16:10 Previews + Stopped (n) Rows<br/>Footer: + New + Plugins (⌘,)"]
+    Workspace --> LeftSB["Full-Height Left Sidebar (216pt, ⌃⌘S)<br/>Own 50pt Top Bar (traffic lights + Hide Sidebar)<br/>Search + Running (n) & Paused (n) 16:10 Previews + Stopped (n) Rows<br/>Footer: + New"]
     Workspace --> TopBar["Main Content 50pt Top Bar (right of Sidebar)<br/>Left: (Show Sidebar when collapsed) + Active VM name/⋯<br/>Right: [Play/Pause | Stop] + Inspector (⌥⌘I)"]
     Workspace --> Canvas["Center Guest Canvas<br/>(Sources/Install.swift)"]
     Workspace --> Inspector["Right Inspector (340pt, ⌥⌘I)<br/>42pt [ Tool ▾ ] Jump-Bar + Bar Actions + Switch<br/>(Sources/SidePanel.swift)"]
@@ -141,7 +141,7 @@ flowchart TD
     - Compact single-line rows (no dead black `16:10` boxes, no state dot): VM name on the left and `⋯` menu button on the right.
   - **VM `⋯` Pop-Up & Context Menu:** `Pause` / `Resume` / `Start`, `Stop…` (when active), divider, `Pin` / `Unpin`, `Open in New Window`, `Rename…`, divider, `Delete…` (destructive; always clickable—if `Delete Protection` is enabled in `Settings`, presents the native `“<name>” Is Protected` alert with `Cancel` and `Open Settings`).
 - **Pinned Footer Bar:**
-  - `+ New` button (`.glass`, flex-fill, `⇧⌘N`) + circular `Plugins` (`puzzlepiece.extension`, `.glass`, `⌘,`) button opening the app-wide `Plugins` window.
+  - `+ New` button (`.glass`, full-width, `⇧⌘N`).
 
 ### 3.4 Center Guest Canvas (`Sources/Install.swift` + `Sources/Welcome.swift`)
 
@@ -171,7 +171,7 @@ flowchart TD
 - **`42pt` Unified Inspector Header Bar:**
   - **Leading `[ <Icon> <Tool Name> ▾ ]` Jump-Bar Menu:**
     - Capsule Liquid Glass pop-up menu button displaying the active tool's icon (accent when On, `.secondary` when Off), title, and downward chevron.
-    - Menu contents: all globally enabled plugins (checkmark on active tool, icon, title, and trailing shortcut—or `Off` when disabled on this VM), divider, `Settings` (`⌥⌘8`), and `Plugins…` (`⌘,`).
+    - Menu contents: all globally enabled plugins (checkmark on active tool, icon, title, and trailing shortcut—or `Off` when disabled on this VM), divider, and `Settings` (`⌥⌘8`).
   - **Trailing Control Cluster (left to right):**
     1. **Contextual tool icon actions** (always-on circular Liquid Glass icon buttons `VMMBarIconButton`, shown only when the active tool is On):
        - `Terminal`: `+` (`New Terminal Tab`), `↗` (`Open in Terminal.app`), and `↻` (`Reconnect`, shown only when disconnected).
@@ -275,7 +275,7 @@ flowchart TD
      - `Delete Protection` + native `.switch` `Toggle` (persisted via `machines/<VM>/delete-protected`).
 
 ### 3.14 App-Wide `Plugins` Window (`PluginsSettingsView`, `⌘,`, `Sources/SidePanel.swift`)
-- Accessible from `Virtual Machine Manager ▸ Settings…` / `Plugins…` (`⌘,`), the Left Sidebar footer `🧩` button, and `[ Tool ▾ ] ▸ Plugins…`.
+- Accessible from `Virtual Machine Manager ▸ Settings…` (`⌘,`).
 - Two clean sections (compact single-line rows, no multi-line marketing blurbs):
   1. **`Installed`** (with trailing `+` button on the section header opening `NSOpenPanel` to install a custom plugin bundle/folder):
      - Lists user-installed plugins (icon, name, `.monospacedDigit()` version, `Show in Finder` `folder`, destructive `Uninstall` `trash` with confirmation `.alert`, and global `.switch` `Toggle`), or `None` when no third-party plugins are installed. (No bundled Tailscale plugin.)

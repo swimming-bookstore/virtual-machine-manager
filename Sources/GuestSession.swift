@@ -82,8 +82,17 @@ private func ioSurfaceCGImage(_ surface: IOSurfaceRef) -> CGImage? {
         default:
             nil
         }
-        if width > 1, height > 1, bytesPerElement == 4, bytesPerRow >= width * 4, let bitmapInfo {
-            let copy = Data(bytes: IOSurfaceGetBaseAddress(surface), count: bytesPerRow * height)
+        let (totalBytes, byteOverflow) = bytesPerRow.multipliedReportingOverflow(by: height)
+        if width > 1,
+           height > 1,
+           bytesPerElement == 4,
+           bytesPerRow >= width * 4,
+           !byteOverflow,
+           totalBytes > 0,
+           IOSurfaceGetAllocSize(surface) >= totalBytes,
+           let bitmapInfo {
+            let baseAddr = IOSurfaceGetBaseAddress(surface)
+            let copy = Data(bytes: baseAddr, count: totalBytes)
             let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
             if let provider = CGDataProvider(data: copy as CFData),
                let cg = CGImage(

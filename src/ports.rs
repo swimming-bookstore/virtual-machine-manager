@@ -5,10 +5,9 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
@@ -42,10 +41,7 @@ pub fn path(disk: &Path) -> PathBuf {
 }
 
 pub fn is_plugin_enabled_for_disk(disk: &Path) -> bool {
-    let Some(support) = crate::ssh::support_dir_for_disk(disk) else {
-        return true;
-    };
-    crate::plugin::is_enabled_or_default(&support, disk, PLUGIN_ID)
+    crate::plugin::is_enabled_for_disk(disk, PLUGIN_ID)
 }
 
 pub fn load(disk: &Path) -> Vec<PortForwardRule> {
@@ -150,16 +146,7 @@ fn normalize_loaded(items: Vec<PortForwardRule>) -> Vec<PortForwardRule> {
 }
 
 pub fn clone_vm_ports(vmm_dir: &Path, from_vm: &str, to_vm: &str) {
-    if let (Ok(src_m), Ok(dst_m)) = (
-        crate::snapshot::resolve_machine(vmm_dir, from_vm),
-        crate::snapshot::resolve_machine(vmm_dir, to_vm),
-    ) {
-        let src_file = path(Path::new(&src_m.disk));
-        let dst_file = path(Path::new(&dst_m.disk));
-        if src_file.is_file() && !dst_file.exists() {
-            let _ = fs::copy(src_file, dst_file);
-        }
-    }
+    crate::plugin::clone_sidecar_file(vmm_dir, FILE, from_vm, to_vm);
 }
 
 pub fn tool_definition() -> Value {
@@ -396,22 +383,12 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
 }
 
 fn sync_live_if_running(vmm_dir: &Path, key: &str) -> Result<bool> {
-    let Some(res) = crate::control::try_send_control(
+    crate::plugin::sync_live_control(
         vmm_dir,
-        json!({"op": "sync-ports", "vm": key}),
-        Duration::from_secs(30),
-    ) else {
-        return Ok(false);
-    };
-    let reply = res?;
-    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
-        let msg = reply
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("failed to synchronize live port forwards");
-        bail!("{msg}");
-    }
-    Ok(true)
+        "sync-ports",
+        key,
+        "failed to synchronize live port forwards",
+    )
 }
 
 fn build_status(vmm_dir: &Path, vm_name: &str, disk: &Path, live_synced: bool) -> Value {
@@ -463,28 +440,8 @@ pub fn invoke_cli(
             Ok(None)
         }
         Cmd::VmmEvent => {
-            let raw = match stdin_body {
-                Some(s) => s.to_string(),
-                None => {
-                    let mut buf = String::new();
-                    io::stdin().read_to_string(&mut buf)?;
-                    buf
-                }
-            };
-            if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
-                if val.get("event").and_then(Value::as_str) == Some("clone") {
-                    let from = val
-                        .get("fromKey")
-                        .and_then(Value::as_str)
-                        .or_else(|| val.get("fromName").and_then(Value::as_str));
-                    let to = val
-                        .get("toKey")
-                        .and_then(Value::as_str)
-                        .or_else(|| val.get("toName").and_then(Value::as_str));
-                    if let (Some(src), Some(dst)) = (from, to) {
-                        clone_vm_ports(vmm_dir, src, dst);
-                    }
-                }
+            if let Some((src, dst)) = crate::plugin::parse_clone_event_stdin(stdin_body)? {
+                clone_vm_ports(vmm_dir, &src, &dst);
             }
             Ok(None)
         }
@@ -496,11 +453,7 @@ pub fn invoke_cli(
 }
 
 pub fn run_cli(args: &[String]) -> Result<()> {
-    let default_dir = crate::support_dir();
-    if let Some(val) = invoke_cli(&default_dir, args, None)? {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    }
-    Ok(())
+    crate::plugin::run_cli_json(args, invoke_cli)
 }
 
 #[cfg(test)]

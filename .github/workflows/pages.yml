@@ -5,7 +5,7 @@ on:
     branches:
       - master
       - main
-    paths:
+    paths: &site_paths
       - "site/**"
       - "docs/assets/**"
       - "Resources/AppIcon.png"
@@ -13,13 +13,7 @@ on:
       - "wrangler.jsonc"
       - ".github/workflows/pages.yml"
   pull_request:
-    paths:
-      - "site/**"
-      - "docs/assets/**"
-      - "Resources/AppIcon.png"
-      - "scripts/build-site.sh"
-      - "wrangler.jsonc"
-      - ".github/workflows/pages.yml"
+    paths: *site_paths
   workflow_dispatch:
 
 permissions:

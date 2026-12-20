@@ -186,12 +186,12 @@ final class TerminalBuffer {
 // MARK: - Direct VirtIO Vsock Shell Channel (AsyncStream-Driven, Zero Locks)
 
 private final class VsockShellChannel {
-    private let fd: Int32
+    private let writeFD: Int32
     private let outbox: AsyncStream<Data>.Continuation
 
     init(connection: VZVirtioSocketConnection) {
         let fd = connection.fileDescriptor
-        self.fd = fd
+        self.writeFD = fd
         var noSigPipe: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
@@ -212,12 +212,17 @@ private final class VsockShellChannel {
     }
 
     func startReading(onData: @escaping (String) -> Void, onEOF: @escaping () -> Void) {
-        let fd = self.fd
+        let readFD = Darwin.dup(self.writeFD)
+        guard readFD >= 0 else {
+            DispatchQueue.main.async { onEOF() }
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
+            defer { _ = Darwin.close(readFD) }
             var buf = [UInt8](repeating: 0, count: 8192)
             var pending = Data()
             while true {
-                let n = Darwin.read(fd, &buf, buf.count)
+                let n = Darwin.read(readFD, &buf, buf.count)
                 if n <= 0 {
                     if n < 0 && errno == EINTR { continue }
                     break

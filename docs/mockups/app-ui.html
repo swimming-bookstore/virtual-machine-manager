@@ -786,7 +786,6 @@ function renderLeftSidebar() {
 
       <div class="p-2.5 border-t flex items-center gap-2" style="border-color: var(--sep);">
         <button id="openNewVmBtn" class="gbtn sm glass flex-1 justify-center">${IC.plus} <span>New</span></button>
-        <button id="openPluginsBtn" class="gbtn sm circle glass" title="Plugins (⌘,)">${IC.puzzle}</button>
       </div>
     </div>
   `;
@@ -1358,14 +1357,6 @@ function renderRightInspector(vm) {
               </span>
               <span class="mi-sub mono">${settings.shortcut}</span>
             </div>
-            <div id="menuPluginsBtn" class="mac-mi">
-              <span class="flex items-center gap-2">
-                <span class="w-3.5"></span>
-                <span>${IC.puzzle}</span>
-                <span>Plugins…</span>
-              </span>
-              <span class="mi-sub mono">⌘,</span>
-            </div>
           </div>
         ` : ``}
       </div>
@@ -1914,10 +1905,6 @@ function bindWorkspaceEvents() {
     renderStage();
   };
 
-  const opb = document.getElementById("openPluginsBtn");
-  if (opb) opb.onclick = () => { state.pluginsWindowOpen = true; renderStage(); };
-  const mpb = document.getElementById("menuPluginsBtn");
-  if (mpb) mpb.onclick = () => { state.inspMenuOpen = false; state.pluginsWindowOpen = true; renderStage(); };
   const cpw = document.getElementById("closePlugWinBtn");
   if (cpw) cpw.onclick = () => { state.pluginsWindowOpen = false; renderAll(); };
   const cpwd = document.getElementById("closePlugWinDot");

@@ -14,7 +14,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
 use crate::sqlite::Db;
-use crate::{json_opt_str as opt_str, mcp, plugin, snapshot, support_dir, write_atomic};
+use crate::{json_opt_str as opt_str, mcp, plugin, snapshot, write_atomic};
 
 pub const MEMORY_BUDGET_CHARS: usize = 4_096;
 pub const PLUGIN_ID: &str = "vmm-memory";
@@ -101,10 +101,17 @@ impl VmVault {
         }
         drop(stmt);
 
-        for path in existing {
-            if !seen.contains(&path) {
-                self.remove_doc(&path)?;
-            }
+        let to_remove: Vec<String> = existing
+            .into_iter()
+            .filter(|path| !seen.contains(path))
+            .collect();
+        if !to_remove.is_empty() {
+            self.db.with_immediate_tx(|| {
+                for path in &to_remove {
+                    self.remove_doc(path)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -137,33 +144,35 @@ impl VmVault {
         drop(chk);
 
         let body = fs::read_to_string(full).unwrap_or_default();
-        self.remove_doc(rel)?;
+        self.db.with_immediate_tx(|| {
+            self.remove_doc(rel)?;
 
-        let mut ins = self.db.prepare(
-            "INSERT INTO docs (path, layer, title, mtime_ns, byte_len)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?;
-        ins.bind_str(1, rel)?;
-        ins.bind_str(2, layer)?;
-        ins.bind_str(3, title)?;
-        ins.bind_i64(4, mtime_ns)?;
-        ins.bind_i64(5, byte_len)?;
-        ins.run()?;
-
-        if !body.trim().is_empty() {
-            let ref_id = format!("doc:{rel}");
-            let mut fts = self.db.prepare(
-                "INSERT INTO fts (ref_id, layer, path, title, body)
+            let mut ins = self.db.prepare(
+                "INSERT INTO docs (path, layer, title, mtime_ns, byte_len)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            fts.bind_str(1, &ref_id)?;
-            fts.bind_str(2, layer)?;
-            fts.bind_str(3, rel)?;
-            fts.bind_str(4, title)?;
-            fts.bind_str(5, &body)?;
-            fts.run()?;
-        }
-        Ok(())
+            ins.bind_str(1, rel)?;
+            ins.bind_str(2, layer)?;
+            ins.bind_str(3, title)?;
+            ins.bind_i64(4, mtime_ns)?;
+            ins.bind_i64(5, byte_len)?;
+            ins.run()?;
+
+            if !body.trim().is_empty() {
+                let ref_id = format!("doc:{rel}");
+                let mut fts = self.db.prepare(
+                    "INSERT INTO fts (ref_id, layer, path, title, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                )?;
+                fts.bind_str(1, &ref_id)?;
+                fts.bind_str(2, layer)?;
+                fts.bind_str(3, rel)?;
+                fts.bind_str(4, title)?;
+                fts.bind_str(5, &body)?;
+                fts.run()?;
+            }
+            Ok(())
+        })
     }
 
     fn remove_doc(&self, rel: &str) -> Result<()> {
@@ -424,35 +433,38 @@ impl VmVault {
             .unwrap_or_default();
 
         let (day, ts, hhmm) = today_utc();
-        let mut ins = self.db.prepare(
-            "INSERT INTO episodes (kind, summary, details, tags, consolidated, created_at, day)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
-        )?;
-        ins.bind_str(1, kind)?;
-        ins.bind_str(2, summary)?;
-        ins.bind_str(3, details)?;
-        ins.bind_str(4, &tags_csv)?;
-        ins.bind_i64(5, ts)?;
-        ins.bind_str(6, &day)?;
-        ins.run()?;
-        let id = self.db.last_insert_rowid();
-        let ref_id = format!("ep:{id}");
-
+        let daily_rel = format!("daily/{day}.md");
         let fts_body = if details.is_empty() {
             format!("{summary} {tags_csv}")
         } else {
             format!("{summary}\n{details}\n{tags_csv}")
         };
-        let daily_rel = format!("daily/{day}.md");
-        let mut fts = self.db.prepare(
-            "INSERT INTO fts (ref_id, layer, path, title, body)
-             VALUES (?1, 'episodic', ?2, ?3, ?4)",
-        )?;
-        fts.bind_str(1, &ref_id)?;
-        fts.bind_str(2, &daily_rel)?;
-        fts.bind_str(3, summary)?;
-        fts.bind_str(4, &fts_body)?;
-        fts.run()?;
+        let (id, ref_id) = self.db.with_immediate_tx(|| {
+            let mut ins = self.db.prepare(
+                "INSERT INTO episodes (kind, summary, details, tags, consolidated, created_at, day)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+            )?;
+            ins.bind_str(1, kind)?;
+            ins.bind_str(2, summary)?;
+            ins.bind_str(3, details)?;
+            ins.bind_str(4, &tags_csv)?;
+            ins.bind_i64(5, ts)?;
+            ins.bind_str(6, &day)?;
+            ins.run()?;
+            let id = self.db.last_insert_rowid();
+            let ref_id = format!("ep:{id}");
+
+            let mut fts = self.db.prepare(
+                "INSERT INTO fts (ref_id, layer, path, title, body)
+                 VALUES (?1, 'episodic', ?2, ?3, ?4)",
+            )?;
+            fts.bind_str(1, &ref_id)?;
+            fts.bind_str(2, &daily_rel)?;
+            fts.bind_str(3, summary)?;
+            fts.bind_str(4, &fts_body)?;
+            fts.run()?;
+            Ok((id, ref_id))
+        })?;
 
         let daily_path = self.dir.join(&daily_rel);
         let mut md = if daily_path.is_file() {
@@ -485,13 +497,16 @@ impl VmVault {
                 .parse()
                 .map_err(|_| anyhow!("invalid episode id '{raw_id}'"))?;
             let ref_id = format!("ep:{ep_id}");
-            let mut d1 = self.db.prepare("DELETE FROM episodes WHERE id = ?1")?;
-            d1.bind_i64(1, ep_id)?;
-            d1.run()?;
-            let removed = self.db.changes();
-            let mut d2 = self.db.prepare("DELETE FROM fts WHERE ref_id = ?1")?;
-            d2.bind_str(1, &ref_id)?;
-            d2.run()?;
+            let removed = self.db.with_immediate_tx(|| {
+                let mut d1 = self.db.prepare("DELETE FROM episodes WHERE id = ?1")?;
+                d1.bind_i64(1, ep_id)?;
+                d1.run()?;
+                let removed = self.db.changes();
+                let mut d2 = self.db.prepare("DELETE FROM fts WHERE ref_id = ?1")?;
+                d2.bind_str(1, &ref_id)?;
+                d2.run()?;
+                Ok(removed)
+            })?;
             return Ok(json!({ "vm": self.vm_name, "forgottenEpisodes": removed, "refId": ref_id }));
         }
 
@@ -521,18 +536,21 @@ impl VmVault {
             }
             drop(stmt);
 
-            let mut removed = 0usize;
-            for r in &refs {
-                if let Some(num) = r.strip_prefix("ep:").and_then(|s| s.parse::<i64>().ok()) {
-                    let mut d1 = self.db.prepare("DELETE FROM episodes WHERE id = ?1")?;
-                    d1.bind_i64(1, num)?;
-                    d1.run()?;
-                    removed += self.db.changes();
-                    let mut d2 = self.db.prepare("DELETE FROM fts WHERE ref_id = ?1")?;
-                    d2.bind_str(1, r)?;
-                    d2.run()?;
+            let removed = self.db.with_immediate_tx(|| {
+                let mut removed = 0usize;
+                for r in &refs {
+                    if let Some(num) = r.strip_prefix("ep:").and_then(|s| s.parse::<i64>().ok()) {
+                        let mut d1 = self.db.prepare("DELETE FROM episodes WHERE id = ?1")?;
+                        d1.bind_i64(1, num)?;
+                        d1.run()?;
+                        removed += self.db.changes();
+                        let mut d2 = self.db.prepare("DELETE FROM fts WHERE ref_id = ?1")?;
+                        d2.bind_str(1, r)?;
+                        d2.run()?;
+                    }
                 }
-            }
+                Ok(removed)
+            })?;
             return Ok(json!({ "vm": self.vm_name, "forgottenEpisodes": removed, "query": q }));
         }
 
@@ -637,19 +655,24 @@ pub fn clone_vm_memory(vmm_dir: &Path, from_vm: &str, to_vm: &str) -> Result<Val
     if !src_mem.is_dir() {
         return Ok(json!({ "cloned": false, "reason": "source VM has no memory yet" }));
     }
-    if src_mem.join("memory.sqlite").is_file() {
-        if let Ok(db) = Db::open(&src_mem.join("memory.sqlite")) {
-            let _ = db.checkpoint_truncate();
-        }
-    }
     let dst_vm_dir = Path::new(&dst_entry.disk)
         .parent()
         .ok_or_else(|| anyhow!("destination VM has no directory"))?;
     let dst_mem = dst_vm_dir.join("memory");
+    let stage_mem = crate::unique_partial_path(&dst_mem);
+    let _ = fs::remove_dir_all(&stage_mem);
+    let copy_res = copy_dir_clean(&src_mem, &stage_mem);
+    if let Err(err) = copy_res {
+        let _ = fs::remove_dir_all(&stage_mem);
+        return Err(err);
+    }
     if dst_mem.exists() {
         fs::remove_dir_all(&dst_mem)?;
     }
-    copy_dir_clean(&src_mem, &dst_mem)?;
+    if let Err(err) = fs::rename(&stage_mem, &dst_mem) {
+        let _ = fs::remove_dir_all(&stage_mem);
+        return Err(err.into());
+    }
     Ok(json!({
         "cloned": true,
         "from": src_entry.name,
@@ -1034,28 +1057,8 @@ pub fn invoke_cli(
             Ok(None)
         }
         Cmd::VmmEvent => {
-            let raw = match stdin_body {
-                Some(s) => s.to_string(),
-                None => {
-                    let mut buf = String::new();
-                    io::stdin().read_to_string(&mut buf)?;
-                    buf
-                }
-            };
-            if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
-                if val.get("event").and_then(Value::as_str) == Some("clone") {
-                    let from = val
-                        .get("fromKey")
-                        .and_then(Value::as_str)
-                        .or_else(|| val.get("fromName").and_then(Value::as_str));
-                    let to = val
-                        .get("toKey")
-                        .and_then(Value::as_str)
-                        .or_else(|| val.get("toName").and_then(Value::as_str));
-                    if let (Some(src), Some(dst)) = (from, to) {
-                        let _ = clone_vm_memory(vmm_dir, src, dst);
-                    }
-                }
+            if let Some((src, dst)) = plugin::parse_clone_event_stdin(stdin_body)? {
+                let _ = clone_vm_memory(vmm_dir, &src, &dst);
             }
             Ok(None)
         }
@@ -1138,11 +1141,7 @@ pub fn invoke_cli(
 }
 
 pub fn run_cli(args: &[String]) -> Result<()> {
-    let default_dir = support_dir();
-    if let Some(val) = invoke_cli(&default_dir, args, None)? {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    }
-    Ok(())
+    plugin::run_cli_json(args, invoke_cli)
 }
 
 fn copy_dir_clean(src: &Path, dst: &Path) -> Result<()> {
@@ -1151,7 +1150,11 @@ fn copy_dir_clean(src: &Path, dst: &Path) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s.ends_with("-wal") || s.ends_with("-shm") || s.ends_with(".partial") {
+        if s.ends_with("-wal")
+            || s.ends_with("-shm")
+            || s.ends_with(".partial")
+            || s.contains(".partial.")
+        {
             continue;
         }
         let ty = entry.file_type()?;
@@ -1160,7 +1163,19 @@ fn copy_dir_clean(src: &Path, dst: &Path) -> Result<()> {
         if ty.is_dir() {
             copy_dir_clean(&from, &to)?;
         } else if ty.is_file() {
-            fs::copy(&from, &to)?;
+            if s == "memory.sqlite" {
+                let cloned_via_vacuum = Db::open(&from)
+                    .and_then(|db| {
+                        let _ = db.checkpoint_truncate();
+                        db.vacuum_into(&to)
+                    })
+                    .is_ok();
+                if !cloned_via_vacuum {
+                    fs::copy(&from, &to)?;
+                }
+            } else {
+                fs::copy(&from, &to)?;
+            }
         }
     }
     Ok(())
@@ -1206,8 +1221,13 @@ fn build_fts_query(raw: &str) -> String {
 }
 
 fn validate_rel_path(rel: &str) -> Result<()> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains("..") || rel.contains('\\') {
-        bail!("invalid relative path '{rel}'");
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains("..")
+        || rel.contains('\\')
+        || !rel.ends_with(".md")
+    {
+        bail!("invalid relative Markdown path '{rel}'");
     }
     Ok(())
 }
@@ -1229,7 +1249,7 @@ fn read_trimmed(path: &Path) -> String {
         .unwrap_or_default()
 }
 
-fn list_skill_names(dir: &Path) -> Vec<String> {
+pub(crate) fn list_skill_names(dir: &Path) -> Vec<String> {
     list_md_files(&dir.join("skills"))
         .into_iter()
         .map(|f| f.trim_end_matches(".md").to_string())
@@ -1268,18 +1288,7 @@ fn today_utc() -> (String, i64, String) {
     let rem = secs.rem_euclid(86_400);
     let hh = rem / 3_600;
     let mm = (rem % 3_600) / 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-
+    let (year, m, d) = crate::civil_from_days(days);
     (
         format!("{year:04}-{m:02}-{d:02}"),
         secs,
@@ -1345,12 +1354,20 @@ mod tests {
         let hits = search_vms(&tmp, "Kaishi", Some("My Debian Anki"), None, 5)?;
         assert_eq!(hits["count"], 1);
 
-        // Cloning VM memory checkpoints SQLite WAL and copies into destination VM's `memory/`.
+        // `forget` and `get_file` reject non-Markdown paths so `memory.sqlite` cannot be unlinked.
+        assert!(vault.forget(None, Some("memory.sqlite"), None).is_err());
+        assert!(vault.forget(None, Some("memory.sqlite-wal"), None).is_err());
+        assert!(vault.dir.join("memory.sqlite").is_file());
+
+        // Cloning VM memory checkpoints/vacuums SQLite WAL and copies into destination VM's `memory/`.
         let cloned = clone_vm_memory(&tmp, "My Debian Anki", "My Debian Anki Fork")?;
         assert_eq!(cloned["cloned"], true);
         assert!(clone_disk.parent().unwrap().join("memory/MEMORY.md").is_file());
-        let fork_boot = VmVault::open_for_vm(&tmp, "My Debian Anki Fork")?.bootstrap(8000)?;
+        let fork_vault = VmVault::open_for_vm(&tmp, "My Debian Anki Fork")?;
+        let fork_boot = fork_vault.bootstrap(8000)?;
         assert!(fork_boot["prompt"].as_str().unwrap().contains("Kaishi"));
+        let fork_ep_hits = search_vms(&tmp, "libxcb-cursor0", Some("My Debian Anki Fork"), None, 5)?;
+        assert_eq!(fork_ep_hits["count"], 1);
 
         // Toggling Memory off on `Disposable` blocks reads/writes for `Disposable` only.
         plugin::set_machine_enabled(&tmp, &disp_disk, PLUGIN_ID, false)?;
