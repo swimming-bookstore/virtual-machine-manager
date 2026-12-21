@@ -167,17 +167,6 @@ struct VirtualMachinesApp: App {
         }
         .windowResizability(.automatic)
         .defaultSize(width: WindowMetrics.library.width, height: WindowMetrics.library.height)
-        WindowGroup(id: "machine", for: String.self) { key in
-            if let key = key.wrappedValue, !key.isEmpty {
-                MachineWindow(library: library, machineKey: key)
-                    .onAppear { appDelegate.bind(library) }
-            } else {
-                EmptyMachineWindow(library: library)
-                    .onAppear { appDelegate.bind(library) }
-            }
-        }
-        .windowResizability(.automatic)
-        .defaultSize(width: Guest.scanoutSize.width, height: Guest.scanoutSize.height)
         Settings {
             PluginsSettingsView()
         }

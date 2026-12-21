@@ -248,30 +248,6 @@ final class BrowserWindowTabs: ObservableObject {
         activeTabID = tab.id
     }
 
-    func selectTab(_ id: UUID) {
-        guard tabs.contains(where: { $0.id == id }) else { return }
-        activeTabID = id
-    }
-
-    func selectNextTab() {
-        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
-        activeTabID = tabs[(idx + 1) % tabs.count].id
-    }
-
-    func selectPreviousTab() {
-        guard tabs.count > 1, let idx = tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
-        activeTabID = tabs[(idx - 1 + tabs.count) % tabs.count].id
-    }
-
-    func selectTab(at index: Int) {
-        guard !tabs.isEmpty else { return }
-        if index < 0 {
-            activeTabID = tabs[tabs.count - 1].id
-        } else if tabs.indices.contains(index) {
-            activeTabID = tabs[index].id
-        }
-    }
-
     func openNewTab() {
         let tab = BrowserTab(kind: .newTab)
         tabs.append(tab)
@@ -340,16 +316,6 @@ final class BrowserWindowTabs: ObservableObject {
         return key
     }
 
-    func closeOtherTabs(keeping id: UUID) {
-        let others = tabs.filter { $0.id != id }.map(\.id)
-        for otherID in others {
-            _ = closeTab(otherID)
-        }
-        if tabs.contains(where: { $0.id == id }) {
-            activeTabID = id
-        }
-    }
-
     func sync(with library: LibraryModel, updateLibrarySelection: Bool = false) {
         let validKeys = Set(library.machines.map(\.key))
         tabs.removeAll { tab in
@@ -414,7 +380,6 @@ struct BrowserWindowContent: View {
     @State private var hostWindow: NSWindow?
     @State private var isFullScreen: Bool = false
     @State private var trafficLightInset: CGFloat = 96
-    @State private var stoppingSidebarMachine: Machine?
 
     init(
         library: LibraryModel,
@@ -473,7 +438,6 @@ struct BrowserWindowContent: View {
     private var isOwnedByAnotherWindow: Bool {
         guard let machine = activeMachine else { return false }
         let session = library.session(for: machine.disk)
-        if session.inDedicatedWindow { return true }
         if let ownerWin = session.activePane?.window,
            let hostWindow,
            ownerWin !== hostWindow,
@@ -623,23 +587,6 @@ struct BrowserWindowContent: View {
             Button("OK", role: .cancel) { library.deleteError = nil }
         } message: { message in
             Text(message)
-        }
-        .alert(
-            "Stop “\(stoppingSidebarMachine?.name ?? "this virtual machine")”?",
-            isPresented: Binding(
-                get: { stoppingSidebarMachine != nil && handlesKeyShortcuts },
-                set: { if !$0 { stoppingSidebarMachine = nil } }
-            )
-        ) {
-            Button("Cancel", role: .cancel) { stoppingSidebarMachine = nil }
-            Button("Stop", role: .destructive) {
-                if let target = stoppingSidebarMachine {
-                    stoppingSidebarMachine = nil
-                    library.session(for: target.disk).halt()
-                }
-            }
-        } message: {
-            Text("The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.")
         }
         .onAppear {
             if windowTabs.activeMachineKey == nil {
@@ -827,32 +774,7 @@ struct BrowserWindowContent: View {
             otherWin.makeKeyAndOrderFront(nil)
             return
         }
-        session.inDedicatedWindow = false
         session.claimScreen()
-    }
-
-    private func toggleRunState(for machine: Machine) {
-        let s = library.session(for: machine.disk)
-        if s.stopped || s.paused {
-            s.bootDisk(machine.disk, pointer: true)
-        } else if !s.starting && !s.pausing && !s.stopping {
-            s.pauseGuest()
-        }
-    }
-
-    private func requestStop(for machine: Machine) {
-        if activeMachine?.disk != machine.disk {
-            let s = library.session(for: machine.disk)
-            if !s.stopping && !(s.stopped && !s.paused && !s.pausing) {
-                stoppingSidebarMachine = machine
-            }
-            return
-        }
-        NotificationCenter.default.post(
-            name: .vmmRequestStop,
-            object: machine.disk,
-            userInfo: ["fromBrowserToolbar": true]
-        )
     }
 
     private func toggleInspector() {
@@ -1366,8 +1288,7 @@ private struct WorkspaceLeftSidebar: View {
     private func requestStop(_ machine: Machine) {
         NotificationCenter.default.post(
             name: .vmmRequestStop,
-            object: machine.disk,
-            userInfo: ["fromBrowserToolbar": true]
+            object: machine.disk
         )
     }
 }
@@ -2107,73 +2028,6 @@ private struct NameMachine: View {
 
 // MARK: - Dedicated Guest Window & Window Chrome
 
-struct EmptyMachineWindow: View {
-    @ObservedObject var library: LibraryModel
-
-    var body: some View {
-        Color.black
-            .frame(minWidth: Guest.installerMin.width, minHeight: Guest.installerMin.height)
-            .onAppear { library.noteBlankMachine(true) }
-            .onDisappear { library.noteBlankMachine(false) }
-    }
-}
-
-struct MachineWindow: View {
-    @ObservedObject var library: LibraryModel
-    let machineKey: String
-    @Environment(\.dismiss) private var dismiss
-    @State private var looked = false
-
-    private var machine: Machine? {
-        library.machines.first { $0.key == machineKey }
-    }
-
-    var body: some View {
-        Group {
-            if let machine {
-                Install(
-                    disk: machine.disk,
-                    machineName: machine.name,
-                    windowed: true,
-                    slot: library.windowSlot(for: machine.key, disk: machine.disk),
-                    tabsSlot: library.windowSideTabsSlot(for: machine.key, disk: machine.disk)
-                )
-                .navigationTitle(machine.name)
-            } else if looked {
-                Color.black.onAppear { dismiss() }
-            } else {
-                Color.black
-            }
-        }
-        .frame(minWidth: Guest.installerMin.width, minHeight: Guest.installerMin.height)
-        .background(GuestWindowChrome(title: machine?.name ?? "Debian", onShow: restoreScreen))
-        .onAppear {
-            library.appear()
-            looked = true
-            if let disk = machine?.disk {
-                library.session(for: disk).claimScreen()
-                library.setDedicatedWindow(disk, open: true)
-            }
-        }
-        .onDisappear {
-            if let disk = library.machines.first(where: { $0.key == machineKey })?.disk {
-                library.session(for: disk).claimScreen()
-                library.setDedicatedWindow(disk, open: false)
-            }
-        }
-        .onChange(of: library.machines.map(\.key)) { _, keys in
-            if looked, !keys.contains(machineKey) { dismiss() }
-        }
-    }
-
-    private func restoreScreen() {
-        guard let disk = machine?.disk else { return }
-        let session = library.session(for: disk)
-        session.claimScreen()
-        library.setDedicatedWindow(disk, open: true)
-    }
-}
-
 private struct MainWindowChrome: NSViewRepresentable {
     var splash: Bool
     var fitTrigger: Int = 0
@@ -2264,101 +2118,5 @@ private final class ChromeView: WindowLifecycleView {
                 }
             }
         }
-    }
-}
-
-private struct GuestWindowChrome: NSViewRepresentable {
-    var title: String
-    var onShow: () -> Void
-
-    func makeNSView(context: Context) -> GuestChromeView {
-        let view = GuestChromeView()
-        view.title = title
-        view.onShow = onShow
-        return view
-    }
-
-    func updateNSView(_ view: GuestChromeView, context: Context) {
-        view.title = title
-        view.onShow = onShow
-        view.apply()
-    }
-}
-
-private final class GuestChromeView: WindowLifecycleView {
-    var title = "Debian"
-    var onShow: () -> Void = {}
-    private var fullObserver: NSObjectProtocol?
-    private var leaveObserver: NSObjectProtocol?
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        locksIconOnlyToolbar = true
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func didAttachWindow() {
-        apply()
-        if let fullObserver { NotificationCenter.default.removeObserver(fullObserver) }
-        if let leaveObserver { NotificationCenter.default.removeObserver(leaveObserver) }
-        fullObserver = nil
-        leaveObserver = nil
-        guard let window else { return }
-        fullObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willEnterFullScreenNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] note in
-            guard let window = note.object as? NSWindow else { return }
-            self?.hideBar(window)
-        }
-        leaveObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didExitFullScreenNotification,
-            object: window,
-            queue: .main
-        ) { [weak self] note in
-            guard let window = note.object as? NSWindow else { return }
-            self?.showBar(window)
-        }
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    override func windowDidBecomeKey(reopened: Bool) {
-        if reopened { onShow() }
-    }
-
-    deinit {
-        if let fullObserver { NotificationCenter.default.removeObserver(fullObserver) }
-        if let leaveObserver { NotificationCenter.default.removeObserver(leaveObserver) }
-    }
-
-    func apply() {
-        guard let window else { return }
-        window.title = title
-        window.styleMask.insert([.resizable, .fullSizeContentView])
-        let min = NSSize(width: Guest.installerMin.width, height: Guest.installerMin.height)
-        if window.contentMinSize != min {
-            window.contentMinSize = min
-        }
-        if window.styleMask.contains(.fullScreen) {
-            hideBar(window)
-        } else {
-            showBar(window)
-        }
-    }
-
-    private func hideBar(_ window: NSWindow) {
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.toolbar?.isVisible = false
-        window.styleMask.insert(.fullSizeContentView)
-    }
-
-    private func showBar(_ window: NSWindow) {
-        window.toolbar?.isVisible = true
-        window.titleVisibility = .visible
-        window.titlebarAppearsTransparent = false
-        enforceToolbar(window)
     }
 }

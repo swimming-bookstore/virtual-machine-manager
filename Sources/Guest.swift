@@ -155,7 +155,6 @@ enum WindowMetrics {
 /// The guest disk is virtio (`/dev/vda`), which is the disk the preseed selects.
 enum Guest {
     static let user = "debian"
-    static let sshPort: UInt16 = 22
     static let liveSharesTag = "vmmshares"
     static let liveSharesMarker = "vmmshares"
 
@@ -185,7 +184,6 @@ enum Guest {
         return VZMultipleDirectoryShare(directories: map)
     }
     static let scanout = (width: 1280, height: 800)
-    static let scanoutSize = CGSize(width: CGFloat(scanout.width), height: CGFloat(scanout.height))
     static let aspect = CGFloat(scanout.width) / CGFloat(scanout.height)
     static let installerMin = CGSize(width: CGFloat(scanout.width) / 2, height: CGFloat(scanout.height) / 2)
     static let thumbnail = CGSize(width: CGFloat(scanout.width) / 8, height: CGFloat(scanout.height) / 8)

@@ -413,22 +413,6 @@ fn validate_sqlite_databases_array(
     }
 }
 
-/// Validate a typed `BackupConfig` against all schema rules.
-pub fn validate_backup_config(cfg: &BackupConfig) -> Result<()> {
-    let val = serde_json::to_value(cfg)?;
-    let violations = validate_config_json(&val);
-    if violations.is_empty() {
-        Ok(())
-    } else {
-        let joined = violations
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ");
-        bail!("backup config schema validation failed: {joined}");
-    }
-}
-
 fn validate_string_array<F>(
     val: &Value,
     field: &str,

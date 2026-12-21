@@ -62,12 +62,10 @@ extension ObjectSlot where Session == ShellSession {
     convenience init() { self.init(ShellSession()) }
 }
 
-/// Cloned virtual machine view and toolbar (library detail pane or dedicated guest window).
+/// Cloned virtual machine view (library detail pane).
 struct Install: View {
     let disk: String
     var machineName: String? = nil
-    /// Dedicated guest window mode. When true, uses the compact window toolbar.
-    var windowed = false
     var ownedByOtherWindow = false
     var isActiveWindow = true
     var onOpen: (() -> Void)? = nil
@@ -78,7 +76,6 @@ struct Install: View {
     init(
         disk: String,
         machineName: String? = nil,
-        windowed: Bool = false,
         ownedByOtherWindow: Bool = false,
         isActiveWindow: Bool = true,
         slot: GuestSlot? = nil,
@@ -88,7 +85,6 @@ struct Install: View {
     ) {
         self.disk = disk
         self.machineName = machineName
-        self.windowed = windowed
         self.ownedByOtherWindow = ownedByOtherWindow
         self.isActiveWindow = isActiveWindow
         self.onOpen = onOpen
@@ -111,7 +107,7 @@ struct Install: View {
     private var isGuestRunning: Bool { !guest.stopped && !guest.paused && !guest.pausing && !guest.starting && !guest.stopping }
 
     var body: some View {
-        mainArea
+        guestStage
         .onAppear {
             guest.holdCloneAsync(disk)
         }
@@ -130,13 +126,7 @@ struct Install: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .vmmRequestStop)) { note in
-            // Toolbar clicks inside a browser window always present on that browser pane;
-            // menu-bar broadcasts route to the dedicated guest window when open.
-            let fromBrowserToolbar = (note.userInfo?["fromBrowserToolbar"] as? Bool) == true
-            let shouldAnswer = fromBrowserToolbar
-                ? (!windowed && isActiveWindow)
-                : (windowed || (!guest.inDedicatedWindow && isActiveWindow))
-            guard (note.object as? String) == disk, !stopDisabled, shouldAnswer else { return }
+            guard (note.object as? String) == disk, !stopDisabled, isActiveWindow else { return }
             confirmingStop = true
         }
         .alert(
@@ -151,32 +141,6 @@ struct Install: View {
         } message: {
             Text("The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.")
         }
-    }
-
-    @ViewBuilder
-    private var mainArea: some View {
-        if windowed {
-            guestStage
-                .toolbar { windowedToolbar }
-                .navigationTitle(machineName ?? "Debian")
-                .navigationSubtitle(statusSubtitle)
-        } else {
-            guestStage
-        }
-    }
-
-    /// Window subtitle: state, plus the guest address while running (comma, no middle dot).
-    private var statusSubtitle: String {
-        if !windowed && guest.inDedicatedWindow && !guest.stopped {
-            return "Running in separate window"
-        }
-        if guest.starting { return "Starting…" }
-        if guest.stopping { return "Stopping…" }
-        if guest.pausing { return "Pausing…" }
-        if guest.paused { return "Paused" }
-        if guest.stopped { return "Stopped" }
-        if let ip = guest.ip, !ip.isEmpty { return "Running, \(ip)" }
-        return "Running"
     }
 
     private var guestStage: some View {
@@ -213,7 +177,7 @@ struct Install: View {
         }
     }
 
-    private var showsGuest: Bool { windowed || (!guest.inDedicatedWindow && !ownedByOtherWindow) }
+    private var showsGuest: Bool { !ownedByOtherWindow }
 
     @ViewBuilder private var screenBody: some View {
         if showsGuest {
@@ -255,42 +219,8 @@ struct Install: View {
         .background(.black, ignoresSafeAreaEdges: [])
     }
 
-    @ToolbarContentBuilder
-    private var windowedToolbar: some ToolbarContent {
-        ToolbarItemGroup(placement: .primaryAction) {
-            playPauseButton
-            stopButton
-        }
-    }
-
-    private var showPauseIcon: Bool {
-        !guest.stopped && !guest.paused && !guest.starting && !guest.stopping
-    }
-
-    private var playPauseButton: some View {
-        Button {
-            if guest.stopped || guest.paused {
-                guest.bootDisk(disk, pointer: true)
-            } else {
-                guest.pauseGuest()
-            }
-        } label: {
-            Image(systemName: showPauseIcon ? "pause.fill" : "play.fill")
-        }
-        .disabled(guest.starting || guest.pausing || guest.stopping)
-        .help(showPauseIcon ? "Pause" : (guest.paused ? "Resume" : "Start"))
-    }
-
     private var stopDisabled: Bool {
         guest.stopping || (guest.stopped && !guest.paused && !guest.pausing)
-    }
-
-    private var stopButton: some View {
-        Button { confirmingStop = true } label: {
-            Image(systemName: "stop.fill")
-        }
-        .disabled(stopDisabled)
-        .help("Stop…")
     }
 }
 

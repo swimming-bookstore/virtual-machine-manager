@@ -65,7 +65,6 @@ VmmVt *vmm_vt_new(uint32_t cols, uint32_t rows);
 void vmm_vt_free(VmmVt *vt);
 vmm_buf_t vmm_vt_feed(VmmVt *vt, const uint8_t *text_ptr, size_t text_len);
 void vmm_vt_resize(VmmVt *vt, uint32_t cols, uint32_t rows);
-void vmm_vt_reset(VmmVt *vt);
 void vmm_vt_prepare_new_session(VmmVt *vt);
 void vmm_vt_clear(VmmVt *vt);
 vmm_vt_state_t vmm_vt_state(const VmmVt *vt);
@@ -94,7 +93,6 @@ VmmShell *vmm_shell_connect(const uint8_t *disk_ptr, size_t disk_len, const uint
 vmm_buf_t vmm_shell_poll(VmmShell *sh, bool *out_done);
 void vmm_shell_input(const VmmShell *sh, const uint8_t *data_ptr, size_t data_len);
 void vmm_shell_resize(const VmmShell *sh, uint16_t cols, uint16_t rows);
-void vmm_shell_ctrl_c(const VmmShell *sh);
 void vmm_shell_free(VmmShell *sh);
 
 VmmControl *vmm_control_start(const uint8_t *dir_ptr, size_t dir_len, vmm_notify_fn notify, uint64_t ctx, uint16_t *out_port);

@@ -37,7 +37,6 @@ final class AptRunnerStore: ObservableObject {
     @Published var showingUpdateLog = false
     @Published var waitingForVM = false
     @Published var sawStarting = false
-    @Published var status: String?
     @Published var error: String?
 
     private static let maxLogLines = 4000
@@ -65,7 +64,6 @@ final class AptRunnerStore: ObservableObject {
         showingUpdateLog = false
         waitingForVM = false
         sawStarting = false
-        status = nil
         error = nil
         phaseDetail = nil
         running = false
@@ -84,7 +82,6 @@ final class AptRunnerStore: ObservableObject {
         phaseDetail = "Connecting to VM…"
         logLines = []
         updatedPackages = nil
-        status = nil
         error = nil
 
         let cb = RustBridge.registerCallback { [weak self] in
@@ -181,19 +178,12 @@ final class AptRunnerStore: ObservableObject {
             stopAndRelease()
 
             if cancelled {
-                status = nil
                 error = "Update was stopped."
             } else if ok {
-                let count = updatedPackages?.count ?? 0
                 let dur = formatDuration(event.durationMs ?? 0)
                 lastDurationText = dur
                 if lastUpdatedAt == nil {
                     lastUpdatedAt = Date()
-                }
-                if count == 0 {
-                    status = "System is already up to date (\(dur))."
-                } else {
-                    status = "Updated \(count) \(count == 1 ? "package" : "packages") in \(dur)."
                 }
             } else {
                 error = event.error ?? "System update failed."
@@ -250,7 +240,6 @@ struct MachineUpdatesView: View {
             store.runUpdateAndUpgrade(disk: disk, ip: activeIP)
         } else {
             store.error = nil
-            store.status = nil
             store.waitingForVM = true
             store.sawStarting = false
             if !guestOnline {

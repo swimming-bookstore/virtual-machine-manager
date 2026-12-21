@@ -156,9 +156,8 @@ func testWorkerLibraryAndSession() throws {
     try check(!SupportDir.goldenReady, "empty dir has no golden image")
 
     let library = LibraryModel()
-    library.noteBlankMachine(true)
     library.offerFirstName()
-    try check(!library.naming, "opening main or blank window never forces a VM prompt")
+    try check(!library.naming, "opening main window never forces a VM prompt")
     try check(!library.snapshotReady, "library starts with snapshotReady == false before wizard finishes")
 
     // Build a valid snapshot and save via real Rust worker.
@@ -809,7 +808,7 @@ func testCollapsedSidebarPauseSnapshotNoDoubleRender() throws {
     }
     try checkEqual(
         captured.size,
-        Guest.scanoutSize,
+        CGSize(width: CGFloat(Guest.scanout.width), height: CGFloat(Guest.scanout.height)),
         "cachedPixels preserves native 16:10 scanout size instead of stretched collapsed-sidebar bounds or 64x64 cursor"
     )
 
@@ -1621,8 +1620,6 @@ func testSidePanelStateAndSharedShellSlot() throws {
     try FileManager.default.createDirectory(at: sidePanelVMDir, withIntermediateDirectories: true)
     let disk = sidePanelVMDir.appendingPathComponent("disk.img").path
     let detailTabs = lib.sideTabs(for: disk)
-    let windowTabs = lib.windowSideTabsSlot(for: "machine-key-1", disk: disk)
-    try check(detailTabs === windowTabs.session, "Dedicated machine window shares the same MachineSideTabs")
 
     // Unified Plugin Architecture: only Settings is built-in; all 7 other tools are Plugins (⌥⌘1–⌥⌘7) + Settings (⌥⌘8).
     try checkEqual(
@@ -1915,96 +1912,10 @@ func testRightMenuEndToEnd() throws {
         clickPoint(centerInWin, in: targetWin)
     }
 
-    func findToolbarItem(help: String, in win: NSWindow) -> NSToolbarItem? {
-        guard let items = win.toolbar?.items else { return nil }
-        for item in items {
-            if item.toolTip == help || item.label == help {
-                return item
-            }
-            if let group = item as? NSToolbarItemGroup {
-                if let sub = group.subitems.first(where: { $0.toolTip == help || $0.label == help }) {
-                    return sub
-                }
-            }
-        }
-        return nil
-    }
-
-    func clickToolbarItem(help: String, in win: NSWindow) -> Bool {
-        guard waitUntil(2.0, {
-            win.contentView?.superview?.layoutSubtreeIfNeeded()
-            guard let item = findToolbarItem(help: help, in: win), item.isEnabled else { return false }
-            if let view = item.view {
-                return view.window != nil && !view.isHiddenOrHasHiddenAncestor && view.bounds.width > 1
-            }
-            return item.action != nil
-        }), let item = findToolbarItem(help: help, in: win) else {
-            return false
-        }
-        if let view = item.view {
-            if let btn = (view as? NSButton) ?? findViews(of: NSButton.self, in: view).first, btn.isEnabled {
-                btn.performClick(nil)
-            } else {
-                clickView(view, in: win)
-            }
-            return true
-        }
-        if let action = item.action {
-            return NSApp.sendAction(action, to: item.target, from: item)
-        }
-        return false
-    }
-
-    func findVisibleInspector(in win: NSWindow) -> NSView? {
-        guard let root = win.contentView?.superview ?? win.contentView else { return nil }
-        return findViews(of: NSView.self, in: root).first { view in
-            guard String(describing: type(of: view)).contains("InspectorStyleContext"),
-                  !view.isHiddenOrHasHiddenAncestor else { return false }
-            let frame = view.convert(view.bounds, to: nil)
-            return frame.width >= 200 && frame.minX < win.frame.width - 10
-        }
-    }
-
-    func findVisibleToolbarItem(help: String, in win: NSWindow) -> NSToolbarItem? {
-        guard let items = win.toolbar?.visibleItems else { return nil }
-        for item in items {
-            if item.toolTip == help || item.label == help {
-                return item
-            }
-            if let group = item as? NSToolbarItemGroup {
-                if let sub = group.subitems.first(where: { $0.toolTip == help || $0.label == help }) {
-                    return sub
-                }
-            }
-        }
-        return nil
-    }
-
-    func countToolbarItems(help: String, in win: NSWindow) -> Int {
-        guard let items = win.toolbar?.items else { return 0 }
-        var count = 0
-        for item in items {
-            if item.toolTip == help || item.label == help {
-                count += 1
-            }
-            if let group = item as? NSToolbarItemGroup {
-                count += group.subitems.filter { $0.toolTip == help || $0.label == help }.count
-            }
-        }
-        return count
-    }
-
-    func clickSidePanelCloseButton(in win: NSWindow) -> Bool {
-        clickToolbarItem(help: "Hide Inspector", in: win)
-    }
-
     // 3. Launch the real Welcome library window with Alpha selected.
     let library = LibraryModel()
     library.refresh()
     library.selected = diskA
-    guard let alphaKey = library.machines.first(where: { $0.disk == diskA })?.key else {
-        throw CheckError(description: "missing Alpha machine key")
-    }
     let sessionA = library.session(for: diskA)
     let shellA = library.shellSession(for: diskA)
     let shellB = library.shellSession(for: diskB)
@@ -2198,36 +2109,9 @@ func testRightMenuEndToEnd() throws {
             && reopenedShellA.terminal.plainText().contains("[Virtual machine stopped]")
     }, "Halting VM while right inspector is open disconnects shell and records stopped message")
 
-    // 11. Dedicated MachineWindow (windowed mode) exposes combined Play/Pause and Stop toolbar buttons.
-    let machineHC = NSHostingController(rootView: MachineWindow(library: library, machineKey: alphaKey))
-    let machineWin = NSWindow(contentViewController: machineHC)
-    machineWin.isReleasedWhenClosed = false
-    machineWin.setContentSize(NSSize(width: 1100, height: 700))
-    machineWin.makeKeyAndOrderFront(nil)
-    defer {
-        machineWin.orderOut(nil)
-        machineWin.close()
-        pumpMainRunLoop(0.05)
-    }
-
-    try check(waitUntil(3.0) {
-        findToolbarItem(help: "Start", in: machineWin) != nil
-            && findToolbarItem(help: "Stop…", in: machineWin) != nil
-    }, "Dedicated MachineWindow exposes combined Play/Pause and Stop toolbar buttons")
-    if let toolbar = machineWin.toolbar {
-        try check(toolbar.displayMode == .iconOnly, "MachineWindow toolbar uses icon-only display mode")
-        try check(!toolbar.allowsUserCustomization, "MachineWindow toolbar disables user customization")
-        try check(!toolbar.autosavesConfiguration, "MachineWindow toolbar disables configuration autosave")
-    } else {
-        throw CheckError(description: "MachineWindow missing toolbar")
-    }
-
-    // 12. Stop request opens native confirmation sheet before halting in both Workspace and MachineWindow.
+    // 11. Stop request opens native confirmation sheet before halting in Workspace.
     sessionA.stopped = false
     sessionA.paused = false
-    try check(waitUntil(2.0) {
-        findToolbarItem(help: "Stop…", in: machineWin)?.isEnabled == true
-    }, "Stop toolbar button is enabled when VM is running")
 
     func pressSheetButton(titled title: String, in parent: NSWindow) -> Bool {
         waitUntil(2.0) {
@@ -2267,11 +2151,7 @@ func testRightMenuEndToEnd() throws {
     NSApp.activate(ignoringOtherApps: true)
     win.makeKeyAndOrderFront(nil)
     pumpMainRunLoop(0.1)
-    NotificationCenter.default.post(
-        name: .vmmRequestStop,
-        object: diskA,
-        userInfo: ["fromBrowserToolbar": true]
-    )
+    NotificationCenter.default.post(name: .vmmRequestStop, object: diskA)
     try check(waitUntil(2.0) {
         win.attachedSheet != nil
     }, "Stop request in Workspace window presents confirmation alert sheet")
@@ -2283,17 +2163,13 @@ func testRightMenuEndToEnd() throws {
     }, "Cancel dismisses Stop confirmation sheet")
     try check(!sessionA.stopped, "Cancelling Stop confirmation leaves VM running")
 
-    machineWin.makeKeyAndOrderFront(nil)
-    pumpMainRunLoop(0.05)
-    try check(clickToolbarItem(help: "Stop…", in: machineWin), "Click Stop toolbar button in MachineWindow")
+    NotificationCenter.default.post(name: .vmmRequestStop, object: diskA)
     try check(waitUntil(2.0) {
-        machineWin.attachedSheet != nil
-    }, "Stop button in MachineWindow presents confirmation sheet")
-    try check(!sessionA.stopped, "Opening Stop confirmation sheet in MachineWindow does not stop VM immediately")
-
-    try check(pressSheetButton(titled: "Stop", in: machineWin), "Press Stop in Stop confirmation sheet")
+        win.attachedSheet != nil
+    }, "Second Stop request presents confirmation alert sheet")
+    try check(pressSheetButton(titled: "Stop", in: win), "Press Stop in Stop confirmation sheet")
     try check(waitUntil(2.0) {
-        machineWin.attachedSheet == nil && sessionA.stopped
+        win.attachedSheet == nil && sessionA.stopped
     }, "Confirming Stop in sheet dismisses sheet and stops VM")
 }
 

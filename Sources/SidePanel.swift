@@ -87,19 +87,6 @@ enum MachineSideTool: String, CaseIterable, Identifiable, Hashable {
         }
     }
 
-    static func fromPluginID(_ id: String) -> MachineSideTool? {
-        switch id {
-        case "vmm-terminal": return .shell
-        case "vmm-backups": return .backups
-        case "vmm-checkpoints": return .checkpoints
-        case "vmm-updates": return .updates
-        case "vmm-ports": return .ports
-        case "vmm-share": return .shares
-        case "vmm-memory": return .memory
-        default: return nil
-        }
-    }
-
     static let bundledPluginOrder: [MachineSideTool] = [
         .shell, .backups, .checkpoints, .updates, .ports, .shares, .memory
     ]
@@ -1013,7 +1000,6 @@ private struct SidePanelShellTabLabel: View {
 
 /// Observes the enclosing `NSWindow` width.
 struct WindowWidthObserver: NSViewRepresentable {
-    static var isSettlingInspector = false
     var inspectorPresented: Bool = false
     var onWidth: (CGFloat) -> Void
 
@@ -1256,14 +1242,7 @@ enum VMMPluginsBridge {
         return found.enabled
     }
 
-    static func isMemoryInstalledGlobally() -> Bool { isRustPluginInstalledGlobally(id: "vmm-memory") }
-    static func isMemoryEnabled(for disk: String) -> Bool { isRustPluginEnabled(id: "vmm-memory", for: disk) }
-    static func isSharesInstalledGlobally() -> Bool { isRustPluginInstalledGlobally(id: "vmm-share") }
     static func isSharesEnabled(for disk: String) -> Bool { isRustPluginEnabled(id: "vmm-share", for: disk) }
-    static func isPortsInstalledGlobally() -> Bool { isRustPluginInstalledGlobally(id: "vmm-ports") }
-    static func isPortsEnabled(for disk: String) -> Bool { isRustPluginEnabled(id: "vmm-ports", for: disk) }
-    static func isCheckpointsInstalledGlobally() -> Bool { isRustPluginInstalledGlobally(id: "vmm-checkpoints") }
-    static func isCheckpointsEnabled(for disk: String) -> Bool { isRustPluginEnabled(id: "vmm-checkpoints", for: disk) }
 
     @discardableResult
     private static func mutatePlugins(_ req: [String: Any]) throws -> [VMMPluginItem] {

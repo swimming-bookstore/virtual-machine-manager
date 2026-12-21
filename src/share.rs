@@ -16,9 +16,7 @@ use sha2::{Digest, Sha256};
 
 pub const FILE: &str = "shares.json";
 pub const MAX_SHARES: usize = 16;
-pub const MUX_TAG: &str = "vmmshares";
 pub const MUX_MARKER: &str = "vmmshares";
-pub const GUEST_MUX_ROOT: &str = "/run/vmm-shares";
 pub const PLUGIN_ID: &str = "vmm-share";
 pub const TOOL_NAME: &str = "virtual_machine_share";
 
@@ -599,10 +597,6 @@ pub fn invoke_cli(
             &json!({"action": "list", "vm": vm}),
         )?)),
     }
-}
-
-pub fn run_cli(args: &[String]) -> Result<()> {
-    crate::plugin::run_cli_json(args, invoke_cli)
 }
 
 #[cfg(test)]

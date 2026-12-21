@@ -148,7 +148,6 @@ final class TerminalBuffer {
     }
 
     func clearScrollbackAndScreen() { vmm_vt_clear(handle) }
-    func reset() { vmm_vt_reset(handle) }
     func prepareForNewSession() { vmm_vt_prepare_new_session(handle) }
 
     func resize(cols newCols: Int, rows newRows: Int) {
@@ -533,16 +532,6 @@ final class ShellSession: ObservableObject {
         guard let handle = shellHandle else { return }
         lastSentSize = (c, r)
         vmm_shell_resize(handle, UInt16(clamping: c), UInt16(clamping: r))
-    }
-
-    func sendCtrlC() {
-        guard connected else { return }
-        if let vsock = vsockChannel {
-            vsock.sendInput(Data([0x03]))
-            return
-        }
-        guard let handle = shellHandle else { return }
-        vmm_shell_ctrl_c(handle)
     }
 
     func clearScrollback() {

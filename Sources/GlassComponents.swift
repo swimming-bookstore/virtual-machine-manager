@@ -148,40 +148,9 @@ private struct VMMGlassTabSurfaceModifier: ViewModifier {
     }
 }
 
-private struct VMMGlassCircleSurfaceModifier: ViewModifier {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *), !reduceTransparency {
-            content.glassEffect(.regular.interactive(), in: .circle)
-        } else {
-            content
-                .background(
-                    Circle()
-                        .fill(
-                            reduceTransparency
-                                ? AnyShapeStyle(Color(nsColor: .controlBackgroundColor))
-                                : AnyShapeStyle(.ultraThinMaterial)
-                        )
-                        .overlay(
-                            Circle().strokeBorder(
-                                Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10),
-                                lineWidth: 0.75
-                            )
-                        )
-                )
-        }
-    }
-}
-
 extension View {
     func vmmGlassTabSurface(active: Bool, hovered: Bool, id: String, namespace: Namespace.ID) -> some View {
         modifier(VMMGlassTabSurfaceModifier(active: active, hovered: hovered, id: id, namespace: namespace))
-    }
-
-    func vmmGlassCircleSurface() -> some View {
-        modifier(VMMGlassCircleSurfaceModifier())
     }
 
     func vmmGlassCard(cornerRadius: CGFloat = 16) -> some View {
@@ -949,41 +918,6 @@ struct VMMPatternPrefixBadge: View {
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(color.opacity(colorScheme == .dark ? 0.18 : 0.13))
             )
-    }
-}
-
-struct VMMStatusHeader<Trailing: View>: View {
-    let title: String
-    var subtitle: String? = nil
-    var progress: Double? = nil
-    var indeterminate: Bool = false
-    @ViewBuilder var trailing: Trailing
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 13, weight: .semibold))
-                    if let subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 12))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
-                Spacer(minLength: 8)
-                trailing
-            }
-            if let progress {
-                VMMGlassProgressBar(value: min(max(progress, 0), 1))
-            } else if indeterminate {
-                VMMGlassProgressBar(value: nil)
-            }
-        }
-        .padding(.horizontal, 4)
     }
 }
 

@@ -1140,10 +1140,6 @@ pub fn invoke_cli(
     }
 }
 
-pub fn run_cli(args: &[String]) -> Result<()> {
-    plugin::run_cli_json(args, invoke_cli)
-}
-
 fn copy_dir_clean(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
