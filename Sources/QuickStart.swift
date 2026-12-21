@@ -959,10 +959,6 @@ enum SupportDir {
             .appendingPathComponent("Library/Application Support/virtual-machine-manager", isDirectory: true)
     }
 
-    static var snapshotLocation: String {
-        url.appendingPathComponent("snapshots/debian", isDirectory: true).path
-    }
-
     static var snapshotReady: Bool {
         Worker.status(dir: url).snapshotReady
     }

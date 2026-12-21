@@ -57,10 +57,6 @@ pub fn root_dir(disk: &Path) -> PathBuf {
     disk.parent().unwrap_or_else(|| Path::new(".")).join(DIR)
 }
 
-pub fn is_plugin_enabled_for_disk(disk: &Path) -> bool {
-    crate::plugin::is_enabled_for_disk(disk, PLUGIN_ID)
-}
-
 pub fn list(disk: &Path) -> Vec<CheckpointEntry> {
     let root = root_dir(disk);
     let Ok(entries) = fs::read_dir(&root) else {
@@ -669,10 +665,6 @@ pub fn invoke_cli(
             &json!({"action": "list", "vm": vm}),
         )?)),
     }
-}
-
-pub fn run_cli(args: &[String]) -> Result<()> {
-    crate::plugin::run_cli_json(args, invoke_cli)
 }
 
 #[cfg(test)]

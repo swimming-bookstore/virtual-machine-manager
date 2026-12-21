@@ -288,8 +288,6 @@ pub struct Event<'a> {
     pub tunnel_argv: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<Vec<checkpoint::CheckpointEntry>>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "authorizedKeys")]
-    pub authorized_keys: Option<authorized_keys::AuthorizedKeysState>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "backupCount")]
     pub backup_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "backupConfigured")]
@@ -902,12 +900,6 @@ pub enum Action {
         name: Option<String>,
         via_control: bool,
     },
-    AuthorizedKeys {
-        disk: PathBuf,
-        keys: Option<Vec<String>>,
-        apply_live: bool,
-        ip: Option<String>,
-    },
     Status {
         dir: Option<PathBuf>,
         disk: Option<PathBuf>,
@@ -1272,27 +1264,6 @@ pub fn exec_action(action: Action) -> (i32, String) {
                     let mut event = ev("checkpoints", None, Some("done"));
                     event.disk = Some(disk.display().to_string());
                     event.checkpoints = Some(items);
-                    ok_json(event)
-                }
-                Err(err) => err_json(err),
-            }
-        }
-        Action::AuthorizedKeys {
-            disk,
-            keys,
-            apply_live,
-            ip,
-        } => {
-            let result = if keys.is_none() && !apply_live {
-                Ok(authorized_keys::state(&disk))
-            } else {
-                authorized_keys::save_and_patch(&disk, keys.as_deref(), apply_live, ip.as_deref())
-            };
-            match result {
-                Ok(saved) => {
-                    let mut event = ev("authorized-keys", None, Some("done"));
-                    event.disk = Some(disk.display().to_string());
-                    event.authorized_keys = Some(saved);
                     ok_json(event)
                 }
                 Err(err) => err_json(err),

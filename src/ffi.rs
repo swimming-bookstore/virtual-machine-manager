@@ -317,17 +317,6 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                     name,
                     via_control,
                 },
-                FfiRequest::AuthorizedKeys {
-                    disk,
-                    keys,
-                    apply_live,
-                    ip,
-                } => Action::AuthorizedKeys {
-                    disk: PathBuf::from(disk),
-                    keys,
-                    apply_live,
-                    ip,
-                },
                 FfiRequest::Plugins {
                     dir,
                     op,
@@ -407,17 +396,6 @@ pub unsafe extern "C" fn vmm_vt_feed(
 pub unsafe extern "C" fn vmm_vt_resize(vt: *mut VmmVt, cols: u32, rows: u32) {
     if let Some(vt) = unsafe { vt.as_mut() } {
         vt.resize(cols as usize, rows as usize);
-    }
-}
-
-/// Reset terminal parser modes and screen contents on `vt`.
-///
-/// # Safety
-/// `vt` must be null or a valid `VmmVt` pointer.
-#[no_mangle]
-pub unsafe extern "C" fn vmm_vt_reset(vt: *mut VmmVt) {
-    if let Some(vt) = unsafe { vt.as_mut() } {
-        vt.reset();
     }
 }
 
@@ -1002,17 +980,6 @@ pub unsafe extern "C" fn vmm_shell_resize(sh: *const VmmShell, cols: u16, rows: 
     }
 }
 
-/// Send Ctrl-C (`0x03`) to a live shell session's PTY over its `mpsc` channel.
-///
-/// # Safety
-/// `sh` must be null or a valid `VmmShell` pointer.
-#[no_mangle]
-pub unsafe extern "C" fn vmm_shell_ctrl_c(sh: *const VmmShell) {
-    if let Some(sh) = unsafe { sh.as_ref() } {
-        let _ = sh.in_tx.send(StdinMsg::Op(InputOp::CtrlC));
-    }
-}
-
 /// Close and free an opaque `VmmShell` handle.
 ///
 /// # Safety
@@ -1133,10 +1100,6 @@ struct BackupWorkerRequest {
     #[serde(default, rename = "sqlite_databases", alias = "sqliteDatabases")]
     sqlite_databases: Option<Vec<crate::backup::SqliteDatabaseConfig>>,
     #[serde(default)]
-    yaml: Option<String>,
-    #[serde(default)]
-    overwrite: Option<bool>,
-    #[serde(default)]
     tool: Option<String>,
 }
 
@@ -1201,28 +1164,6 @@ fn backup_worker_op(
                 rules,
             )?;
             json!({ "state": state()? })
-        }
-        "read-yaml" => {
-            let (exists, yaml, source) = backup::read_guest_borgmatic_yaml(disk)?;
-            json!({ "exists": exists, "yaml": yaml, "source": source })
-        }
-        "generate-yaml" => {
-            let (yaml, _) = backup::generate_guest_borgmatic_config(
-                &vm()?,
-                disk,
-                req.overwrite.unwrap_or(false),
-            )?;
-            json!({ "yaml": yaml, "state": state()? })
-        }
-        "validate-yaml" => {
-            let yaml = req.yaml.unwrap_or_default();
-            let (valid, output) = backup::validate_guest_borgmatic_yaml(&vm()?, disk, &yaml)?;
-            json!({ "valid": valid, "output": output })
-        }
-        "save-yaml" => {
-            let yaml = req.yaml.unwrap_or_default();
-            let (saved_yaml, _) = backup::save_guest_borgmatic_yaml(&vm()?, disk, &yaml)?;
-            json!({ "yaml": saved_yaml, "state": state()? })
         }
         "update-tool" => {
             let vm_name = vm()?;
@@ -1551,13 +1492,6 @@ enum FfiRequest {
         #[serde(default, rename = "viaControl")]
         via_control: bool,
     },
-    AuthorizedKeys {
-        disk: String,
-        keys: Option<Vec<String>>,
-        #[serde(default, rename = "applyLive")]
-        apply_live: bool,
-        ip: Option<String>,
-    },
     Plugins {
         dir: Option<String>,
         op: String,
@@ -1730,13 +1664,9 @@ mod tests {
             assert_eq!(loaded["state"]["config"]["paths"], serde_json::json!([]));
             assert_eq!(loaded["state"]["config"]["configExists"], false);
 
-            let read_yaml = send_and_wait(r#"{"reqId":2,"op":"read-yaml"}"#);
-            assert_eq!(read_yaml["ok"], true);
-            assert_eq!(read_yaml["exists"], false);
-
             // Editing borgmatic config requires the VM to be running (generated in-VM, never on macOS).
             let added_offline =
-                send_and_wait(r#"{"reqId":3,"op":"add-paths","paths":["~/.local/share/Anki2"]}"#);
+                send_and_wait(r#"{"reqId":2,"op":"add-paths","paths":["~/.local/share/Anki2"]}"#);
             assert_eq!(added_offline["ok"], false);
             assert!(added_offline["error"]
                 .as_str()

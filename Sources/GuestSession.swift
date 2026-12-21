@@ -299,7 +299,6 @@ final class GuestSession: ObservableObject {
     @Published var headline: String
     @Published var error: String?
     @Published var stopped = true
-    @Published var inDedicatedWindow = false
     @Published private(set) var screenEpoch = 0
     @Published var paused = false
     /// Set immediately on Start/Resume click until boot or restore completes or fails, preventing premature Pause.
@@ -489,15 +488,7 @@ final class GuestSession: ObservableObject {
             handleSync(nil)
             self?.reconcilePortForwards()
         }
-        let preCpObs = center.addObserver(forName: .vmmPrepareCheckpointRestore, object: nil, queue: .main) { [weak self] note in
-            guard let self, let url = self.diskURL, (note.object as? String) == url.path else { return }
-            self.prepareForCheckpointRestore()
-        }
-        let postCpObs = center.addObserver(forName: .vmmCheckpointRestored, object: nil, queue: .main) { [weak self] note in
-            guard let self, let url = self.diskURL, (note.object as? String) == url.path else { return }
-            self.reloadAfterCheckpointRestore()
-        }
-        shareObservers = [sObs, portObs, pObs, preCpObs, postCpObs]
+        shareObservers = [sObs, portObs, pObs]
     }
 
     /// Reconciles live background `/usr/bin/ssh -N -L 127.0.0.1:<hostPort>:127.0.0.1:<guestPort>` tunnels with `ports.json`.

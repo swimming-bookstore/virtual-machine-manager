@@ -353,18 +353,6 @@ pub fn sync_live_control(
     Ok(true)
 }
 
-/// Shared CLI runner for built-in plugins (`vmm-memory`, `vmm-share`, `vmm-ports`, `vmm-checkpoints`).
-pub fn run_cli_json(
-    args: &[String],
-    invoke: fn(&Path, &[String], Option<&str>) -> Result<Option<Value>>,
-) -> Result<()> {
-    let default_dir = crate::support_dir();
-    if let Some(val) = invoke(&default_dir, args, None)? {
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    }
-    Ok(())
-}
-
 fn dispatch_builtin_event(support: &Path, id: &str, event: &LifecycleEvent) {
     if let LifecycleEvent::Clone {
         from_key,

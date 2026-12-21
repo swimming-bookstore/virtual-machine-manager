@@ -452,10 +452,6 @@ pub fn invoke_cli(
     }
 }
 
-pub fn run_cli(args: &[String]) -> Result<()> {
-    crate::plugin::run_cli_json(args, invoke_cli)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

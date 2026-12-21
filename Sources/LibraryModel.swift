@@ -14,15 +14,8 @@ extension Notification.Name {
     static let vmmSelectInspectorTool = Notification.Name("VMMSelectInspectorTool")
     /// Menu bar / Top bar: ask the visible guest pane for `object` (disk path) to confirm Stop.
     static let vmmRequestStop = Notification.Name("VMMRequestStop")
-    /// Legacy notifications kept for compatibility.
-    static let vmmNewTab = Notification.Name("VMMNewTab")
-    static let vmmCloseTab = Notification.Name("VMMCloseTab")
-    static let vmmSelectNextTab = Notification.Name("VMMSelectNextTab")
-    static let vmmSelectPreviousTab = Notification.Name("VMMSelectPreviousTab")
-    static let vmmSelectTabIndex = Notification.Name("VMMSelectTabIndex")
     /// Broadcast when global or per-VM plugin enablement or installation changes.
     static let vmmPluginsChanged = Notification.Name("VMMPluginsChanged")
-    static let vmmInspectorPinsChanged = Notification.Name("VMMInspectorPinsChanged")
     /// Broadcast when a VM's VirtioFS shared folders (`shares.json`) change in the UI.
     static let vmmSharesChanged = Notification.Name("VMMSharesChanged")
     /// Broadcast when a VM's persisted SSH port forwards (`ports.json`) change in the UI.
@@ -31,8 +24,6 @@ extension Notification.Name {
     static let vmmCheckpointsChanged = Notification.Name("VMMCheckpointsChanged")
     /// Broadcast when a VM's maintenance memory (`MEMORY.md`, `SOUL.md`, `skills/`, `daily/`) changes.
     static let vmmMemoryChanged = Notification.Name("VMMMemoryChanged")
-    static let vmmPrepareCheckpointRestore = Notification.Name("VMMPrepareCheckpointRestore")
-    static let vmmCheckpointRestored = Notification.Name("VMMCheckpointRestored")
     /// Broadcast when a VM's Delete Protection state (`delete-protected`) changes in Settings or elsewhere.
     static let vmmDeleteProtectionChanged = Notification.Name("VMMDeleteProtectionChanged")
 }
@@ -66,8 +57,6 @@ final class LibraryModel: ObservableObject {
     }
     let detailSlot = GuestSlot()
     let detailSideTabsSlot = SideTabsSlot()
-    private var windowSlots: [String: GuestSlot] = [:]
-    private var windowSideTabsSlots: [String: SideTabsSlot] = [:]
     @Published var error: String?
     @Published var cloning = false
     @Published var naming = false
@@ -106,8 +95,6 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var openBrowserWindows: [UUID: Set<String>] = [:]
     var reopenAsNewTab = false
 
-    var browserWindowCount: Int { openBrowserWindows.count }
-
     func registerBrowserWindow(_ windowID: UUID, machineKeys: Set<String>) {
         if openBrowserWindows[windowID] != machineKeys {
             openBrowserWindows[windowID] = machineKeys
@@ -124,14 +111,6 @@ final class LibraryModel: ObservableObject {
             reopenAsNewTab = true
             selected = nil
         }
-    }
-
-    func otherWindowMachineKeys(excluding windowID: UUID) -> Set<String> {
-        var result: Set<String> = []
-        for (id, keys) in openBrowserWindows where id != windowID {
-            result.formUnion(keys)
-        }
-        return result
     }
 
     private static let pinnedMachinesFilename = "pinned-machines.json"
@@ -244,8 +223,6 @@ final class LibraryModel: ObservableObject {
         guard Self.pendingFirstName else { return }
         askFromWizard()
     }
-
-    func noteBlankMachine(_: Bool) {}
 
     func askFromWizard() {
         Self.pendingFirstName = false
@@ -432,8 +409,6 @@ final class LibraryModel: ObservableObject {
 
     private func release(_ disk: String, completion: (() -> Void)? = nil) {
         let key = sessionKey(for: disk)
-        windowSlots.removeValue(forKey: key)
-        windowSideTabsSlots.removeValue(forKey: key)
         sessionStateCancellables.removeValue(forKey: key)
         sideTabsByMachine.removeValue(forKey: key)?.disconnectAll()
         guard let session = sessions.removeValue(forKey: key) else {
@@ -442,11 +417,6 @@ final class LibraryModel: ObservableObject {
         }
         session.releaseScreen()
         session.stop(completion: completion)
-    }
-
-    func setDedicatedWindow(_ disk: String, open: Bool) {
-        let key = sessionKey(for: disk)
-        sessions[key]?.inDedicatedWindow = open
     }
 
     private func create(name: String?) {
@@ -535,12 +505,10 @@ final class LibraryModel: ObservableObject {
             sessions[key]?.stop()
             sessions.removeValue(forKey: key)
             sessionStateCancellables.removeValue(forKey: key)
-            windowSlots.removeValue(forKey: key)
         }
         for key in sideTabsByMachine.keys.filter({ !liveKeys.contains($0) }) {
             sideTabsByMachine[key]?.disconnectAll()
             sideTabsByMachine.removeValue(forKey: key)
-            windowSideTabsSlots.removeValue(forKey: key)
         }
         for item in status.machines {
             let key = item.key ?? item.disk
@@ -570,28 +538,6 @@ final class LibraryModel: ObservableObject {
                 detailSideTabsSlot.select(sideTabs(for: current))
             }
         }
-    }
-
-    func windowSlot(for machineKey: String, disk: String) -> GuestSlot {
-        let current = session(for: disk)
-        if let slot = windowSlots[machineKey] {
-            slot.select(current)
-            return slot
-        }
-        let slot = GuestSlot(current)
-        windowSlots[machineKey] = slot
-        return slot
-    }
-
-    func windowSideTabsSlot(for machineKey: String, disk: String) -> SideTabsSlot {
-        let current = sideTabs(for: disk)
-        if let slot = windowSideTabsSlots[machineKey] {
-            slot.select(current)
-            return slot
-        }
-        let slot = SideTabsSlot(current)
-        windowSideTabsSlots[machineKey] = slot
-        return slot
     }
 
     private func bindGuestCallbacks(_ guest: GuestSession, key: String) {
@@ -801,10 +747,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 enum AppWindow {
-    static func closeMain() {
-        for window in NSApp.windows where isMain(window) && window.isVisible { window.close() }
-    }
-
     static func closeQuickStart() {
         for window in NSApp.windows where isQuickStart(window) && window.isVisible { window.close() }
     }
@@ -841,18 +783,6 @@ enum AppWindow {
         }
         if #available(macOS 15.0, *), toolbar.allowsDisplayModeCustomization {
             toolbar.allowsDisplayModeCustomization = false
-        }
-        prioritizePanelToggle(in: toolbar)
-    }
-
-    static func prioritizePanelToggle(in toolbar: NSToolbar) {
-        for item in toolbar.items {
-            if item.toolTip == "Hide Inspector" || item.toolTip == "Show Inspector"
-                || item.toolTip == "Hide Right Panel" || item.toolTip == "Show Right Panel" {
-                if item.visibilityPriority != .high {
-                    item.visibilityPriority = .high
-                }
-            }
         }
     }
 

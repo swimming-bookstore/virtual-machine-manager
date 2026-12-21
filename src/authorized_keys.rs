@@ -20,7 +20,6 @@ use crate::preseed::AUTHORIZED;
 use crate::ssh;
 
 pub const FILE: &str = "authorized_keys";
-pub const SHARE_TAG: &str = "vmmssh";
 pub const SHARE_DIR: &str = "ssh-keys";
 pub const ATTACHED_MARKER: &str = ".attached";
 pub const GUEST_READY_MARKER: &str = ".guest-ready";
