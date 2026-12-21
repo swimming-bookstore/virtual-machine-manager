@@ -1915,14 +1915,29 @@ func testRightMenuEndToEnd() throws {
         clickPoint(centerInWin, in: targetWin)
     }
 
+    func toolbarItemMatches(_ item: NSToolbarItem, help: String) -> Bool {
+        if item.toolTip == help || item.label == help {
+            return true
+        }
+        if let view = item.view {
+            if view.toolTip == help || view.accessibilityLabel() == help {
+                return true
+            }
+            if findViews(of: NSView.self, in: view).contains(where: { $0.toolTip == help || $0.accessibilityLabel() == help }) {
+                return true
+            }
+        }
+        return false
+    }
+
     func findToolbarItem(help: String, in win: NSWindow) -> NSToolbarItem? {
         guard let items = win.toolbar?.items else { return nil }
         for item in items {
-            if item.toolTip == help || item.label == help {
+            if toolbarItemMatches(item, help: help) {
                 return item
             }
             if let group = item as? NSToolbarItemGroup {
-                if let sub = group.subitems.first(where: { $0.toolTip == help || $0.label == help }) {
+                if let sub = group.subitems.first(where: { toolbarItemMatches($0, help: help) }) {
                     return sub
                 }
             }
@@ -2200,20 +2215,33 @@ func testRightMenuEndToEnd() throws {
 
     // 11. Dedicated MachineWindow (windowed mode) exposes combined Play/Pause and Stop toolbar buttons.
     let machineHC = NSHostingController(rootView: MachineWindow(library: library, machineKey: alphaKey))
+    machineHC.sceneBridgingOptions = .all
     let machineWin = NSWindow(contentViewController: machineHC)
     machineWin.isReleasedWhenClosed = false
     machineWin.setContentSize(NSSize(width: 1100, height: 700))
     machineWin.makeKeyAndOrderFront(nil)
+    machineWin.layoutIfNeeded()
+    machineWin.displayIfNeeded()
     defer {
         machineWin.orderOut(nil)
         machineWin.close()
         pumpMainRunLoop(0.05)
     }
 
+    func describeToolbar(in win: NSWindow) -> String {
+        guard let toolbar = win.toolbar else { return "toolbar=nil" }
+        let items = toolbar.items.map { item -> String in
+            let viewInfo = item.view.map { "\(type(of: $0))(toolTip=\(String(describing: $0.toolTip)))" } ?? "nil"
+            return "[id=\(item.itemIdentifier.rawValue), label='\(item.label)', toolTip=\(String(describing: item.toolTip)), enabled=\(item.isEnabled), view=\(viewInfo)]"
+        }
+        return "toolbar(items=\(items.count)): \(items.joined(separator: ", "))"
+    }
+
     try check(waitUntil(3.0) {
-        findToolbarItem(help: "Start", in: machineWin) != nil
+        machineWin.layoutIfNeeded()
+        return findToolbarItem(help: "Start", in: machineWin) != nil
             && findToolbarItem(help: "Stop…", in: machineWin) != nil
-    }, "Dedicated MachineWindow exposes combined Play/Pause and Stop toolbar buttons")
+    }, "Dedicated MachineWindow exposes combined Play/Pause and Stop toolbar buttons (\(describeToolbar(in: machineWin)))")
     if let toolbar = machineWin.toolbar {
         try check(toolbar.displayMode == .iconOnly, "MachineWindow toolbar uses icon-only display mode")
         try check(!toolbar.allowsUserCustomization, "MachineWindow toolbar disables user customization")

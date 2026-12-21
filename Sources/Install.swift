@@ -267,6 +267,10 @@ struct Install: View {
         !guest.stopped && !guest.paused && !guest.starting && !guest.stopping
     }
 
+    private var playPauseTitle: String {
+        showPauseIcon ? "Pause" : (guest.paused ? "Resume" : "Start")
+    }
+
     private var playPauseButton: some View {
         Button {
             if guest.stopped || guest.paused {
@@ -275,10 +279,10 @@ struct Install: View {
                 guest.pauseGuest()
             }
         } label: {
-            Image(systemName: showPauseIcon ? "pause.fill" : "play.fill")
+            Label(playPauseTitle, systemImage: showPauseIcon ? "pause.fill" : "play.fill")
         }
         .disabled(guest.starting || guest.pausing || guest.stopping)
-        .help(showPauseIcon ? "Pause" : (guest.paused ? "Resume" : "Start"))
+        .help(playPauseTitle)
     }
 
     private var stopDisabled: Bool {
@@ -287,7 +291,7 @@ struct Install: View {
 
     private var stopButton: some View {
         Button { confirmingStop = true } label: {
-            Image(systemName: "stop.fill")
+            Label("Stop…", systemImage: "stop.fill")
         }
         .disabled(stopDisabled)
         .help("Stop…")
