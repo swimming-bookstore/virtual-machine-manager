@@ -632,6 +632,7 @@ struct BrowserInspector: View {
     @ObservedObject var guestSlot: GuestSlot
     @ObservedObject var tabsSlot: SideTabsSlot
     @Binding var panel: MachineSidePanelState
+    var onDeleteMachine: (() -> Void)? = nil
 
     private var guest: GuestSession { guestSlot.session }
     private var isGuestRunning: Bool { !guest.stopped && !guest.paused && !guest.pausing && !guest.starting && !guest.stopping }
@@ -647,7 +648,8 @@ struct BrowserInspector: View {
                 sshReady: guest.sshReady,
                 tabsSlot: tabsSlot,
                 panel: $panel,
-                onStartMachine: { guest.ensureRunning(disk, pointer: true) }
+                onStartMachine: { guest.ensureRunning(disk, pointer: true) },
+                onDeleteMachine: onDeleteMachine
             )
         } else {
             Color.clear

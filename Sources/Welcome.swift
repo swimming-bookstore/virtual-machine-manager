@@ -258,7 +258,8 @@ struct BrowserWindowContent: View {
                             disk: machine.disk,
                             guestSlot: windowTabs.guestSlot,
                             tabsSlot: windowTabs.sideTabsSlot,
-                            panel: $panel
+                            panel: $panel,
+                            onDeleteMachine: { library.askDelete(machine.disk) }
                         )
                         .frame(width: resolvedInspectorWidth)
                     }
