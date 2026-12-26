@@ -173,11 +173,11 @@ flowchart TD
     - Menu contents: all globally enabled plugins (checkmark on active tool, icon, title, and trailing shortcut—or `Off` when disabled on this VM), divider, and `Settings` (`⌥⌘8`).
   - **Trailing Control Cluster (left to right):**
     1. **Contextual tool icon actions** (always-on circular Liquid Glass icon buttons `VMMBarIconButton`, shown only when the active tool is On):
-       - `Terminal`: `+` (`New Terminal Tab`), `↗` (`Open in Terminal.app`), and `↻` (`Reconnect`, shown only when disconnected).
+       - `Terminal`: `+` (`New Terminal Tab`, disabled while paused, stopped, or transitioning), `↗` (`Open in Terminal.app`), and `↻` (`Reconnect`, shown only when disconnected).
        - `Checkpoints`: `+` / `×` (toggles embedded Row 1 checkpoint composer).
        - `Shared Folders`: `+` / `×` (toggles embedded Row 1 shared-folder composer).
        - `Memory`: `+` / `×` (`New Skill`, shown when `skills/` segment is active) + `📁` (`Show in Finder`, reveals `machines/<VM>/memory/`).
-       - `Settings`: `🔒` (`lock.fill`, subtle `.secondary` indicator when VM is running/paused/transitioning) + `📁` (`Show in Finder`, reveals `disk.img`).
+       - `Settings`: `📁` (`Show in Finder`, reveals `disk.img`).
     2. **Stationary Per-VM Plugin Switch** (`Toggle` `.switch`): rendered for every plugin (`isPlugin == true`), hidden only on `Settings`. Never shifts horizontally between `On` and `Off`.
 - **Default tool:** Each VM remembers its selected tool and opens on `Terminal` by default (falling back to the first enabled plugin or `Settings` if `Terminal` is globally disabled).
 
@@ -264,7 +264,7 @@ flowchart TD
     - Drill-in view: Row 1 header `[ ← daily/YYYY-MM-DD.md ]` back button above the full-height read-only monospaced viewer.
 
 ### 3.13 Settings (`MachineSettings` in `Sources/Install.swift`)
-- **Built-in non-plugin pane** (no On/Off switch on the `42pt` bar; `lock.fill` indicator when active/locked and `folder` `Show in Finder` sit on the `42pt` Inspector header bar).
+- **Built-in non-plugin pane** (no On/Off switch on the `42pt` bar; `folder` `Show in Finder` sits on the `42pt` Inspector header bar).
 - **Two Headerless `VMMGroup` Cards + Destructive Action Button** (no `"Hardware"` title above the card, no bottom `Show in Finder` button below the card):
   1. **Hardware Card** (3 symmetric rows, disabled while VM is running, paused, or transitioning):
      1. **CPU:** `cpu` icon + `CPU` + `"\(cpu) core(s)"` (`.secondary`, `.monospacedDigit()`), slider (`1...maxCPU`, no ticks), bounds `1 core` / `"\(maxCPU) cores"`.

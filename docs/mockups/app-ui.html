@@ -1322,7 +1322,7 @@ function renderRightInspector(vm) {
 
         <div class="flex items-center gap-1.5 shrink-0">
           ${tool.id === "shell" && isOn ? `
-            <button id="addTermTabBtn" class="gbtn sm circle glass" title="New Terminal Tab">${IC.plus}</button>
+            <button id="addTermTabBtn" class="gbtn sm circle glass" ${vm.status !== "running" ? "disabled" : ""} title="New Terminal Tab">${IC.plus}</button>
             <button class="gbtn sm circle glass" title="Open in Terminal.app">${IC.ext}</button>
           ` : ``}
           ${tool.id === "checkpoints" && isOn ? `
@@ -1336,7 +1336,6 @@ function renderRightInspector(vm) {
             <button class="gbtn sm circle glass" title="Show in Finder">${IC.folder}</button>
           ` : ``}
           ${tool.id === "settings" ? `
-            ${vm.status !== "stopped" ? `<span style="color: var(--ink-2);" title="Stop VM to edit hardware">${IC.lock}</span>` : ``}
             <button class="gbtn sm circle glass" title="Show in Finder">${IC.folder}</button>
           ` : ``}
 

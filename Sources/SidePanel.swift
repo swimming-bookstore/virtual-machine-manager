@@ -598,7 +598,12 @@ private struct MachineSidePanelContent: View {
             switch tabs.selectedTool {
             case .shell:
                 if isOn {
-                    VMMBarIconButton(systemImage: "plus", help: "New Terminal Tab") {
+                    VMMBarIconButton(
+                        systemImage: "plus",
+                        help: "New Terminal Tab",
+                        disabled: disk.isEmpty || !running || paused || transitioning
+                    ) {
+                        guard running && !paused && !transitioning else { return }
                         withAnimation(.easeInOut(duration: 0.14)) {
                             _ = tabs.addTerminalSubtab()
                         }
@@ -667,12 +672,6 @@ private struct MachineSidePanelContent: View {
                     }
                 }
             case .settings:
-                if running || paused || transitioning {
-                    Image(systemName: "lock.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .help("Stop VM to edit hardware")
-                }
                 VMMBarIconButton(
                     systemImage: "folder",
                     help: "Show in Finder",

@@ -726,8 +726,8 @@ struct VMMRowIconButton: View {
                                 .overlay(Circle().strokeBorder(Color.red.opacity(0.35), lineWidth: 0.5))
                         } else {
                             Circle()
-                                .fill(Color.clear)
-                                .vmmGlassCircle(interactive: true)
+                                .fill(Color.primary.opacity(0.08))
+                                .overlay(Circle().strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
                         }
                     }
                 }
@@ -757,14 +757,10 @@ struct VMMBarIconButton: View {
                 .foregroundStyle(
                     disabled
                         ? AnyShapeStyle(.tertiary)
-                        : (hovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.primary.opacity(0.8)))
+                        : (hovered ? AnyShapeStyle(.primary) : AnyShapeStyle(.primary.opacity(0.85)))
                 )
                 .frame(width: size, height: size)
-                .background {
-                    Circle()
-                        .fill(hovered && !disabled ? Color.primary.opacity(0.06) : Color.clear)
-                        .vmmGlassCircle(interactive: !disabled)
-                }
+                .vmmGlassCircle(interactive: !disabled)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
