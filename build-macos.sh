@@ -52,7 +52,7 @@ if command -v cargo >/dev/null 2>&1; then
   if [ ! -x target/release/virtual-machine-worker ] || [ ! -f target/release/libvirtual_machine_worker.a ]; then
     NEED_CARGO=1
   else
-    for src in Cargo.toml Cargo.lock debian.cfg src/*.rs src/*.py; do
+    for src in Cargo.toml Cargo.lock debian.cfg $(find src -type f \( -name '*.rs' -o -name '*.py' \) | sort); do
       if [ -f "$src" ] && [ "$src" -nt target/release/libvirtual_machine_worker.a ]; then
         NEED_CARGO=1
         break

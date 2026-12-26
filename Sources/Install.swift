@@ -230,6 +230,7 @@ struct MachineSettings: View {
     var running: Bool
     var paused: Bool
     var transitioning: Bool = false
+    var onDelete: (() -> Void)? = nil
 
     @State private var cpu = GuestHardware.defaultCPU
     @State private var memory = GuestHardware.defaultMemoryGB
@@ -251,6 +252,7 @@ struct MachineSettings: View {
     @State private var readEpoch = 0
     @State private var settleReads = 0
     @State private var deleteProtected = false
+    @State private var savingDeleteProtection = false
     @State private var diskWatch = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var maxCPU: Int { max(1, VZVirtualMachineConfiguration.maximumAllowedCPUCount) }
@@ -308,6 +310,18 @@ struct MachineSettings: View {
                     .padding(.horizontal, 12)
                     .frame(minHeight: 42)
                 }
+
+                Button(role: .destructive) {
+                    onDelete?()
+                } label: {
+                    Text("Delete Virtual Machine…")
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity)
+                }
+                .vmmGlassButtonStyle(shape: .capsule)
+                .controlSize(.large)
+                .disabled(disk.isEmpty || savingDeleteProtection)
+                .help("Delete this virtual machine")
             }
             .padding(14)
         }
@@ -519,16 +533,22 @@ struct MachineSettings: View {
     private func setDeleteProtected(_ on: Bool) {
         guard !disk.isEmpty, on != deleteProtected else { return }
         deleteProtected = on
+        savingDeleteProtection = true
         let path = disk
         DispatchQueue.global(qos: .userInitiated).async {
             let err = Worker.setDeleteProtected(disk: URL(fileURLWithPath: path), protected: on)
             DispatchQueue.main.async {
                 guard path == disk else { return }
+                savingDeleteProtection = false
                 if let err {
                     deleteProtected = !on
                     error = err
                 } else {
-                    NotificationCenter.default.post(name: .vmmDeleteProtectionChanged, object: path)
+                    NotificationCenter.default.post(
+                        name: .vmmDeleteProtectionChanged,
+                        object: path,
+                        userInfo: ["protected": on]
+                    )
                 }
             }
         }

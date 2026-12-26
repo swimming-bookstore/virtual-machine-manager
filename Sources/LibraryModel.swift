@@ -200,8 +200,14 @@ final class LibraryModel: ObservableObject {
             forName: .vmmDeleteProtectionChanged,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            self?.refresh()
+        ) { [weak self] note in
+            guard let self else { return }
+            if let disk = note.object as? String,
+               let protected = note.userInfo?["protected"] as? Bool,
+               let idx = self.machines.firstIndex(where: { $0.disk == disk }) {
+                self.machines[idx].deleteProtected = protected
+            }
+            self.refresh()
         }
     }
 
@@ -696,6 +702,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var replyToTerminate: ((NSApplication, Bool) -> Void)?
     var terminationTimeout: TimeInterval = 60
 
+    @MainActor
     func bind(_ model: LibraryModel) {
         if library !== model {
             library = model

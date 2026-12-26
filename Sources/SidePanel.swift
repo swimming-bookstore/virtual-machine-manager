@@ -323,6 +323,7 @@ struct MachineSidePanel: View {
     @ObservedObject var tabsSlot: SideTabsSlot
     @Binding var panel: MachineSidePanelState
     var onStartMachine: (() -> Void)? = nil
+    var onDeleteMachine: (() -> Void)? = nil
 
     private var tabs: MachineSideTabs { tabsSlot.session }
 
@@ -336,7 +337,8 @@ struct MachineSidePanel: View {
             sshReady: sshReady,
             tabs: tabs,
             panel: $panel,
-            onStartMachine: onStartMachine
+            onStartMachine: onStartMachine,
+            onDeleteMachine: onDeleteMachine
         )
     }
 }
@@ -351,6 +353,7 @@ private struct MachineSidePanelContent: View {
     @ObservedObject var tabs: MachineSideTabs
     @Binding var panel: MachineSidePanelState
     var onStartMachine: (() -> Void)?
+    var onDeleteMachine: (() -> Void)?
 
     @State private var builtInEntries: [VMMBuiltInPluginEntry] = []
     @State private var customPlugins: [VMMPluginItem] = []
@@ -786,7 +789,8 @@ private struct MachineSidePanelContent: View {
                     disk: disk,
                     running: running,
                     paused: paused,
-                    transitioning: transitioning
+                    transitioning: transitioning,
+                    onDelete: onDeleteMachine
                 )
             }
         }

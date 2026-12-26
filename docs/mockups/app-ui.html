@@ -1235,8 +1235,9 @@ function renderMemoryPane() {
 
 function renderSettingsPane(vm) {
   const locked = vm.status !== "stopped";
+  const prot = vm.deleteProtected !== false;
   return `
-    <div class="flex-1 overflow-y-auto p-3.5">
+    <div class="flex-1 overflow-y-auto p-3.5 space-y-3.5">
       <div class="vmm-group">
         <div class="vmm-row flex-col items-stretch gap-1.5">
           <div class="flex items-center justify-between text-[12.5px]">
@@ -1268,6 +1269,17 @@ function renderSettingsPane(vm) {
           <div class="flex justify-between text-[10.5px] num" style="color: var(--ink-2);"><span>8 GB</span><span>510 GB</span></div>
         </div>
       </div>
+
+      <div class="vmm-group">
+        <div class="vmm-row justify-between">
+          <span>Delete Protection</span>
+          <div id="hwDelProtSw" class="mac-switch ${prot ? "on" : "off"}" title="Prevent this virtual machine from being deleted"><span></span></div>
+        </div>
+      </div>
+
+      <button id="hwDelVmBtn" class="gbtn glass w-full justify-center" style="color: var(--red); height: 32px;" title="Delete this virtual machine">
+        Delete Virtual Machine…
+      </button>
     </div>
   `;
 }
@@ -2233,6 +2245,34 @@ function bindWorkspaceEvents() {
   if (hdi) hdi.onblur = () => {
     const n = parseInt(hdi.value, 10);
     if (!Number.isNaN(n)) getVm().disk = Math.min(510, Math.max(8, n));
+    renderStage();
+  };
+  const hdp = document.getElementById("hwDelProtSw");
+  if (hdp) hdp.onclick = () => {
+    const v = getVm();
+    v.deleteProtected = v.deleteProtected === false;
+    renderStage();
+  };
+  const hdv = document.getElementById("hwDelVmBtn");
+  if (hdv) hdv.onclick = () => {
+    const v = getVm();
+    if (v.deleteProtected !== false) {
+      state.confirmAlert = {
+        title: `“${v.name}” Is Protected`,
+        body: "Turn off Delete Protection in Settings to delete this virtual machine.",
+        cta: "Open Settings",
+        act: "open-settings",
+        key: v.key
+      };
+    } else {
+      state.confirmAlert = {
+        title: `Delete “${v.name}”?`,
+        body: "The virtual machine and its disk will be removed. This can’t be undone.",
+        cta: "Delete",
+        act: "delete",
+        key: v.key
+      };
+    }
     renderStage();
   };
 }

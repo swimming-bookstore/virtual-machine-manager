@@ -2129,6 +2129,19 @@ fn swift_app_and_wizard_integration() -> Result<()> {
         assert!(status.success(), "cargo build --lib failed");
     }
 
+    let mut swift_lib_sources: Vec<String> = fs::read_dir(root.join("Sources"))?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if name.ends_with(".swift") && name != "App.swift" {
+                Some(format!("Sources/{name}"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    swift_lib_sources.sort();
+
     // 1. Typecheck the full app entry point including Sources/App.swift with warnings-as-errors.
     let typecheck = Command::new("swiftc")
         .current_dir(root)
@@ -2156,20 +2169,8 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "-framework",
             "Virtualization",
             "Sources/App.swift",
-            "Sources/LibraryModel.swift",
-            "Sources/Welcome.swift",
-            "Sources/QuickStart.swift",
-            "Sources/Guest.swift",
-            "Sources/GuestSession.swift",
-            "Sources/Install.swift",
-            "Sources/Shell.swift",
-            "Sources/Backups.swift",
-            "Sources/Updates.swift",
-            "Sources/GlassComponents.swift",
-            "Sources/SidePanel.swift",
-            "Sources/InspectorPanes.swift",
-            "Sources/ControlServer.swift",
         ])
+        .args(&swift_lib_sources)
         .output()?;
     assert!(
         typecheck.status.success(),
@@ -2203,21 +2204,9 @@ fn swift_app_and_wizard_integration() -> Result<()> {
             "-framework",
             "Virtualization",
             "-lsqlite3",
-            "Sources/LibraryModel.swift",
-            "Sources/Welcome.swift",
-            "Sources/QuickStart.swift",
-            "Sources/Guest.swift",
-            "Sources/GuestSession.swift",
-            "Sources/Install.swift",
-            "Sources/Shell.swift",
-            "Sources/Backups.swift",
-            "Sources/Updates.swift",
-            "Sources/GlassComponents.swift",
-            "Sources/SidePanel.swift",
-            "Sources/InspectorPanes.swift",
-            "Sources/ControlServer.swift",
-            "tests/app_test.swift",
         ])
+        .args(&swift_lib_sources)
+        .arg("tests/app_test.swift")
         .arg(&staticlib)
         .arg("-o")
         .arg(&bin)
