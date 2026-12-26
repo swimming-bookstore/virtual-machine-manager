@@ -2591,6 +2591,7 @@ func testRestoreErrorFallbackAndPauseCleanupRace() throws {
     #endif
 }
 
+@MainActor
 func testControlServerAndVirtioFSShares() throws {
     let base = SupportDir.url.appendingPathComponent("control-test-\(UUID().uuidString)", isDirectory: true)
     let prevEnv = ProcessInfo.processInfo.environment["VMM_DIR"]
@@ -3244,6 +3245,7 @@ func testDeleteProtectionLifecycle() throws {
 }
 
 @main
+@MainActor
 enum AppIntegrationTests {
     static func main() {
         if ProcessInfo.processInfo.environment["VMM_CHECK_VZ"] == "1" {

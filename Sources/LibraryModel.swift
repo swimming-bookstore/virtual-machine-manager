@@ -696,6 +696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var replyToTerminate: ((NSApplication, Bool) -> Void)?
     var terminationTimeout: TimeInterval = 60
 
+    @MainActor
     func bind(_ model: LibraryModel) {
         if library !== model {
             library = model

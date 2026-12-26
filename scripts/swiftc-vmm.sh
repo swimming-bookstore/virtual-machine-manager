@@ -1,6 +1,6 @@
 #!/bin/sh
 # Canonical Swift compiler wrapper for Virtual Machine Manager app, tests, and asset tools.
-# Centralizes flags, frameworks, Rust staticlib lookup, and the 13 core Swift source files.
+# Centralizes flags, frameworks, Rust staticlib lookup, and automatic discovery of Sources/*.swift.
 #
 # Usage:
 #   ./scripts/swiftc-vmm.sh [extra swiftc flags & entrypoint files...]
@@ -33,7 +33,8 @@ GLASS_SRC="${VMM_GLASS_SRC:-Sources/GlassComponents.swift}"
 
 mkdir -p .build target/swift-module-cache target/swift-pch
 
-exec swiftc -warnings-as-errors -disable-sandbox \
+set -- \
+  -warnings-as-errors -disable-sandbox \
   -module-cache-path target/swift-module-cache \
   -pch-output-dir target/swift-pch \
   -target "$(uname -m)-apple-macosx14.0" \
@@ -43,18 +44,16 @@ exec swiftc -warnings-as-errors -disable-sandbox \
   -framework AppKit \
   -framework Virtualization \
   -lsqlite3 \
-  Sources/LibraryModel.swift \
-  Sources/Welcome.swift \
-  Sources/QuickStart.swift \
-  Sources/Guest.swift \
-  Sources/GuestSession.swift \
-  Sources/Install.swift \
-  Sources/Shell.swift \
-  "$BACKUPS_SRC" \
-  Sources/Updates.swift \
-  "$GLASS_SRC" \
-  Sources/SidePanel.swift \
-  Sources/InspectorPanes.swift \
-  Sources/ControlServer.swift \
-  "$@" \
-  "$STATICLIB"
+  "$@"
+
+# Discover all library Swift files in Sources/ (App.swift is passed by callers when building the app).
+for f in Sources/*.swift; do
+  case "$f" in
+    Sources/App.swift) continue ;;
+    Sources/Backups.swift) set -- "$@" "$BACKUPS_SRC" ;;
+    Sources/GlassComponents.swift) set -- "$@" "$GLASS_SRC" ;;
+    *) set -- "$@" "$f" ;;
+  esac
+done
+
+exec swiftc "$@" "$STATICLIB"
