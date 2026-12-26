@@ -571,7 +571,7 @@ struct WorkspaceTopCircleButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemImage)
+            let icon = Image(systemName: systemImage)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(
                     disabled
@@ -579,18 +579,21 @@ struct WorkspaceTopCircleButton: View {
                         : (active ? AnyShapeStyle(Color.white) : AnyShapeStyle(.primary))
                 )
                 .frame(width: 30, height: 30)
-                .background {
-                    if active && !disabled {
-                        Circle()
-                            .fill(Color.accentColor)
-                            .shadow(color: Color.accentColor.opacity(0.32), radius: 5, y: 1.5)
-                    } else {
-                        Circle()
-                            .fill(hovered && !disabled ? Color.primary.opacity(0.08) : Color.clear)
-                            .vmmGlassCircle(interactive: !disabled)
-                    }
+
+            Group {
+                if active && !disabled {
+                    icon
+                        .background {
+                            Circle()
+                                .fill(Color.accentColor)
+                                .shadow(color: Color.accentColor.opacity(0.32), radius: 5, y: 1.5)
+                        }
+                } else {
+                    icon
+                        .vmmGlassCircle(interactive: !disabled)
                 }
-                .contentShape(Circle())
+            }
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .disabled(disabled)
