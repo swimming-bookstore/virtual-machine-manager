@@ -404,8 +404,11 @@ else printf '\\033]777;vmm-shell;sh\\007'; exec /bin/sh -i; fi"
 }
 
 fn attempt_ssh_session(
+    disk: &Path,
+    allow_vsock: bool,
     private: &Path,
     host: &str,
+    display_ip: &str,
     want_mac: &str,
     mut state: SessionState,
     emit_fn: &mut dyn FnMut(ShellEvent),
@@ -418,7 +421,8 @@ fn attempt_ssh_session(
     let master_reader = pty.master;
 
     let remote_cmd = remote_session_command(want_mac);
-    let mut cmd = ssh::isolated_ssh_command(private, ssh::ssh_port(), 4);
+    let mut cmd =
+        ssh::isolated_ssh_command_for_disk_mode(Some(disk), allow_vsock, private, ssh::ssh_port(), 4);
     let mut child = cmd
         .args([
             "-tt",
@@ -511,7 +515,7 @@ fn attempt_ssh_session(
                 pre_ready_text.push_str(&text);
                 if saw_ready {
                     ready_emitted = true;
-                    emit_fn(ShellEvent::Ready(host.to_string()));
+                    emit_fn(ShellEvent::Ready(display_ip.to_string()));
                     if !pre_ready_text.is_empty() {
                         emit_fn(ShellEvent::Data(std::mem::take(&mut pre_ready_text)));
                     }
@@ -541,7 +545,7 @@ fn attempt_ssh_session(
         }
         if code == 0 {
             if !pre_ready_text.is_empty() {
-                emit_fn(ShellEvent::Ready(host.to_string()));
+                emit_fn(ShellEvent::Ready(display_ip.to_string()));
                 emit_fn(ShellEvent::Data(pre_ready_text));
             }
             emit_fn(ShellEvent::Done(code));
@@ -662,6 +666,7 @@ pub fn run_session(
     let deadline = Instant::now() + CONNECT_BUDGET;
     let mut last_emitted_ip: Option<String> = None;
     let mut last_error: Option<String> = None;
+    let mut skip_vsock_once = false;
 
     loop {
         if drain_nonblocking(&mut state) {
@@ -674,50 +679,97 @@ pub fn run_session(
             IP_WAIT_INTERVAL
         };
 
-        let candidate_host = if let Some(ip) = initial_explicit.take() {
-            if ssh::is_conflicting_host(disk, &ip) {
-                ssh::clear_beside(disk);
-                None
-            } else {
-                Some(ip)
-            }
+        let vsock_state = if !fast_test && !skip_vsock_once && ssh::has_vsock_ssh(disk) {
+            ssh::vsock_banner_ready(disk, Duration::from_millis(450))
         } else {
-            match ssh::discover_ip(disk) {
-                Some(addr) => {
-                    if last_emitted_ip.as_deref() != Some(addr.ip.as_str()) {
-                        last_emitted_ip = Some(addr.ip.clone());
-                        emit_fn(ShellEvent::Ip(addr.ip.clone()));
-                    }
-                    if addr.ready {
-                        Some(addr.ip)
-                    } else {
-                        if !fast_test {
-                            retry_delay = AUTH_RETRY_INTERVAL;
-                        }
-                        last_error =
-                            Some(format!("{} is not accepting SSH connections yet.", addr.ip));
-                        None
-                    }
+            None
+        };
+        if skip_vsock_once {
+            skip_vsock_once = false;
+        }
+
+        let candidate_host: Option<(String, String, bool)> = match vsock_state {
+            Some(true) => {
+                let lan_ip = initial_explicit
+                    .take()
+                    .filter(|ip| ip != "127.0.0.1" && !ssh::is_conflicting_host(disk, ip))
+                    .or_else(|| ssh::leased_ip(disk))
+                    .unwrap_or_default();
+                if !lan_ip.is_empty() && last_emitted_ip.as_deref() != Some(lan_ip.as_str()) {
+                    last_emitted_ip = Some(lan_ip.clone());
+                    emit_fn(ShellEvent::Ip(lan_ip.clone()));
                 }
-                None => {
-                    if crate::pause::is_paused(disk) {
-                        last_error = Some("Virtual machine is paused.".to_string());
+                Some(("127.0.0.1".to_string(), lan_ip, true))
+            }
+            Some(false) if initial_explicit.is_none() && ssh::leased_ip(disk).is_none() => {
+                // Guest hypervisor is running, `sshd-vsock.socket` hasn't started its banner yet,
+                // and DHCP hasn't leased a LAN IP yet—avoid churning `ssh`/PTY spawns while booting.
+                last_error = Some("Virtual machine is starting SSH.".to_string());
+                None
+            }
+            Some(false) | None => {
+                if let Some(ip) = initial_explicit.take() {
+                    if ssh::is_conflicting_host(disk, &ip) {
+                        ssh::clear_beside(disk);
+                        None
                     } else {
-                        last_error = Some(
-                            "Could not find an IP address for this virtual machine yet."
-                                .to_string(),
-                        );
+                        let disp = ip.clone();
+                        Some((ip, disp, false))
                     }
-                    None
+                } else {
+                    match ssh::discover_ip(disk) {
+                        Some(addr) => {
+                            let use_vsock = addr.ip == "127.0.0.1" && ssh::has_vsock_ssh(disk);
+                            let disp = if use_vsock {
+                                String::new()
+                            } else {
+                                addr.ip.clone()
+                            };
+                            if !disp.is_empty()
+                                && last_emitted_ip.as_deref() != Some(disp.as_str())
+                            {
+                                last_emitted_ip = Some(disp.clone());
+                                emit_fn(ShellEvent::Ip(disp.clone()));
+                            }
+                            if addr.ready {
+                                Some((addr.ip, disp, use_vsock))
+                            } else {
+                                if !fast_test {
+                                    retry_delay = AUTH_RETRY_INTERVAL;
+                                }
+                                last_error = Some(format!(
+                                    "{} is not accepting SSH connections yet.",
+                                    addr.ip
+                                ));
+                                None
+                            }
+                        }
+                        None => {
+                            if crate::pause::is_paused(disk) {
+                                last_error = Some("Virtual machine is paused.".to_string());
+                            } else {
+                                last_error = Some(
+                                    "Could not find an IP address for this virtual machine yet."
+                                        .to_string(),
+                                );
+                            }
+                            None
+                        }
+                    }
                 }
             }
         };
 
-        if let Some(host) = candidate_host {
-            match attempt_ssh_session(&private, &host, &want_mac, state, emit_fn)? {
+        if let Some((host, disp_ip, use_vsock)) = candidate_host {
+            match attempt_ssh_session(
+                disk, use_vsock, &private, &host, &disp_ip, &want_mac, state, emit_fn,
+            )? {
                 AttemptOutcome::Finished | AttemptOutcome::ClosedByCaller => return Ok(()),
                 AttemptOutcome::FailedBeforeReady(returned_state, err_detail) => {
                     ssh::clear_beside(disk);
+                    if use_vsock {
+                        skip_vsock_once = true;
+                    }
                     state = returned_state;
                     last_error = Some(err_detail);
                     if !fast_test {

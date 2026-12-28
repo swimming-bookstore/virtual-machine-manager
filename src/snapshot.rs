@@ -21,6 +21,33 @@ const MACHINE_ID: &str = "machine-id";
 const MACHINE_KEY: &str = "id";
 const MAC_FILE: &str = "mac";
 pub const PROTECTED_MARKER: &str = "delete-protected";
+pub const BALLOON_DEVICE_MARKER: &str = "balloon";
+pub const BALLOON_OFF_MARKER: &str = "memory-balloon-off";
+
+pub fn has_balloon_device_marker(disk_path: &Path) -> bool {
+    disk_path
+        .parent()
+        .is_some_and(|dir| dir.join(BALLOON_DEVICE_MARKER).is_file())
+}
+
+pub fn is_memory_balloon_enabled(disk_path: &Path) -> bool {
+    !disk_path
+        .parent()
+        .is_some_and(|dir| dir.join(BALLOON_OFF_MARKER).is_file())
+}
+
+pub fn set_memory_balloon_enabled(disk_path: &Path, enabled: bool) -> Result<()> {
+    let dir = disk_path
+        .parent()
+        .ok_or_else(|| anyhow!("guest disk has no parent directory"))?;
+    let marker = dir.join(BALLOON_OFF_MARKER);
+    if enabled {
+        let _ = fs::remove_file(&marker);
+    } else {
+        crate::write_atomic(&marker, b"off\n")?;
+    }
+    Ok(())
+}
 
 pub fn is_delete_protected(disk_path: &Path) -> bool {
     disk_path
@@ -55,6 +82,8 @@ pub struct MachineEntry {
     pub paused: bool,
     #[serde(rename = "deleteProtected")]
     pub delete_protected: bool,
+    #[serde(rename = "memoryBalloon")]
+    pub memory_balloon: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
 }
@@ -86,7 +115,7 @@ pub fn describe_machine(
         }
     }
     let shares = crate::share::load(disk_path);
-    let bcfg = crate::backup::load_config(disk_path);
+    let bcfg = crate::backup::load_config_cached(disk_path);
     let state = live
         .map(|l| l.state.as_str())
         .unwrap_or(if m.paused { "paused" } else { "stopped" });
@@ -101,6 +130,7 @@ pub fn describe_machine(
         "state": state,
         "cpu": hw.cpu,
         "memoryGB": hw.memory_gb,
+        "memoryBalloon": is_memory_balloon_enabled(disk_path),
         "sshReady": ssh_ready,
         "sharedFolders": shares,
     });
@@ -354,6 +384,7 @@ pub fn clone_machine_from(
             crate::ports::FILE,
             crate::plugin::MACHINE_FILE,
             crate::backup::PASSPHRASE_FILE,
+            crate::backup::CONFIG_CACHE_FILE,
             crate::backup::SNAPSHOTS_CACHE_FILE,
         ],
     )
@@ -591,6 +622,7 @@ pub fn prepare_boot(disk: &Path) {
     if !disk.is_file() || pause::is_paused(disk) {
         return;
     }
+    ssh::clear_vsock_pointer(disk);
     let _ = ensure_machine_id(disk);
     let Some(dir) = disk.parent() else {
         return;
@@ -600,9 +632,12 @@ pub fn prepare_boot(disk: &Path) {
     };
     let _ = ssh::ensure_for_support(&support);
     let _ = crate::authorized_keys::sync_share_file(disk);
+    let keys = crate::authorized_keys::effective_keys(&support, disk);
+    let _ = crate::offline_fs::ensure_authorized_keys(disk, &keys);
     let _ = crate::write_atomic(&dir.join("vsock"), b"1\n");
     let _ = crate::write_atomic(&dir.join(crate::console::MARKER), b"1\n");
     let _ = crate::write_atomic(&dir.join(crate::share::MUX_MARKER), b"1\n");
+    let _ = crate::write_atomic(&dir.join(BALLOON_DEVICE_MARKER), b"1\n");
     if dir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("machines")) {
         if let Some(name) = dir.file_name().and_then(|n| n.to_str()) {
             let key = ensure_machine_key(dir);
@@ -732,6 +767,7 @@ pub fn list_machines(support: &Path) -> Vec<MachineEntry> {
             let key = ensure_machine_key(&dir);
             let paused = pause::is_paused(&disk);
             let delete_protected = is_delete_protected(&disk);
+            let memory_balloon = is_memory_balloon_enabled(&disk);
             let preview = pause::preview_path(&disk);
             found.push(MachineEntry {
                 name,
@@ -739,6 +775,7 @@ pub fn list_machines(support: &Path) -> Vec<MachineEntry> {
                 key,
                 paused,
                 delete_protected,
+                memory_balloon,
                 preview,
             });
         }

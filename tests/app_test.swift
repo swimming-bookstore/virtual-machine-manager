@@ -918,7 +918,23 @@ func testWindowDefaultFramesAndWelcomeCentering() throws {
     try check(welcomeWin.styleMask.contains(.resizable), "Library main window is resizable")
     try checkEqual(welcomeWin.frame, visMain, "Main window expands to full visibleFrame: \(welcomeWin.frame) vs \(visMain)")
 
-    // 4. Opening Main window directly in library mode (even from 1100x720) also defaults to full visibleFrame.
+    // 4. Opening Main window directly in library mode (even from 1100x720 or already at visibleFrame)
+    //    defaults to full visibleFrame, spans fullSizeContentView edge-to-edge, and keeps transparent
+    //    titlebar chrome even if SwiftUI's WindowGroup ToolbarBridge asynchronously resets window properties.
+    func collectTopBarDragRects(in view: NSView) -> [NSRect] {
+        var rects: [NSRect] = []
+        if view is WindowDragHandle.DragView {
+            rects.append(view.convert(view.bounds, to: nil))
+        }
+        for sub in view.subviews {
+            rects.append(contentsOf: collectTopBarDragRects(in: sub))
+        }
+        return rects
+    }
+
+    guard case .success = Worker.cloneMachine(dir: support, name: "TopBarVM") else {
+        throw CheckError(description: "failed to clone TopBarVM")
+    }
     let directLib = LibraryModel()
     directLib.refresh()
     let directMain = NSWindow(
@@ -931,8 +947,60 @@ func testWindowDefaultFramesAndWelcomeCentering() throws {
     directMain.contentView = NSHostingView(rootView: Welcome(library: directLib, wizard: wizard))
     directMain.orderBack(nil)
     pumpMainRunLoop(0.08)
-    try checkEqual(directMain.frame, WindowMetrics.visibleFrame(for: directMain), "Direct library launch defaults to full visibleFrame")
+    let expectedMainFrame = WindowMetrics.visibleFrame(for: directMain)
+    try checkEqual(directMain.frame, expectedMainFrame, "Direct library launch defaults to full visibleFrame")
+    try check(directMain.styleMask.contains(.fullSizeContentView), "Library window keeps .fullSizeContentView")
+    try check(directMain.titlebarAppearsTransparent, "Library window keeps transparent titlebar on startup")
+    try checkEqual(directMain.titleVisibility, .hidden, "Library window hides system title text")
+    try checkEqual(
+        directMain.contentView?.frame.height,
+        directMain.frame.height,
+        "NSHostingView spans full window height including 50pt top bar"
+    )
+    if let cv = directMain.contentView {
+        cv.layoutSubtreeIfNeeded()
+        let dragRects = collectTopBarDragRects(in: cv)
+        try checkEqual(dragRects.count, 2, "Sidebar 50pt top bar and main 50pt top bar are both mounted")
+        for rect in dragRects {
+            try check(
+                abs(rect.maxY - directMain.frame.height) <= 1.0,
+                "Top bar aligns flush with top of window instead of shifting below titlebar: \(rect) vs height \(directMain.frame.height)"
+            )
+        }
+    }
 
+    // Simulate SwiftUI WindowGroup / ToolbarBridge overwriting titlebar properties afterdidAttachWindow.
+    directMain.titlebarAppearsTransparent = false
+    directMain.titleVisibility = .visible
+    directMain.toolbar = nil
+    pumpMainRunLoop(0.02)
+    try check(directMain.titlebarAppearsTransparent, "ChromeView KVO immediately restores transparent titlebar")
+    try checkEqual(directMain.titleVisibility, .hidden, "ChromeView KVO immediately restores hidden titleVisibility")
+    try check(directMain.toolbar != nil, "ChromeView KVO immediately restores stationary unified toolbar")
+    try checkEqual(directMain.toolbar?.showsBaselineSeparator, false, "Restored toolbar hides baseline separator")
+
+    // Pre-sized window already at visibleFrame (matching WindowGroup .defaultSize / restored frame).
+    let preSizedStyle: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+    let preSizedContent = NSWindow.contentRect(forFrameRect: expectedMainFrame, styleMask: preSizedStyle)
+    let restoredMain = NSWindow(
+        contentRect: preSizedContent,
+        styleMask: preSizedStyle,
+        backing: .buffered,
+        defer: false
+    )
+    restoredMain.isReleasedWhenClosed = false
+    restoredMain.contentView = NSHostingView(rootView: BrowserWindow(library: directLib, initialMachineKey: directLib.machines.first?.key))
+    restoredMain.orderBack(nil)
+    pumpMainRunLoop(0.08)
+    try checkEqual(
+        restoredMain.contentView?.frame.height,
+        restoredMain.frame.height,
+        "Pre-sized workspace window expands contentView across full window height"
+    )
+    try check(restoredMain.titlebarAppearsTransparent, "Pre-sized workspace window keeps transparent titlebar")
+
+    restoredMain.contentView = nil
+    restoredMain.close()
     directMain.contentView = nil
     directMain.close()
     qsWin.contentView = nil
@@ -1669,6 +1737,11 @@ func testSidePanelStateAndSharedShellSlot() throws {
         MachinePortsView.parseProcNetListeningPorts(sampleProcNet),
         [8000, 8765],
         "Detected ports parser extracts listening TCP ports (0x1F40=8000, 0x223D=8765) and excludes SSH :22 and non-LISTEN sockets"
+    )
+    try checkEqual(
+        MachinePortsView.detectedPortLabel(8080),
+        ":8080",
+        "Detected port label renders verbatim without localized thousands comma (:8080, never :8,080)"
     )
 
     // Live VM name validation for + New and Rename sheets.
@@ -2741,16 +2814,57 @@ func testControlServerAndVirtioFSShares() throws {
     try checkEqual(forkShares.count, 1, "forked VM inherited VirtioFS shared folder")
 
     // Persisted port forwards + ControlServer sync-ports + APFS checkpoints create/restore/delete.
+    // Verify in-use Mac host ports are rejected when host socket binding is available in this test environment.
+    do {
+        let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        if sock >= 0 {
+            defer { _ = Darwin.close(sock) }
+            var reuse: Int32 = 1
+            _ = Darwin.setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = 0
+            addr.sin_addr.s_addr = INADDR_ANY
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if bound == 0 && Darwin.listen(sock, 4) == 0 {
+                var boundAddr = sockaddr_in()
+                var addrLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                _ = withUnsafeMutablePointer(to: &boundAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.getsockname(sock, $0, &addrLen)
+                    }
+                }
+                let busyPort = Int(UInt16(bigEndian: boundAddr.sin_port))
+                if busyPort > 0 {
+                    try check(
+                        Worker.checkHostPortAvailable(busyPort) != nil,
+                        "Worker.checkHostPortAvailable rejects host port bound on 0.0.0.0:\(busyPort)"
+                    )
+                    let (_, busyErr) = Worker.savePorts(
+                        disk: baseDisk,
+                        items: [PortForwardItem(hostPort: busyPort, guestPort: 8080, label: "Busy", enabled: true)]
+                    )
+                    try check(busyErr != nil, "Worker.savePorts rejects in-use Mac host port \(busyPort)")
+                }
+            }
+        }
+    }
+
     let (savedPorts, portErr) = Worker.savePorts(
         disk: baseDisk,
         items: [
-            PortForwardItem(hostPort: 1111, guestPort: 1111, label: "Zola", enabled: true),
+            PortForwardItem(hostPort: 49111, guestPort: 1111, label: "Zola", enabled: true),
             PortForwardItem(hostPort: 5432, guestPort: 5432, label: "Postgres", enabled: false),
         ]
     )
     try checkEqual(portErr, nil, "Worker.savePorts succeeds")
     try checkEqual(savedPorts.count, 2, "two persisted port rules saved")
-    try checkEqual(Worker.ports(disk: baseDisk, activeOnly: true).map(\.hostPort), [1111], "activeOnly filters enabled forwards")
+    try checkEqual(Worker.ports(disk: baseDisk, activeOnly: true).map(\.hostPort), [49111], "activeOnly filters enabled forwards")
     let syncPortsReply = try sendControl(["op": "sync-ports", "vm": "Agent Base"])
     try checkEqual(syncPortsReply["ok"] as? Bool, true, "ControlServer sync-ports succeeds")
 
@@ -3244,6 +3358,228 @@ func testDeleteProtectionLifecycle() throws {
     try check(!disposable.deleteProtected, "VM created with draftDeleteProtected=false starts unprotected")
 }
 
+@MainActor
+func testMemoryBalloonLifecycle() throws {
+    let support = SupportDir.url
+    try? FileManager.default.removeItem(at: support)
+    try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+    defer {
+        HostMemoryPressureMonitor.shared.simulatePressureForTesting(nil)
+        try? FileManager.default.removeItem(at: support)
+    }
+
+    // 1. Target calculation contract: 1 MiB alignment, guest OOM floor, and Off / Normal full-RAM restore.
+    let mib: UInt64 = 1024 * 1024
+    let gib: UInt64 = 1024 * mib
+    try checkEqual(
+        GuestMemoryBalloon.targetMemorySize(configuredBytes: 8 * gib, minimumAllowedBytes: 512 * mib, enabled: true, pressure: .normal),
+        8 * gib,
+        "normal host pressure keeps 100% guest RAM"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.targetMemorySize(configuredBytes: 8 * gib, minimumAllowedBytes: 512 * mib, enabled: true, pressure: .warning),
+        5734 * mib,
+        "warning host pressure reclaims ~30% cache on 8 GiB VM (1 MiB aligned)"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.targetMemorySize(configuredBytes: 8 * gib, minimumAllowedBytes: 512 * mib, enabled: true, pressure: .critical),
+        4 * gib,
+        "critical host pressure reclaims 50% cache on 8 GiB VM"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.targetMemorySize(configuredBytes: 8 * gib, minimumAllowedBytes: 512 * mib, enabled: false, pressure: .critical),
+        8 * gib,
+        "disabling Memory Balloon pins 100% guest RAM even under critical host pressure"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.targetMemorySize(configuredBytes: 1 * gib, minimumAllowedBytes: 512 * mib, enabled: true, pressure: .critical),
+        640 * mib,
+        "1 GiB VM respects 640 MiB OOM-safe floor under critical host pressure"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.targetMemorySize(configuredBytes: 2 * gib, minimumAllowedBytes: 512 * mib, enabled: true, pressure: .critical),
+        1 * gib,
+        "2 GiB VM respects 1 GiB OOM-safe floor under critical host pressure"
+    )
+
+    // 1b. Hysteresis classifier + live XNU available-memory probe + ProcessInfo .userInitiated assertion lifecycle.
+    var liveAvailPct: Int32 = -1
+    var liveRawPressure: Int32 = 0
+    try check(vmm_host_memory_status(&liveAvailPct, &liveRawPressure), "vmm_host_memory_status succeeds on macOS")
+    try check((0...100).contains(liveAvailPct), "vmm_host_memory_status returns 0...100 available percent")
+    try check(liveRawPressure >= 1, "vmm_host_memory_status returns valid pressure tier")
+
+    // Long-uptime Mac with 65% reclaimable file-backed cache must stay .normal (zero false positives).
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .normal, availablePercent: 65, kernelPressure: .normal),
+        .normal,
+        "65% reclaimable memory stays .normal without false positives"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .normal, availablePercent: 20, kernelPressure: .normal),
+        .warning,
+        "<= 20% available memory enters .warning"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .warning, availablePercent: 23, kernelPressure: .normal),
+        .warning,
+        "23% stays in .warning hysteresis deadband until >= 25%"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .warning, availablePercent: 25, kernelPressure: .normal),
+        .normal,
+        ">= 25% exits .warning back to .normal"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .warning, availablePercent: 10, kernelPressure: .normal),
+        .critical,
+        "<= 10% available memory enters .critical"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .critical, availablePercent: 13, kernelPressure: .normal),
+        .critical,
+        "13% stays in .critical hysteresis deadband until >= 15%"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .critical, availablePercent: 16, kernelPressure: .normal),
+        .warning,
+        "16% steps down from .critical to .warning"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .critical, availablePercent: 26, kernelPressure: .normal),
+        .normal,
+        "26% steps down from .critical to .normal"
+    )
+    try checkEqual(
+        GuestMemoryBalloon.classifyHostPressure(current: .normal, availablePercent: 65, kernelPressure: .critical),
+        .critical,
+        "kernel DispatchSource .critical always takes precedence"
+    )
+
+    let activitySession = GuestSession()
+    try check(!activitySession.hasRunningActivity, "idle GuestSession holds no ProcessInfo activity assertion")
+    try check(!HostMemoryPressureMonitor.shared.isPollingActive, "pressure poll timer sleeps when zero VMs run")
+    activitySession.beginRunningActivity()
+    activitySession.beginRunningActivity() // idempotent
+    try check(activitySession.hasRunningActivity, "running GuestSession holds .userInitiated activity assertion")
+    try check(HostMemoryPressureMonitor.shared.isPollingActive, "pressure poll timer runs while 1+ VMs are active")
+    activitySession.endRunningActivity()
+    try check(!activitySession.hasRunningActivity, "stopping/pausing GuestSession releases activity assertion")
+    try check(!HostMemoryPressureMonitor.shared.isPollingActive, "pressure poll timer stops once last active VM stops")
+
+    let installerWizard = Wizard()
+    try check(!installerWizard.hasRunningActivity, "idle installer Wizard holds no ProcessInfo activity assertion")
+    installerWizard.beginRunningActivity()
+    installerWizard.beginRunningActivity() // idempotent
+    try check(installerWizard.hasRunningActivity, "active installer Wizard holds .userInitiated activity assertion")
+    try check(HostMemoryPressureMonitor.shared.isPollingActive, "pressure poll timer runs while installer VM is active")
+    installerWizard.endRunningActivity()
+    try check(!installerWizard.hasRunningActivity, "stopped installer Wizard releases activity assertion")
+    try check(!HostMemoryPressureMonitor.shared.isPollingActive, "pressure poll timer stops once installer finishes")
+
+    // 2. Worker persistence (default On, opt-out marker, status reporting, and checkpoint sidecar preservation).
+    let snapDisk = support.appendingPathComponent("snapshots/debian/disk.img")
+    try writePartitionedDisk(at: snapDisk, gib: 8)
+    try Data("efi".utf8).write(to: support.appendingPathComponent("snapshots/debian/nvram.bin"))
+    let sshDir = support.appendingPathComponent("ssh", isDirectory: true)
+    try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+    try Data("debian ok\n".utf8).write(to: sshDir.appendingPathComponent("ssh-ok"))
+    try checkEqual(Worker.snapshot(dir: support), nil, "snapshot succeeds for memory balloon test")
+
+    guard case .success(let clonedPath) = Worker.cloneMachine(dir: support, name: "BalloonVM") else {
+        throw CheckError(description: "cloneMachine failed for BalloonVM")
+    }
+    let diskURL = URL(fileURLWithPath: clonedPath)
+    let vmDir = diskURL.deletingLastPathComponent()
+
+    try check(Worker.isMemoryBalloonEnabled(disk: diskURL), "cloned VM defaults to Memory Balloon enabled")
+    try check(Worker.status(disk: diskURL).memoryBalloon, "Worker.status reports memoryBalloon == true by default")
+
+    // Legacy paused VM saved before `balloon` boot marker omits PCI balloon device so `.vzvmsave` topology matches.
+    try check(!GuestPause.isPaused(beside: diskURL), "unpaused VM reports GuestPause.isPaused == false locally")
+    try Data("saved".utf8).write(to: GuestPause.state(beside: diskURL))
+    try check(!GuestPause.isPaused(beside: diskURL), "state file without marker is not paused")
+    try checkEqual(Worker.markPaused(disk: diskURL), nil, "mark legacy VM paused")
+    try check(GuestPause.isPaused(beside: diskURL), "paused VM reports GuestPause.isPaused == true locally")
+    try checkEqual(GuestPause.previewPath(beside: diskURL), nil, "paused VM without paused.png has nil previewPath")
+    try Data("png".utf8).write(to: GuestPause.preview(beside: diskURL))
+    try checkEqual(GuestPause.previewPath(beside: diskURL), GuestPause.preview(beside: diskURL).path, "paused VM with paused.png resolves previewPath locally")
+    let legacyPausedConfig = try Guest.configuration(disk: diskURL, extra: [], pointer: true, keyboard: true)
+    try check(GuestPause.hasMachineID(beside: diskURL), "GuestPause.hasMachineID detects machine-id locally")
+    try check(legacyPausedConfig.memoryBalloonDevices.isEmpty, "legacy paused VM without balloon marker preserves pre-balloon PCI topology")
+    try checkEqual(Worker.clearPaused(disk: diskURL), nil, "clear legacy pause")
+    try check(!GuestPause.isPaused(beside: diskURL), "cleared pause reports GuestPause.isPaused == false locally")
+
+    // Cold boot preparation writes `balloon` marker and attaches VZVirtioTraditionalMemoryBalloonDeviceConfiguration.
+    let preparedConfig = try Guest.configuration(disk: diskURL, extra: [], pointer: true, keyboard: true)
+    try check(Guest.hasMemoryBalloonDevice(beside: diskURL), "cold boot prepare writes balloon sidecar marker")
+    try checkEqual(preparedConfig.memoryBalloonDevices.count, 1, "cold boot attaches one VirtIO traditional memory balloon device")
+    try check(
+        preparedConfig.memoryBalloonDevices.first is VZVirtioTraditionalMemoryBalloonDeviceConfiguration,
+        "attached balloon device is VZVirtioTraditionalMemoryBalloonDeviceConfiguration"
+    )
+
+    // Installer configuration never attaches a balloon device.
+    let iso = support.appendingPathComponent("boot.iso")
+    let preseed = support.appendingPathComponent("preseed.img")
+    try writePartitionedDisk(at: iso, gib: 1)
+    try writePartitionedDisk(at: preseed, gib: 1)
+    let installerCfg = try Guest.configuration(disk: diskURL, extra: [iso, preseed], pointer: false, keyboard: false)
+    try check(installerCfg.memoryBalloonDevices.isEmpty, "installer VM omits balloon device")
+
+    // Toggling Memory Balloon Off/On persists via `memory-balloon-off` and survives checkpoint rollback.
+    try checkEqual(Worker.setMemoryBalloonEnabled(disk: diskURL, enabled: false), nil, "disable Memory Balloon")
+    try check(!Worker.isMemoryBalloonEnabled(disk: diskURL), "Memory Balloon reports false after disabling")
+    try check(FileManager.default.fileExists(atPath: vmDir.appendingPathComponent("memory-balloon-off").path), "memory-balloon-off marker written")
+
+    let (createdCheckpoints, createErr) = Worker.checkpoints(disk: diskURL, op: "create", name: "balloon-off")
+    try checkEqual(createErr, nil, "create checkpoint with balloon-off")
+    guard let cpOff = createdCheckpoints.first(where: { $0.name == "balloon-off" }) else {
+        throw CheckError(description: "balloon-off checkpoint missing from list")
+    }
+    try checkEqual(Worker.setMemoryBalloonEnabled(disk: diskURL, enabled: true), nil, "re-enable Memory Balloon")
+    try check(Worker.isMemoryBalloonEnabled(disk: diskURL), "Memory Balloon reports true after re-enabling")
+    try check(!FileManager.default.fileExists(atPath: vmDir.appendingPathComponent("memory-balloon-off").path), "memory-balloon-off marker removed")
+
+    let (_, restoreErr) = Worker.checkpoints(disk: diskURL, op: "restore", id: cpOff.id)
+    try checkEqual(restoreErr, nil, "restore checkpoint with balloon-off")
+    try check(!Worker.isMemoryBalloonEnabled(disk: diskURL), "checkpoint restore preserves Memory Balloon Off setting")
+    try check(Guest.hasMemoryBalloonDevice(beside: diskURL), "checkpoint restore preserves balloon PCI marker")
+    try checkEqual(Worker.setMemoryBalloonEnabled(disk: diskURL, enabled: true), nil, "reset Memory Balloon back to On")
+
+    // 3. Live Virtualization check: host memory pressure inflates/deflates live VZ balloon, and toggling Off deflates immediately.
+    if ProcessInfo.processInfo.environment["VMM_VZ_TESTS"] == "1" {
+        let session = GuestSession(disk: clonedPath, paused: false, previewPath: nil)
+        defer { session.halt() }
+        session.bootDisk(clonedPath, pointer: false)
+        let startLimit = Date().addingTimeInterval(5.0)
+        while (session.starting || session.stopped) && session.error == nil && Date() < startLimit {
+            pumpMainRunLoop(0.05)
+        }
+        if !session.stopped, let vm = session.machine,
+           let balloon = vm.memoryBalloonDevices.compactMap({ $0 as? VZVirtioTraditionalMemoryBalloonDevice }).first {
+            let fullBytes = UInt64(GuestHardware.defaultMemoryGB) * gib
+            try checkEqual(balloon.targetVirtualMachineMemorySize, fullBytes, "live balloon starts at 100% RAM under normal pressure")
+
+            HostMemoryPressureMonitor.shared.simulatePressureForTesting(.critical)
+            try checkEqual(balloon.targetVirtualMachineMemorySize, fullBytes / 2, "critical host pressure inflates live balloon to 50%")
+
+            // Live toggle Off while VM is already running immediately restores 100% guest RAM without rebooting.
+            try checkEqual(Worker.setMemoryBalloonEnabled(disk: diskURL, enabled: false), nil)
+            NotificationCenter.default.post(name: .vmmMemoryBalloonChanged, object: clonedPath, userInfo: ["enabled": false])
+            try checkEqual(balloon.targetVirtualMachineMemorySize, fullBytes, "toggling Memory Balloon Off live deflates balloon to 100% RAM")
+
+            // Live toggle On re-applies current host memory-pressure target immediately.
+            try checkEqual(Worker.setMemoryBalloonEnabled(disk: diskURL, enabled: true), nil)
+            NotificationCenter.default.post(name: .vmmMemoryBalloonChanged, object: clonedPath, userInfo: ["enabled": true])
+            try checkEqual(balloon.targetVirtualMachineMemorySize, fullBytes / 2, "toggling Memory Balloon On live re-applies critical pressure target")
+
+            HostMemoryPressureMonitor.shared.simulatePressureForTesting(.normal)
+            try checkEqual(balloon.targetVirtualMachineMemorySize, fullBytes, "returning to normal host pressure restores 100% RAM")
+        }
+    }
+}
+
 @main
 @MainActor
 enum AppIntegrationTests {
@@ -3327,6 +3663,7 @@ enum AppIntegrationTests {
             try testCloseLastTabReopensAsNewTabAndGuestPaneHandoff()
             try testSidebarPinPersistenceAndLifecycle()
             try testDeleteProtectionLifecycle()
+            try testMemoryBalloonLifecycle()
             print("SWIFT_APP_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("Swift test failed: \(error)\n".utf8))

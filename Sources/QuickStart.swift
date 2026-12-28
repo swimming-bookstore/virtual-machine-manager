@@ -121,6 +121,7 @@ struct WorkerMachine: Decodable, Equatable {
     var key: String?
     var paused: Bool?
     var deleteProtected: Bool?
+    var memoryBalloon: Bool?
     var preview: String?
 }
 
@@ -147,6 +148,7 @@ struct WorkerEvent: Decodable {
     var installed: Bool?
     var paused: Bool?
     var deleteProtected: Bool?
+    var memoryBalloon: Bool?
     var preview: String?
     var machineID: Bool?
     var snapshotReady: Bool?
@@ -297,7 +299,7 @@ final class Wizard: ObservableObject {
     /// Allows non-VM unit tests to feed worker JSON events without booting Virtualization.framework.
     var autoBootVM = true
     var sshPollIntervalSeconds: TimeInterval = 1.2
-    var warmRebootVerifyTimeoutSeconds: TimeInterval = 90.0
+    var warmRebootVerifyTimeoutSeconds: TimeInterval = 10.0
     var sshBootVerifyTimeoutSeconds: TimeInterval = 90.0
 
     private var rebuild = false
@@ -314,15 +316,18 @@ final class Wizard: ObservableObject {
     private var probingSSH = false
     private var probeToken = 0
     private var sshBoots = 0
+    private var runningActivity: NSObjectProtocol?
 
     var currentVMGeneration: Int { vmGeneration }
     var isProbingSSH: Bool { probingSSH }
+    var hasRunningActivity: Bool { runningActivity != nil }
 
     init() {
         vmDelegate.wizard = self
     }
 
     deinit {
+        endRunningActivity()
         let cb = downloadCallbackID
         let dl = downloadHandle
         RustBridge.unregisterCallback(cb)
@@ -619,6 +624,7 @@ final class Wizard: ObservableObject {
     ) {
         do {
             let vm = try make()
+            beginRunningActivity()
             vmGeneration += 1
             let token = vmGeneration
             vmDelegate.token = token
@@ -776,21 +782,43 @@ final class Wizard: ObservableObject {
         guard phase == .installing else { return }
         stopSSHPolling()
         cancelVerifyWatchdog()
-        let running = machine
-        dropMachine()
-        if let running {
-            running.stop { [weak self] _ in
-                DispatchQueue.main.async {
-                    guard let self, self.phase == .installing else { return }
-                    if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
-                        self.saveSnapshot(disk: disk)
-                    } else {
-                        self.bootForSSH(disk: disk)
+        guard let running = machine else {
+            dropMachine()
+            bootForSSH(disk: disk)
+            return
+        }
+        if running.canRequestStop, (try? running.requestStop()) != nil {
+            let token = vmGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 12.0) { [weak self, weak running] in
+                guard let self, self.phase == .installing, token == self.vmGeneration else { return }
+                self.dropMachine()
+                if let running {
+                    running.stop { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self, self.phase == .installing else { return }
+                            if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+                                self.saveSnapshot(disk: disk)
+                            } else {
+                                self.bootForSSH(disk: disk)
+                            }
+                        }
                     }
+                } else {
+                    self.bootForSSH(disk: disk)
                 }
             }
-        } else {
-            bootForSSH(disk: disk)
+            return
+        }
+        dropMachine()
+        running.stop { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self, self.phase == .installing else { return }
+                if GuestSSH.loggedIn(beside: URL(fileURLWithPath: disk)) {
+                    self.saveSnapshot(disk: disk)
+                } else {
+                    self.bootForSSH(disk: disk)
+                }
+            }
         }
     }
 
@@ -891,7 +919,27 @@ final class Wizard: ObservableObject {
         }
     }
 
+    /// Holds a macOS `.userInitiated` activity assertion while the installer or first-boot
+    /// verification VM is active so App Nap / RunningBoard never suspends, throttles, or
+    /// prioritizes swapping/halting the installer under background or high host memory pressure.
+    func beginRunningActivity() {
+        guard runningActivity == nil else { return }
+        runningActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiated,
+            reason: "Installing Debian virtual machine"
+        )
+        HostMemoryPressureMonitor.shared.retainActiveVM()
+    }
+
+    func endRunningActivity() {
+        guard let token = runningActivity else { return }
+        runningActivity = nil
+        ProcessInfo.processInfo.endActivity(token)
+        HostMemoryPressureMonitor.shared.releaseActiveVM()
+    }
+
     private func dropMachine() {
+        endRunningActivity()
         vmGeneration += 1
         vmDelegate.token = vmGeneration
         let running = machine
@@ -993,6 +1041,7 @@ struct DiskStatus {
     var installed = false
     var paused = false
     var deleteProtected = false
+    var memoryBalloon = true
     var preview: String?
     var machineID = false
     var shares: [SharedFolderItem] = []
@@ -1039,6 +1088,7 @@ enum Worker {
             installed: event.installed ?? false,
             paused: event.paused ?? false,
             deleteProtected: event.deleteProtected ?? false,
+            memoryBalloon: event.memoryBalloon ?? true,
             preview: event.preview,
             machineID: event.machineID ?? false,
             shares: event.shares ?? [],
@@ -1100,6 +1150,23 @@ enum Worker {
         ]
         let (code, text) = RustBridge.call(req)
         return code == 0 ? nil : (message(text) ?? "Could not update delete protection.")
+    }
+
+    static func isMemoryBalloonEnabled(disk: URL) -> Bool {
+        let (code, text) = RustBridge.call(["cmd": "memory-balloon", "disk": disk.path])
+        guard code == 0, let event = firstEvent(text) else { return true }
+        return event.memoryBalloon ?? true
+    }
+
+    @discardableResult
+    static func setMemoryBalloonEnabled(disk: URL, enabled: Bool) -> String? {
+        let req: [String: Any] = [
+            "cmd": "memory-balloon",
+            "disk": disk.path,
+            "enabled": enabled,
+        ]
+        let (code, text) = RustBridge.call(req)
+        return code == 0 ? nil : (message(text) ?? "Could not update memory balloon.")
     }
 
     static func hardware(disk: URL, cpu: Int? = nil, memoryGB: Int? = nil) -> (Int, Int)? {
@@ -1190,10 +1257,15 @@ enum Worker {
         return event.ports ?? []
     }
 
-    static func savePorts(disk: URL, items: [PortForwardItem]) -> ([PortForwardItem], String?) {
+    static func savePorts(
+        disk: URL,
+        items: [PortForwardItem],
+        checkHost: Bool = true
+    ) -> ([PortForwardItem], String?) {
         let req: [String: Any] = [
             "cmd": "ports",
             "disk": disk.path,
+            "checkHost": checkHost,
             "ports": items.map { $0.toPayload() },
         ]
         let (code, text) = RustBridge.call(req)
@@ -1201,6 +1273,22 @@ enum Worker {
             return ([], message(text) ?? "Could not update port forwards.")
         }
         return (event.ports ?? [], nil)
+    }
+
+    static func checkHostPortAvailable(_ hostPort: Int) -> String? {
+        guard (1...65535).contains(hostPort) else {
+            return "Mac port must be between 1 and 65535"
+        }
+        let req: [String: Any] = [
+            "cmd": "ports",
+            "disk": "",
+            "checkHostPort": hostPort,
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0 else {
+            return message(text) ?? "Mac port \(hostPort) is already in use."
+        }
+        return nil
     }
 
     static func sshTunnelArgv(disk: URL, ip: String, hostPort: Int, guestPort: Int) -> [String]? {

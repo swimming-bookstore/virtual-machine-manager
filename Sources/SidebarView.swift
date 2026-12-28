@@ -323,6 +323,7 @@ struct WorkspaceLeftSidebar: View {
             return .handled
         }
         .onReceive(previewRefresh) { _ in
+            guard NSApp.isActive else { return }
             var anyRunning = false
             for m in library.machines {
                 let s = library.session(for: m.disk)
@@ -665,14 +666,15 @@ struct BrowserWindow: View {
 
     init(library: LibraryModel, initialMachineKey: String?) {
         self.library = library
-        let initialMachine = initialMachineKey.flatMap { key in
-            key.isEmpty ? library.machines.first : library.machines.first(where: { $0.key == key })
-        }
+        let trimmedKey = initialMachineKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let initialMachine = trimmedKey.isEmpty
+            ? library.machines.first
+            : library.machines.first(where: { $0.key == trimmedKey })
         let guestSlot = initialMachine.map { GuestSlot(library.session(for: $0.disk)) } ?? GuestSlot()
         let sideTabsSlot = initialMachine.map { SideTabsSlot(library.sideTabs(for: $0.disk)) } ?? SideTabsSlot()
         _windowTabs = StateObject(wrappedValue: BrowserWindowTabs(
             isPrimary: false,
-            initialMachineKey: initialMachine?.key,
+            initialMachineKey: initialMachine?.key ?? (trimmedKey.isEmpty ? nil : trimmedKey),
             guestSlot: guestSlot,
             sideTabsSlot: sideTabsSlot
         ))

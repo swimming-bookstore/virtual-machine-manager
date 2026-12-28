@@ -17,6 +17,7 @@ This file is the authoritative instruction contract for AI coding agents working
    - You update [`docs/ui-spec.md`](docs/ui-spec.md) to reflect the new contract.
 4. If a requested UI change creates an inconsistency with sibling controls (for example, adding min/max bounds to one slider in a section but not the others), **check the Design Constitution in `docs/ui-spec.md`** or ask the user before improvising.
 5. After any intentional UI change, run `./scripts/test-ui-snapshots.sh` (or `./scripts/test-ui-snapshots.sh --record` only when the visual change is explicitly approved by the user) to verify there are no unintended visual regressions.
+6. **Post-Approval Visual Assets, Docs, Website & Skill Sync**: Whenever a user-approved UI or feature/MCP change lands, complete all steps in [`.agents/skills/ui-design/SKILL.md`](.agents/skills/ui-design/SKILL.md) §5 — regenerating gallery/hero PNGs, syncing `README.md`, `docs/*.md`, `site/`, and `.agents/skills/virtual-machine/SKILL.md`, and verifying `./scripts/build-site.sh`.
 
 ## 2. macOS HIG & Liquid Glass Invariants (Never Violate)
 

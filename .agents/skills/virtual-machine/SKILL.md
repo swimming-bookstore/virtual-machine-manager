@@ -23,7 +23,8 @@ Whenever asked to prototype, write, build, test, or run a new application, servi
 
 1. **Discover Existing VMs or Clone an Isolated VM First (No Host Mounts):**
    - Call `virtual_machine_list` first to check `snapshotReady: true` and inspect existing VMs (`name` + `memory.summary`). If a matching project VM already exists, resume/start it (`virtual_machine_control`) and bootstrap its notes (`virtual_machine_memory(action: "bootstrap")`) rather than creating duplicate VMs.
-   - Otherwise, call `virtual_machine_create(name: "<project-name>", cpu: 4, memoryGB: 4, start: true, waitForSsh: true)` **without `sharedFolders`**, keeping the Mac host filesystem 100% isolated from the build and runtime environment.
+   - Otherwise, call `virtual_machine_create(name: "<project-name>", start: true, waitForSsh: true)` **without `sharedFolders`** (defaults to `2 CPU / 2 GB RAM / 20 GB sparse disk`; pass `cpu: 4, memoryGB: 4` only for heavy builds like Rust or C++), keeping the Mac host filesystem 100% isolated from the build and runtime environment.
+   - Note: `snapshots/debian` is a shut-down golden disk image (cloned in ~10ms via APFS CoW, then cold-booted with any `cpu`/`memoryGB`/`diskGB` while `cloud-init` expands LVM/`ext4` before `waitForSsh` returns; live `.vzvmsave` RAM state belongs to per-VM `pause`/`resume` and `virtual_machine_checkpoint`). If a cold boot is interrupted or still shows `sshReady: false`, call `virtual_machine_control(action: "start", vm: "<vm>", waitForSsh: true)` on that VM instead of deleting and recreating it.
 2. **Author & Edit Code Directly Inside Guest `ext4` (`/home/debian/<project>`):**
    - Scaffold multiple files in one SSH round-trip using `virtual_machine_files(action: "write_batch", vm: "<vm>", files: [{guestPath: "/home/debian/<project>/...", content: "..."}])`.
    - Apply surgical edits in place using `virtual_machine_files(action: "edit", vm: "<vm>", guestPath: "...", target: "...", replacement: "...")` (or `edits: [{target, replacement}]`).
@@ -42,9 +43,9 @@ Whenever asked to prototype, write, build, test, or run a new application, servi
 
 ## Tool Overview
 
-- `virtual_machine_list`: Check `snapshotReady` and inspect VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`, and per-VM `memory` status).
-- `virtual_machine_create`: Clone a VM in ~10ms from the golden Debian snapshot (or fork via `cloneFrom`), booting quietly in the background (`start: true`). Omit `sharedFolders` by default for sandbox isolation.
-- `virtual_machine_control`: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk while stopped), `protect` / `unprotect`, or `delete`.
+- `virtual_machine_list`: Check `snapshotReady` and inspect VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `memoryBalloon`, `diskGB`, `deleteProtected`, `sharedFolders`, `backup`, and per-VM `memory` status).
+- `virtual_machine_create`: Clone a VM disk in ~10ms via APFS CoW from the shut-down golden Debian image (or fork via `cloneFrom`) and cold-boot cleanly in Virtual Machine Manager (`start: true`, `waitForSsh: true` waits for SSH + LVM/`ext4` expansion). Omit `sharedFolders` by default for sandbox isolation.
+- `virtual_machine_control`: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk while stopped; `memoryBalloon` live-toggleable while running, paused, or stopped), `protect` / `unprotect`, or `delete`.
 - `virtual_machine_files`: `write`, `write_batch`, `edit`, `read`, `list` directly on guest `ext4`, plus explicit `upload` / `download` between macOS and Debian.
 - `virtual_machine_exec`: Run non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true`).
 - `virtual_machine_process`: Check `status`, tail `logs`, or `kill` a background process by `pid`.

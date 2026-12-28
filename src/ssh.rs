@@ -7,8 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -25,7 +27,13 @@ const PROOF: &str = "ssh-ok";
 const LAST_IP: &str = "ip";
 const READY_CACHE: &str = "ssh-ready";
 const LAUNCHER: &str = "open-ssh.command";
-const READY_TTL_SECS: u64 = 20;
+pub const VSOCK_SSH_POINTER: &str = ".vsock-ssh";
+const SYSTEM_PERL: &str = "/usr/bin/perl";
+/// Half-closing binary `AF_UNIX` relay executed via Apple's Trust-Cache `/usr/bin/perl`
+/// (`Platform identifier=27`) so `ProxyCommand` never spawns an ad-hoc Mach-O helper or triggers
+/// `AppleSystemPolicy` / `syspolicyd` scans under host memory pressure or after app rebuilds.
+const VSOCK_PERL_RELAY: &str = r#"use IO::Socket::UNIX;use IO::Select;use Errno qw(EINTR EAGAIN EWOULDBLOCK);$SIG{PIPE}="IGNORE";my $s=IO::Socket::UNIX->new(Peer=>shift)or exit 1;binmode STDIN;binmode STDOUT;sub w{my($f,$b)=@_;my($l,$o)=(length($b),0);while($o<$l){my $n=syswrite($f,$b,$l-$o,$o);if(!defined $n){next if $!{EINTR};if($!{EAGAIN}||$!{EWOULDBLOCK}){IO::Select->new($f)->can_write(5)or exit 1;next}exit 1}$o+=$n}}my $r=IO::Select->new(\*STDIN,$s);while(1){for my $h($r->can_read){my $b;my $n=sysread($h,$b,65536);if(!defined $n){next if $!{EINTR}||$!{EAGAIN}||$!{EWOULDBLOCK};exit 0}if($h==\*STDIN){if($n==0){$r->remove(\*STDIN);shutdown($s,1)}else{w($s,$b)}}else{exit 0 if $n==0;w(\*STDOUT,$b)}}}"#;
+const READY_TTL_SECS: u64 = 120;
 const SSH_PORT: u16 = 22;
 const DHCP_LEASES: &str = "/var/db/dhcpd_leases";
 
@@ -99,6 +107,28 @@ pub fn ensure_for_support(support: &Path) -> Result<()> {
 /// Shared hardened `ssh` command builder immune to `~/.ssh/config`, `SSH_AUTH_SOCK`,
 /// 1Password/GPG `IdentityAgent`, ControlMaster sockets, and host-key prompts.
 pub(crate) fn isolated_ssh_command(private: &Path, port: u16, connect_timeout_secs: u8) -> Command {
+    isolated_ssh_command_for_disk(None, private, port, connect_timeout_secs)
+}
+
+/// Hardened `ssh` command builder that routes directly over the hypervisor's local `vsock:22`
+/// Unix-domain bridge (`sshd-vsock.socket`) whenever active for `disk`, falling back transparently
+/// to TCP `ip:port`.
+pub(crate) fn isolated_ssh_command_for_disk(
+    disk: Option<&Path>,
+    private: &Path,
+    port: u16,
+    connect_timeout_secs: u8,
+) -> Command {
+    isolated_ssh_command_for_disk_mode(disk, true, private, port, connect_timeout_secs)
+}
+
+pub(crate) fn isolated_ssh_command_for_disk_mode(
+    disk: Option<&Path>,
+    allow_vsock: bool,
+    private: &Path,
+    port: u16,
+    connect_timeout_secs: u8,
+) -> Command {
     let port_str = port.to_string();
     let timeout_str = format!("ConnectTimeout={}", connect_timeout_secs.max(1));
     let mut cmd = Command::new("ssh");
@@ -135,9 +165,244 @@ pub(crate) fn isolated_ssh_command(private: &Path, port: u16, connect_timeout_se
         &port_str,
         "-i",
     ])
-    .arg(private)
-    .env_remove("SSH_AUTH_SOCK");
+    .arg(private);
+    if allow_vsock {
+        if let Some(proxy) = disk.and_then(vsock_proxy_for_disk) {
+            match proxy {
+                VsockProxy::PerlRelay { perl, sock } => {
+                    let proxy_cmd = format!(
+                        "exec {} -e {} {}",
+                        shell_quote(&perl.to_string_lossy()),
+                        shell_quote(VSOCK_PERL_RELAY),
+                        shell_quote(&sock.to_string_lossy())
+                    );
+                    cmd.args([
+                        "-o",
+                        &format!("ProxyCommand={}", escape_openssh_percent(&proxy_cmd)),
+                    ]);
+                }
+                VsockProxy::WorkerFdpass { worker, sock } => {
+                    let proxy_cmd = format!(
+                        "exec {} vsock-fdpass {}",
+                        shell_quote(&worker.to_string_lossy()),
+                        shell_quote(&sock.to_string_lossy())
+                    );
+                    cmd.args([
+                        "-o",
+                        "ProxyUseFdpass=yes",
+                        "-o",
+                        &format!("ProxyCommand={}", escape_openssh_percent(&proxy_cmd)),
+                    ]);
+                }
+            }
+        }
+    }
+    cmd.env_remove("SSH_AUTH_SOCK");
     cmd
+}
+
+fn escape_openssh_percent(raw: &str) -> String {
+    raw.replace('%', "%%")
+}
+
+/// Remove any stale `.vsock-ssh` bridge pointer beside `disk` before cold boot.
+pub fn clear_vsock_pointer(disk: &Path) {
+    if let Some(dir) = disk.parent() {
+        let _ = fs::remove_file(dir.join(VSOCK_SSH_POINTER));
+    }
+}
+
+/// Return the live Unix domain socket path bridging `vsock:22` (`sshd-vsock.socket`) for `disk`, if present.
+pub fn vsock_socket_for_disk(disk: &Path) -> Option<PathBuf> {
+    if std::env::var_os("VMM_SSH_PORT").is_some() || crate::pause::is_paused(disk) {
+        return None;
+    }
+    let dir = disk.parent()?;
+    let raw = fs::read_to_string(dir.join(VSOCK_SSH_POINTER)).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let sock = PathBuf::from(trimmed);
+    let meta = fs::symlink_metadata(&sock).ok()?;
+    if !meta.file_type().is_socket() {
+        return None;
+    }
+    Some(sock)
+}
+
+pub fn has_vsock_ssh(disk: &Path) -> bool {
+    vsock_proxy_for_disk(disk).is_some()
+}
+
+/// Pure-Rust pre-check of the local `.vsock-ssh` Unix bridge without spawning any subprocesses:
+/// - `None`: no `.vsock-ssh` socket (or stale socket removed on `ConnectionRefused` / `NotFound`).
+/// - `Some(false)`: host hypervisor listener is active, but guest `sshd-vsock.socket` (`vsock:22`)
+///   is not accepting/sending its `SSH-2.0-` banner yet (e.g. guest kernel still booting).
+/// - `Some(true)`: guest `sshd-vsock.socket` responded with an `SSH-2.0-` banner.
+pub fn vsock_banner_ready(disk: &Path, timeout: Duration) -> Option<bool> {
+    let sock = vsock_socket_for_disk(disk)?;
+    match ssh_banner_ok_unix(&sock, timeout) {
+        Ok(ready) => Some(ready),
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+            ) =>
+        {
+            clear_vsock_pointer(disk);
+            None
+        }
+        Err(_) => Some(false),
+    }
+}
+
+enum VsockProxy {
+    PerlRelay { perl: PathBuf, sock: PathBuf },
+    WorkerFdpass { worker: PathBuf, sock: PathBuf },
+}
+
+fn find_worker_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "virtual-machine-worker")
+            && exe.is_file()
+        {
+            return Some(exe);
+        }
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("virtual-machine-worker");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(env_bin) = std::env::var_os("CARGO_BIN_EXE_virtual-machine-worker") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for rel in [
+        "target/release/virtual-machine-worker",
+        "target/debug/virtual-machine-worker",
+    ] {
+        let p = PathBuf::from(rel);
+        if p.is_file() {
+            if let Ok(abs) = fs::canonicalize(&p) {
+                return Some(abs);
+            }
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn vsock_proxy_for_disk(disk: &Path) -> Option<VsockProxy> {
+    let sock = vsock_socket_for_disk(disk)?;
+    let perl = PathBuf::from(SYSTEM_PERL);
+    if perl.is_file() {
+        return Some(VsockProxy::PerlRelay { perl, sock });
+    }
+    let worker = find_worker_binary()?;
+    Some(VsockProxy::WorkerFdpass { worker, sock })
+}
+
+/// OpenSSH `ProxyUseFdpass=yes` dialer: connect to the host app's `vsock:22` Unix domain socket,
+/// pass the connected file descriptor over `STDOUT_FILENO` (`SCM_RIGHTS`), and exit immediately.
+pub fn vsock_fdpass(sock: &Path) -> Result<()> {
+    let stream = UnixStream::connect(sock)
+        .map_err(|err| anyhow!("cannot connect to vsock bridge {}: {err}", sock.display()))?;
+    send_fd_stdout(stream.as_raw_fd())
+}
+
+#[cfg(unix)]
+fn send_fd_stdout(fd_to_pass: i32) -> Result<()> {
+    use std::ffi::c_void;
+
+    #[cfg(target_os = "macos")]
+    const SOL_SOCKET_VAL: i32 = 0xffff;
+    #[cfg(not(target_os = "macos"))]
+    const SOL_SOCKET_VAL: i32 = 1;
+    const SCM_RIGHTS_VAL: i32 = 0x01;
+
+    #[repr(C)]
+    struct IoVec {
+        iov_base: *mut c_void,
+        iov_len: usize,
+    }
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct MsgHdr {
+        msg_name: *mut c_void,
+        msg_namelen: u32,
+        msg_iov: *mut IoVec,
+        msg_iovlen: i32,
+        msg_control: *mut c_void,
+        msg_controllen: u32,
+        msg_flags: i32,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[repr(C)]
+    struct MsgHdr {
+        msg_name: *mut c_void,
+        msg_namelen: u32,
+        msg_iov: *mut IoVec,
+        msg_iovlen: usize,
+        msg_control: *mut c_void,
+        msg_controllen: usize,
+        msg_flags: i32,
+    }
+
+    #[repr(C)]
+    struct CmsgFd {
+        #[cfg(target_os = "macos")]
+        cmsg_len: u32,
+        #[cfg(not(target_os = "macos"))]
+        cmsg_len: usize,
+        cmsg_level: i32,
+        cmsg_type: i32,
+        fd: i32,
+    }
+
+    extern "C" {
+        fn sendmsg(socket: i32, message: *const MsgHdr, flags: i32) -> isize;
+    }
+
+    let mut dummy: u8 = 0;
+    let mut iov = IoVec {
+        iov_base: (&mut dummy as *mut u8).cast::<c_void>(),
+        iov_len: 1,
+    };
+    let mut cmsg = CmsgFd {
+        cmsg_len: std::mem::size_of::<CmsgFd>() as _,
+        cmsg_level: SOL_SOCKET_VAL,
+        cmsg_type: SCM_RIGHTS_VAL,
+        fd: fd_to_pass,
+    };
+    let hdr = MsgHdr {
+        msg_name: std::ptr::null_mut(),
+        msg_namelen: 0,
+        msg_iov: &mut iov,
+        msg_iovlen: 1,
+        msg_control: (&mut cmsg as *mut CmsgFd).cast::<c_void>(),
+        msg_controllen: std::mem::size_of::<CmsgFd>() as _,
+        msg_flags: 0,
+    };
+
+    // SAFETY: `hdr`, `iov`, and `cmsg` point to valid initialized stack buffers matching the platform C ABI.
+    let rc = unsafe { sendmsg(1, &hdr, 0) };
+    if rc < 0 {
+        bail!(
+            "sendmsg SCM_RIGHTS failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(())
 }
 
 pub fn shell_quote(raw: &str) -> String {
@@ -218,8 +483,30 @@ pub fn clear_beside(disk: &Path) {
     let _ = fs::remove_file(dir.join(READY_CACHE));
 }
 
+/// True when `disk` is inside an ephemeral `/tmp` or `/var/folders` test directory and no test
+/// SSH/network override environment variables are set—preventing unit/UI tests from probing or
+/// sweeping real running VMs on the host's `bridge*` interfaces.
+fn is_isolated_temp_test_disk(disk: &Path) -> bool {
+    if std::env::var_os("VMM_DHCP_LEASES").is_some()
+        || std::env::var_os("VMM_ARP_FILE").is_some()
+        || std::env::var_os("VMM_FALLBACK_HOSTS").is_some()
+        || std::env::var_os("VMM_SSH_PORT").is_some()
+        || std::env::var_os("VMM_VZ_TESTS").is_some()
+    {
+        return false;
+    }
+    let raw = disk.as_os_str().to_string_lossy();
+    raw.starts_with("/tmp/")
+        || raw.starts_with("/private/tmp/")
+        || raw.starts_with("/var/folders/")
+        || raw.starts_with("/private/var/folders/")
+}
+
 /// True when live `arp -an` OR newest `bootpd` DHCP lease maps `host` to a different VM's MAC.
 pub fn is_conflicting_host(disk: &Path, host: &str) -> bool {
+    if is_isolated_temp_test_disk(disk) {
+        return false;
+    }
     let want_mac = normalize_mac(&mac_string(disk));
     if arp_has_conflict(&read_arp_entries(), host, &want_mac) {
         return true;
@@ -233,12 +520,29 @@ pub fn is_conflicting_host(disk: &Path, host: &str) -> bool {
     false
 }
 
-/// Instant local MAC-to-IP lookup from DHCP leases and ARP (no network probe).
+/// Fast local MAC-to-IP lookup from cached SSH readiness, `bootpd` DHCP leases, and ARP fallback (zero network probe).
 pub fn leased_ip(disk: &Path) -> Option<String> {
     if crate::pause::is_paused(disk) {
         return None;
     }
+    if let Some(saved) = saved_ip_beside(disk) {
+        if (saved != "127.0.0.1" || !has_vsock_ssh(disk)) && ssh_ready_cached(disk, &saved) {
+            return Some(saved);
+        }
+    }
+    if is_isolated_temp_test_disk(disk) {
+        return None;
+    }
     let mac = normalize_mac(&mac_string(disk));
+    if std::env::var_os("VMM_ARP_FILE").is_none() {
+        let leases_path =
+            std::env::var("VMM_DHCP_LEASES").unwrap_or_else(|_| DHCP_LEASES.to_string());
+        if let Ok(text) = fs::read_to_string(leases_path) {
+            if let Some(ip) = parse_dhcp_leases(&text, &mac).into_iter().next() {
+                return Some(ip);
+            }
+        }
+    }
     let arp = read_arp_entries();
     priority_exact_hosts(&mac, &arp).into_iter().next()
 }
@@ -326,18 +630,28 @@ fn sync_guest_clock_async(disk: &Path, host: &str) {
     };
     let host = host.to_string();
     let port = ssh_port();
+    let disk_owned = disk.to_path_buf();
     // Bounded by `run_ssh_command`'s timeout so a wedged guest cannot leak the thread and `ssh`.
     let _ = thread::Builder::new()
         .name("vmm-clock-sync".into())
         .spawn(move || {
             let cmd = crate::apt::clock_sync_command(now_unix_secs());
-            let _ = run_ssh_command(&key, &host, port, &cmd, Duration::from_secs(15));
+            let _ = run_ssh_command_for_disk(
+                Some(&disk_owned),
+                &key,
+                &host,
+                port,
+                &cmd,
+                Duration::from_secs(15),
+            );
         });
 }
 
 fn mark_host_ready(disk: &Path, host: &str, sync_install: bool) -> Result<ProbeOutcome> {
     let newly_ready = !ssh_ready_cached(disk, host);
-    save_ip_beside(disk, host);
+    if host != "127.0.0.1" || !has_vsock_ssh(disk) {
+        save_ip_beside(disk, host);
+    }
     save_ssh_ready_beside(disk, host);
     if newly_ready && !sync_install {
         sync_guest_clock_async(disk, host);
@@ -359,9 +673,16 @@ fn mark_host_ready(disk: &Path, host: &str, sync_install: bool) -> Result<ProbeO
 }
 
 fn resolve_guest_ssh(disk: &Path, sync_install: bool) -> Result<ProbeOutcome> {
+    if is_isolated_temp_test_disk(disk) {
+        return Ok(ProbeOutcome::default());
+    }
     let mac = normalize_mac(&mac_string(disk));
     let port = ssh_port();
-    let arp_entries = read_arp_entries();
+    let (vsock_ready, vsock_booting) = try_resolve_vsock_ssh(disk, port, &mac, sync_install)?;
+    if let Some(outcome) = vsock_ready {
+        return Ok(outcome);
+    }
+    let mut arp_entries = read_arp_entries();
     let mut conflict_ips = collect_arp_conflicts(&arp_entries, &mac);
     let exact_hosts: Vec<String> = priority_exact_hosts(&mac, &arp_entries)
         .into_iter()
@@ -406,11 +727,13 @@ fn resolve_guest_ssh(disk: &Path, sync_install: bool) -> Result<ProbeOutcome> {
         tried.insert(h.clone());
     }
 
-    let fresh_arp = read_arp_entries();
-    conflict_ips.extend(collect_arp_conflicts(&fresh_arp, &mac));
-    let mut open_unready = open_unready.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
-    let refused = refused.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
-    let first_valid = first_valid.filter(|ip| !arp_has_conflict(&fresh_arp, ip, &mac));
+    if !probed.is_empty() {
+        arp_entries = read_arp_entries();
+        conflict_ips.extend(collect_arp_conflicts(&arp_entries, &mac));
+    }
+    let mut open_unready = open_unready.filter(|ip| !arp_has_conflict(&arp_entries, ip, &mac));
+    let refused = refused.filter(|ip| !arp_has_conflict(&arp_entries, ip, &mac));
+    let first_valid = first_valid.filter(|ip| !arp_has_conflict(&arp_entries, ip, &mac));
 
     if let Some(ip) = open_unready.clone().or(refused) {
         if !sync_install {
@@ -438,14 +761,16 @@ fn resolve_guest_ssh(disk: &Path, sync_install: bool) -> Result<ProbeOutcome> {
                         wrong_guests.insert(saved_ip);
                     }
                     state if !sync_install => {
-                        let arp_now = read_arp_entries();
+                        arp_entries = read_arp_entries();
                         let keep = match state {
                             CandidateState::OpenNotReady | CandidateState::Refused => {
-                                !arp_has_conflict(&arp_now, &saved_ip, &mac)
+                                !arp_has_conflict(&arp_entries, &saved_ip, &mac)
                             }
-                            CandidateState::Unreachable => arp_ips_for_mac_entries(&arp_now, &mac)
-                                .iter()
-                                .any(|ip| ip == &saved_ip),
+                            CandidateState::Unreachable => {
+                                arp_ips_for_mac_entries(&arp_entries, &mac)
+                                    .iter()
+                                    .any(|ip| ip == &saved_ip)
+                            }
                             _ => false,
                         };
                         if keep {
@@ -462,59 +787,69 @@ fn resolve_guest_ssh(disk: &Path, sync_install: bool) -> Result<ProbeOutcome> {
             }
         }
 
-        let sweep_candidates: Vec<String> = read_fallback_hosts()
-            .into_iter()
-            .filter(|h| !conflict_ips.contains(h) && tried.insert(h.clone()))
-            .collect();
-        let open_hosts = open_ssh_hosts(&sweep_candidates, port, Duration::from_millis(160));
+        // While a live `.vsock-ssh` listener is attached and the guest's `sshd-vsock.socket`
+        // simply hasn't started sending its banner yet (e.g. a newly created VM booting under
+        // host memory pressure), skip the 254-host `/24` TCP port-22 sweep so 500 ms boot polls
+        // never churn `ifconfig` + 254 connect threads before `sshd` is even running.
+        if !vsock_booting || sync_install {
+            let sweep_candidates: Vec<String> = read_fallback_hosts()
+                .into_iter()
+                .filter(|h| !conflict_ips.contains(h) && tried.insert(h.clone()))
+                .collect();
+            let open_hosts = open_ssh_hosts(&sweep_candidates, port, Duration::from_millis(160));
+            if !sweep_candidates.is_empty() {
+                arp_entries = read_arp_entries();
+            }
 
-        let mut arp_checked = HashSet::new();
-        for arp_ip in arp_ips_for_mac_entries(&read_arp_entries(), &mac) {
-            if wrong_guests.contains(&arp_ip) {
-                arp_checked.insert(arp_ip);
-                continue;
-            }
-            arp_checked.insert(arp_ip.clone());
-            if probed.contains(&arp_ip) {
-                if !sync_install {
-                    save_ip_beside(disk, &arp_ip);
-                    return Ok(ProbeOutcome {
-                        verified: false,
-                        port_open: false,
-                        ip: Some(arp_ip),
-                    });
+            let mut arp_checked = HashSet::new();
+            for arp_ip in arp_ips_for_mac_entries(&arp_entries, &mac) {
+                if wrong_guests.contains(&arp_ip) {
+                    arp_checked.insert(arp_ip);
+                    continue;
                 }
-                continue;
-            }
-            match probe_host(disk, &arp_ip, port, &mac, sync_install, false) {
-                CandidateState::Ready => return mark_host_ready(disk, &arp_ip, sync_install),
-                CandidateState::WrongGuest => {
-                    wrong_guests.insert(arp_ip);
-                }
-                state => {
+                arp_checked.insert(arp_ip.clone());
+                if probed.contains(&arp_ip) {
                     if !sync_install {
                         save_ip_beside(disk, &arp_ip);
                         return Ok(ProbeOutcome {
                             verified: false,
-                            port_open: state == CandidateState::OpenNotReady,
+                            port_open: false,
                             ip: Some(arp_ip),
                         });
                     }
-                    if state == CandidateState::OpenNotReady {
-                        open_unready.get_or_insert_with(|| arp_ip.clone());
+                    continue;
+                }
+                match probe_host(disk, &arp_ip, port, &mac, sync_install, false) {
+                    CandidateState::Ready => return mark_host_ready(disk, &arp_ip, sync_install),
+                    CandidateState::WrongGuest => {
+                        wrong_guests.insert(arp_ip);
+                    }
+                    state => {
+                        if !sync_install {
+                            save_ip_beside(disk, &arp_ip);
+                            return Ok(ProbeOutcome {
+                                verified: false,
+                                port_open: state == CandidateState::OpenNotReady,
+                                ip: Some(arp_ip),
+                            });
+                        }
+                        if state == CandidateState::OpenNotReady {
+                            open_unready.get_or_insert_with(|| arp_ip.clone());
+                        }
                     }
                 }
             }
-        }
 
-        if private_key(disk).is_some() {
-            for host in open_hosts {
-                if arp_checked.contains(&host) {
-                    continue;
-                }
-                if probe_host(disk, &host, port, &mac, sync_install, true) == CandidateState::Ready
-                {
-                    return mark_host_ready(disk, &host, sync_install);
+            if private_key(disk).is_some() {
+                for host in open_hosts {
+                    if arp_checked.contains(&host) {
+                        continue;
+                    }
+                    if probe_host(disk, &host, port, &mac, sync_install, true)
+                        == CandidateState::Ready
+                    {
+                        return mark_host_ready(disk, &host, sync_install);
+                    }
                 }
             }
         }
@@ -595,6 +930,125 @@ fn ssh_banner_ok_stream(mut stream: TcpStream, timeout: Duration) -> bool {
     true
 }
 
+fn ssh_banner_ok_unix(sock: &Path, timeout: Duration) -> Result<bool, std::io::Error> {
+    let mut stream = UnixStream::connect(sock)?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut buf = [0u8; 64];
+    let Ok(n) = stream.read(&mut buf) else {
+        return Ok(false);
+    };
+    if n < 4 || !buf[..n].windows(4).any(|w| w == b"SSH-") {
+        return Ok(false);
+    }
+    let _ = stream.write_all(b"SSH-2.0-VMM_1.0\r\n");
+    Ok(true)
+}
+
+fn parse_guest_global_ipv4(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let mut toks = line.split_whitespace();
+        while let Some(tok) = toks.next() {
+            if tok == "inet" {
+                if let Some(cidr) = toks.next() {
+                    let ip_part = cidr.split('/').next().unwrap_or("");
+                    if let Ok(addr) = ip_part.parse::<Ipv4Addr>() {
+                        if !addr.is_loopback() && !addr.is_unspecified() {
+                            return Some(addr.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn try_resolve_vsock_ssh(
+    disk: &Path,
+    port: u16,
+    want_mac: &str,
+    sync_install: bool,
+) -> Result<(Option<ProbeOutcome>, bool)> {
+    if vsock_proxy_for_disk(disk).is_none() {
+        return Ok((None, false));
+    }
+    let banner_timeout = Duration::from_millis(if sync_install { 800 } else { 450 });
+    match vsock_banner_ready(disk, banner_timeout) {
+        None => return Ok((None, false)),
+        Some(false) => {
+            if !sync_install {
+                if let Some(saved) = saved_ip_beside(disk) {
+                    clear_ssh_ready_for_host(disk, &saved);
+                }
+                clear_ssh_ready_for_host(disk, "127.0.0.1");
+            }
+            return Ok((None, true));
+        }
+        Some(true) => {}
+    }
+
+    if !sync_install {
+        let cached_host = saved_ip_beside(disk)
+            .filter(|ip| ssh_ready_cached(disk, ip))
+            .or_else(|| ssh_ready_cached(disk, "127.0.0.1").then(|| "127.0.0.1".to_string()));
+        if let Some(cached) = cached_host {
+            let resolved = if cached == "127.0.0.1" {
+                if let Some(lan) = leased_ip(disk) {
+                    save_ip_beside(disk, &lan);
+                    save_ssh_ready_beside(disk, &lan);
+                    lan
+                } else {
+                    cached
+                }
+            } else {
+                cached
+            };
+            return Ok((
+                Some(ProbeOutcome {
+                    verified: true,
+                    port_open: true,
+                    ip: Some(resolved),
+                }),
+                true,
+            ));
+        }
+    }
+
+    let Some(private) = private_key(disk) else {
+        return Ok((None, true));
+    };
+    let remote_cmd = if sync_install {
+        "sync && (cat /sys/class/net/*/address 2>/dev/null || true); printf '\\n---VMM-IP---\\n'; (ip -4 -o addr show scope global 2>/dev/null || true)"
+    } else {
+        "(cat /sys/class/net/*/address 2>/dev/null || true); printf '\\n---VMM-IP---\\n'; (ip -4 -o addr show scope global 2>/dev/null || true)"
+    };
+    let timeout = ssh_timeout(Duration::from_secs(if sync_install { 10 } else { 4 }));
+    let Some(output) = run_ssh_command_for_disk_once(
+        Some(disk),
+        true,
+        &private,
+        "127.0.0.1",
+        port,
+        remote_cmd,
+        timeout,
+    ) else {
+        // Banner succeeded on vsock, yet SSH failed — allow full TCP fallback discovery.
+        let _ = vsock_banner_ready(disk, Duration::from_millis(100));
+        return Ok((None, false));
+    };
+    let (mac_part, ip_part) = output.split_once("---VMM-IP---").unwrap_or((&output, ""));
+    match classify_guest_macs(mac_part, want_mac) {
+        GuestSshVerify::MatchedMac | GuestSshVerify::AuthenticatedNoMac => {
+            let resolved_ip = parse_guest_global_ipv4(ip_part)
+                .or_else(|| leased_ip(disk))
+                .unwrap_or_else(|| "127.0.0.1".to_string());
+            mark_host_ready(disk, &resolved_ip, sync_install).map(|out| (Some(out), true))
+        }
+        GuestSshVerify::WrongGuest | GuestSshVerify::Failed => Ok((None, false)),
+    }
+}
+
 fn ssh_timeout(default: Duration) -> Duration {
     std::env::var("VMM_SSH_TIMEOUT_MS")
         .ok()
@@ -611,7 +1065,41 @@ fn run_ssh_command(
     remote_cmd: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let mut cmd = isolated_ssh_command(private, port, 3);
+    run_ssh_command_for_disk(None, private, host, port, remote_cmd, timeout)
+}
+
+fn run_ssh_command_for_disk(
+    disk: Option<&Path>,
+    private: &Path,
+    host: &str,
+    port: u16,
+    remote_cmd: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let used_vsock = disk.is_some_and(has_vsock_ssh);
+    if let Some(out) =
+        run_ssh_command_for_disk_once(disk, true, private, host, port, remote_cmd, timeout)
+    {
+        return Some(out);
+    }
+    if used_vsock && host != "127.0.0.1" {
+        return run_ssh_command_for_disk_once(
+            None, false, private, host, port, remote_cmd, timeout,
+        );
+    }
+    None
+}
+
+fn run_ssh_command_for_disk_once(
+    disk: Option<&Path>,
+    allow_vsock: bool,
+    private: &Path,
+    host: &str,
+    port: u16,
+    remote_cmd: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = isolated_ssh_command_for_disk_mode(disk, allow_vsock, private, port, 3);
     cmd.args([
         "-o",
         "ServerAliveInterval=2",
@@ -1611,5 +2099,152 @@ bridge101: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
             parsed,
             vec![("192.168.64.23".into(), "02:56:4d:4d:09:35".into(), true)]
         );
+    }
+
+    #[test]
+    fn vsock_pointer_wires_proxy_use_fdpass_and_parses_guest_ipv4() -> Result<()> {
+        use std::os::unix::net::UnixListener;
+
+        assert_eq!(
+            parse_guest_global_ipv4(
+                "2: enp0s1    inet 192.168.64.211/24 brd 192.168.64.255 scope global dynamic enp0s1\\       valid_lft 86395sec preferred_lft 86395sec\n"
+            ),
+            Some("192.168.64.211".to_string())
+        );
+        assert_eq!(
+            parse_guest_global_ipv4("1: lo    inet 127.0.0.1/8 scope host lo\n"),
+            None
+        );
+
+        let root = PathBuf::from(format!("/tmp/vmm-vsock-t-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let vm_dir = root.join("machines").join("Test VM");
+        let ssh_dir = root.join("ssh");
+        fs::create_dir_all(&vm_dir)?;
+        fs::create_dir_all(&ssh_dir)?;
+        let disk = vm_dir.join("disk.img");
+        let key = ssh_dir.join("id_ed25519");
+        fs::write(&disk, b"fake")?;
+        fs::write(&key, b"fake-key")?;
+
+        let sock_path = PathBuf::from(format!("/tmp/vmm-vs-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let _listener = UnixListener::bind(&sock_path)?;
+        fs::write(vm_dir.join(VSOCK_SSH_POINTER), format!("{}\n", sock_path.display()))?;
+
+        if vsock_proxy_for_disk(&disk).is_some() && std::env::var_os("VMM_SSH_PORT").is_none() {
+            assert!(has_vsock_ssh(&disk));
+            let cmd = isolated_ssh_command_for_disk(Some(&disk), &key, 22, 3);
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            if Path::new(SYSTEM_PERL).is_file() {
+                assert!(!args.iter().any(|a| a == "ProxyUseFdpass=yes"));
+                assert!(args
+                    .iter()
+                    .any(|a| a.starts_with("ProxyCommand=exec '/usr/bin/perl' -e ")));
+            } else {
+                assert!(args.iter().any(|a| a == "ProxyUseFdpass=yes"));
+                assert!(args
+                    .iter()
+                    .any(|a| a.starts_with("ProxyCommand=") && a.contains("vsock-fdpass")));
+            }
+            let tcp_only = isolated_ssh_command_for_disk_mode(Some(&disk), false, &key, 22, 3);
+            let tcp_args: Vec<String> = tcp_only
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(!tcp_args.iter().any(|a| a.starts_with("ProxyCommand=")));
+        }
+        assert_eq!(
+            escape_openssh_percent("/tmp/vmm-%h-%p/vsock.sock"),
+            "/tmp/vmm-%%h-%%p/vsock.sock"
+        );
+
+        let probe_connect = UnixStream::connect(&sock_path);
+        if !matches!(&probe_connect, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied) {
+            drop(probe_connect);
+            if let Ok((conn, _)) = _listener.accept() {
+                drop(conn);
+            }
+            // 1. Immediate EOF (guest `sshd-vsock.socket` not listening yet): `Some(false)`, pointer kept.
+            let accept_eof = {
+                let l = _listener.try_clone()?;
+                thread::spawn(move || {
+                    if let Ok((conn, _)) = l.accept() {
+                        drop(conn);
+                    }
+                })
+            };
+            assert_eq!(
+                vsock_banner_ready(&disk, Duration::from_millis(300)),
+                Some(false)
+            );
+            let _ = accept_eof.join();
+            assert!(vm_dir.join(VSOCK_SSH_POINTER).is_file());
+
+            // 2. Valid SSH-2.0 banner: `Some(true)`.
+            let accept_banner = {
+                let l = _listener.try_clone()?;
+                thread::spawn(move || {
+                    if let Ok((mut conn, _)) = l.accept() {
+                        let _ = conn.write_all(b"SSH-2.0-OpenSSH_10.0\r\n");
+                        let mut reply = [0u8; 32];
+                        let _ = conn.read(&mut reply);
+                    }
+                })
+            };
+            assert_eq!(
+                vsock_banner_ready(&disk, Duration::from_millis(300)),
+                Some(true)
+            );
+            let _ = accept_banner.join();
+
+            // 2b. End-to-end binary half-close (`SHUT_WR` -> reply-after-EOF) through `VSOCK_PERL_RELAY`.
+            if Path::new(SYSTEM_PERL).is_file() {
+                let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+                let expected_req = payload.clone();
+                let relay_srv = {
+                    let l = _listener.try_clone()?;
+                    thread::spawn(move || -> Vec<u8> {
+                        let (mut conn, _) = l.accept().expect("accept perl relay");
+                        let mut got = Vec::new();
+                        conn.read_to_end(&mut got).expect("read until SHUT_WR");
+                        conn.write_all(b"PONG_AFTER_HALF_CLOSE")
+                            .expect("write after client EOF");
+                        let _ = conn.shutdown(std::net::Shutdown::Write);
+                        got
+                    })
+                };
+                let mut perl_child = Command::new(SYSTEM_PERL)
+                    .arg("-e")
+                    .arg(VSOCK_PERL_RELAY)
+                    .arg(&sock_path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                if let Some(mut sin) = perl_child.stdin.take() {
+                    sin.write_all(&payload)?;
+                }
+                let out = perl_child.wait_with_output()?;
+                assert!(out.status.success(), "perl relay failed: {:?}", out);
+                assert_eq!(out.stdout, b"PONG_AFTER_HALF_CLOSE");
+                assert_eq!(relay_srv.join().expect("relay_srv"), expected_req);
+            }
+
+            // 3. Dead listener (`ConnectionRefused`): returns `None` and auto-clears stale `.vsock-ssh`.
+            drop(_listener);
+            assert_eq!(vsock_banner_ready(&disk, Duration::from_millis(200)), None);
+            assert!(!vm_dir.join(VSOCK_SSH_POINTER).exists());
+        } else {
+            clear_vsock_pointer(&disk);
+            assert!(!has_vsock_ssh(&disk));
+        }
+
+        let _ = fs::remove_file(&sock_path);
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

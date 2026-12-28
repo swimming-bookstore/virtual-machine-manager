@@ -39,9 +39,9 @@ Before an agent creates its first VM, check `virtual_machine_list`:
 ## 3. Tool Reference (`virtual_machine_*`)
 
 ### Lifecycle & Cloning
-- **`virtual_machine_list`** — Returns `snapshotReady` and all registered VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`, and per-VM `memory` status when present).
-- **`virtual_machine_create`** — Creates a VM in ~10ms from the golden Debian snapshot, or forks an existing stopped/paused VM via `cloneFrom`. Supports `cpu`, `memoryGB`, `diskGB` (auto-expands LVM root on boot), and `start: true`.
-- **`virtual_machine_control`** — Lifecycle, hardware, and delete-protection management: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU, RAM, disk size while stopped), `protect` / `unprotect`, and `delete`. (Use `virtual_machine_share` for folder sharing.)
+- **`virtual_machine_list`** — Returns `snapshotReady` and all registered VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `memoryBalloon`, `diskGB`, `deleteProtected`, `sharedFolders`, `backup`, and per-VM `memory` status when present).
+- **`virtual_machine_create`** — Clones a VM disk in ~10ms via APFS copy-on-write from the shut-down golden Debian image (or forks an existing stopped/paused VM via `cloneFrom`) and cold-boots it cleanly. Supports any `cpu`, `memoryGB`, and `diskGB` (default `20` GiB; auto-expands LVM/`ext4` in early `bootcmd` before `waitForSsh` returns), `deleteProtected`, and `start: true`.
+- **`virtual_machine_control`** — Lifecycle, hardware, memory-balloon, and delete-protection management: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU, RAM, disk size while stopped; `memoryBalloon` live-toggleable even while running or paused), `protect` / `unprotect`, and `delete`. (Use `virtual_machine_share` for folder sharing.)
 
 ### Execution, Files & Networking
 - **`virtual_machine_exec`** — Executes non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true` returning a `pid`). Automatically attaches `"vmMemory"` (`SOUL.md`, `MEMORY.md`, `skills`) on the first command of a session if maintenance memory is enabled and not yet bootstrapped.

@@ -11,7 +11,10 @@ if ! command -v swiftc >/dev/null 2>&1; then
   exit 1
 fi
 export MACOSX_DEPLOYMENT_TARGET=14.0
-APP="virtual-machine-manager.app"
+FINAL_APP="virtual-machine-manager.app"
+APP=".vmm-build-stage-$$.app"
+OLD_APP=".vmm-build-old-$$.app"
+trap 'rm -rf "$APP" "$OLD_APP"' EXIT
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Info.plist "$APP/Contents/Info.plist"
@@ -81,6 +84,7 @@ VMM_STATICLIB="$STATICLIB" ./scripts/swiftc-vmm.sh -parse-as-library -O \
   Sources/App.swift
 chmod +x "$APP/Contents/MacOS/virtual-machine-manager"
 if [ -n "$WORKER" ] && [ -x "$WORKER" ]; then
+  rm -f "$APP/Contents/MacOS/virtual-machine-worker"
   cp "$WORKER" "$APP/Contents/MacOS/virtual-machine-worker"
   chmod +x "$APP/Contents/MacOS/virtual-machine-worker"
 else
@@ -106,5 +110,21 @@ if [ -d integrations/antigravity/virtual-machine-manager ]; then
   cp -RL integrations/antigravity/virtual-machine-manager "$APP/Contents/Resources/antigravity/virtual-machine-manager"
   chmod +x "$APP/Contents/Resources/antigravity/virtual-machine-manager/bin/virtual-machine-worker"
 fi
-codesign --force --deep --sign - --entitlements virtual-machine-manager.entitlements "$APP"
-echo "Built $APP. Open it with: open $APP"
+# Sign inside-out without `--deep` so `virtual-machine-worker` never inherits the main app's
+# restricted `com.apple.security.virtualization` entitlement (which triggers AMFI/-423 and
+# synchronous `syspolicyd` scans on every CLI/MCP worker spawn under memory pressure).
+for nested_bin in \
+  "$APP"/Contents/Resources/plugins/*/bin/* \
+  "$APP/Contents/Resources/antigravity/virtual-machine-manager/bin/virtual-machine-worker" \
+  "$APP/Contents/MacOS/virtual-machine-worker"; do
+  if [ -f "$nested_bin" ]; then
+    codesign --force --sign - "$nested_bin"
+  fi
+done
+codesign --force --sign - --entitlements virtual-machine-manager.entitlements "$APP"
+if [ -e "$FINAL_APP" ]; then
+  mv "$FINAL_APP" "$OLD_APP"
+fi
+mv "$APP" "$FINAL_APP"
+rm -rf "$OLD_APP"
+echo "Built $FINAL_APP. Open it with: open $FINAL_APP"

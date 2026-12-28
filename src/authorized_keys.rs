@@ -440,7 +440,7 @@ pub fn patch_running_guest(disk: &Path, explicit_ip: Option<&str>) -> Result<()>
         "fi"
     );
 
-    let mut cmd = ssh::isolated_ssh_command(&private, ssh::ssh_port(), 8);
+    let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &private, ssh::ssh_port(), 8);
     cmd.args(["--", &target, remote_cmd])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

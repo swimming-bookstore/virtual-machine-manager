@@ -200,6 +200,15 @@ extension View {
         }
     }
 
+    @ViewBuilder
+    func vmmHiddenWindowToolbarBackground() -> some View {
+        if #available(macOS 15.0, *) {
+            self.toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        } else {
+            self.toolbarBackground(.hidden, for: .windowToolbar)
+        }
+    }
+
     func vmmGlassInput(cornerRadius: CGFloat = 10, height: CGFloat = 30, focused: Bool = false) -> some View {
         modifier(VMMGlassInputModifier(cornerRadius: cornerRadius, height: height, focused: focused))
     }

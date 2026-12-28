@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -122,65 +122,34 @@ impl TunnelManager {
         }) {
             return Ok(existing.entry.clone());
         }
-        let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
+        let mut ip = wait_for_ssh(disk, Duration::from_secs(30))?;
         let key = ssh::private_key(disk)
             .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
         let host_port = match requested_host_port {
-            Some(0) | None => pick_free_port()?,
-            Some(p) => p,
+            Some(0) | None => crate::ports::choose_free_host_port(&[], 0)?,
+            Some(p) => {
+                crate::ports::ensure_host_port_available(p)?;
+                p
+            }
         };
 
-        let mut cmd = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 8);
-        let forward_spec = format!("127.0.0.1:{host_port}:127.0.0.1:{guest_port}");
-        cmd.args([
-            "-N",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-L",
-            &forward_spec,
-            "--",
-            &target_user_host(&ip),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| anyhow!("failed to start SSH port forward: {err}"))?;
-        // Drain stderr for the tunnel's whole life: an unread pipe fills with `channel N: open
-        // failed` lines and then blocks `ssh`, freezing the forward.
-        let stderr = child.stderr.take().map(|r| read_capped(r, 4096));
-
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while Instant::now() < deadline {
-            if let Some(status) = child.try_wait()? {
-                let (err_buf, _) = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
-                let err_text = String::from_utf8_lossy(&err_buf);
-                let detail = err_text.trim();
-                bail!(
-                    "SSH port forward exited ({status}){}",
-                    if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {detail}")
+        let child = match spawn_tunnel_once(Some(disk), true, &key, &ip, host_port, guest_port) {
+            Ok(child) => child,
+            Err(vsock_err) if ssh::has_vsock_ssh(disk) => {
+                let fallback_ip = (ip != "127.0.0.1")
+                    .then(|| ip.clone())
+                    .or_else(|| ssh::leased_ip(disk).filter(|lan| lan != "127.0.0.1"));
+                match fallback_ip {
+                    Some(lan_ip) => {
+                        let c = spawn_tunnel_once(None, false, &key, &lan_ip, host_port, guest_port)?;
+                        ip = lan_ip;
+                        c
                     }
-                );
+                    None => return Err(vsock_err),
+                }
             }
-            if TcpStream::connect_timeout(
-                &std::net::SocketAddr::from(([127, 0, 0, 1], host_port)),
-                Duration::from_millis(80),
-            )
-            .is_ok()
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(80));
-        }
+            Err(err) => return Err(err),
+        };
 
         let entry = TunnelEntry {
             vm: vm_key.to_string(),
@@ -197,10 +166,67 @@ impl TunnelManager {
     }
 }
 
-fn pick_free_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .map_err(|err| anyhow!("cannot bind local ephemeral port: {err}"))?;
-    Ok(listener.local_addr()?.port())
+fn spawn_tunnel_once(
+    disk: Option<&Path>,
+    allow_vsock: bool,
+    key: &Path,
+    ip: &str,
+    host_port: u16,
+    guest_port: u16,
+) -> Result<Child> {
+    let mut cmd =
+        ssh::isolated_ssh_command_for_disk_mode(disk, allow_vsock, key, ssh::ssh_port(), 8);
+    let forward_spec = format!("127.0.0.1:{host_port}:127.0.0.1:{guest_port}");
+    cmd.args([
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-L",
+        &forward_spec,
+        "--",
+        &target_user_host(ip),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| anyhow!("failed to start SSH port forward: {err}"))?;
+    // Drain stderr for the tunnel's whole life: an unread pipe fills with `channel N: open
+    // failed` lines and then blocks `ssh`, freezing the forward.
+    let stderr = child.stderr.take().map(|r| read_capped(r, 4096));
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            let (err_buf, _) = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+            let err_text = String::from_utf8_lossy(&err_buf);
+            let detail = err_text.trim();
+            bail!(
+                "SSH port forward exited ({status}){}",
+                if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {detail}")
+                }
+            );
+        }
+        if TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], host_port)),
+            Duration::from_millis(80),
+        )
+        .is_ok()
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    Ok(child)
 }
 
 /// Wait until the guest resolves an IPv4 address with verified SSH authentication.
@@ -209,16 +235,63 @@ pub fn wait_for_ssh(disk: &Path, timeout: Duration) -> Result<String> {
         bail!("virtual machine is paused; resume it first");
     }
     let deadline = Instant::now() + timeout;
+    let mut last_ip: Option<String> = None;
     loop {
         if let Some(addr) = ssh::discover_ip(disk) {
             if addr.ready {
                 return Ok(addr.ip);
             }
+            last_ip = Some(addr.ip);
         }
         if Instant::now() >= deadline {
+            if let Some(ip) = last_ip {
+                bail!(
+                    "virtual machine SSH at {ip} is not ready yet (sshd may still be starting or refusing connections; inspect via virtual_machine_console)"
+                );
+            }
             bail!("virtual machine SSH is not ready yet (make sure the machine is started)");
         }
         thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Wait until SSH authenticates AND first-boot `cloud-init` / online LVM+ext4 root expansion
+/// has settled so newly cold-booted VMs never race package installs against `growpart`/`lvextend`
+/// or `runcmd`'s `sshd` reload.
+pub fn wait_for_boot_ready(disk: &Path, timeout: Duration) -> Result<String> {
+    let deadline = Instant::now() + timeout;
+    let mut ip = wait_for_ssh(disk, timeout)?;
+    if std::env::var_os("VMM_SSH_PORT").is_some() {
+        return Ok(ip);
+    }
+    let Some(key) = ssh::private_key(disk) else {
+        return Ok(ip);
+    };
+    const SETTLE_SCRIPT: &str = "sh -c 'if command -v cloud-init >/dev/null 2>&1; then timeout 30 cloud-init status --wait >/dev/null 2>&1 || true; fi; if command -v pgrep >/dev/null 2>&1; then while pgrep -x \"growpart|pvresize|lvextend|resize2fs\" >/dev/null 2>&1; do sleep 0.2; done; fi; sync'";
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(ip);
+        }
+        let step_budget = (deadline - now)
+            .min(Duration::from_secs(35))
+            .max(Duration::from_secs(3));
+        if let Ok(raw) = run_ssh_raw(disk, &key, &ip, SETTLE_SCRIPT, None, step_budget) {
+            if raw.exit_code == 0 && !raw.timed_out {
+                return Ok(ip);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(ip);
+        }
+        thread::sleep(Duration::from_millis(300));
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Ok(ip);
+        }
+        if let Ok(next_ip) = wait_for_ssh(disk, rem) {
+            ip = next_ip;
+        }
     }
 }
 
@@ -276,7 +349,7 @@ pub fn exec_command(
             shell_quote(&log_path)
         );
         let started = Instant::now();
-        let out = run_ssh_raw(&key, &ip, &bg_script, None, Duration::from_secs(15))?;
+        let out = run_ssh_raw(disk, &key, &ip, &bg_script, None, Duration::from_secs(15))?;
         if out.exit_code != 0 {
             bail!(
                 "failed to start background process (exit {}): {}",
@@ -312,6 +385,7 @@ pub fn exec_command(
     let remote = format!("sh -c {}", shell_quote(&inner));
     let started = Instant::now();
     let raw = run_ssh_raw(
+        disk,
         &key,
         &ip,
         &remote,
@@ -358,6 +432,7 @@ pub fn manage_process(
                 ));
             }
             let out = run_ssh_raw(
+                disk,
                 &key,
                 &ip,
                 &format!("sh -c {}", shell_quote(&script)),
@@ -378,7 +453,7 @@ pub fn manage_process(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("logPath is required for action 'logs'"))?;
             let script = format!("tail -n {lines} -- {}", shell_quote(lp));
-            let out = run_ssh_raw(&key, &ip, &script, None, Duration::from_secs(15))?;
+            let out = run_ssh_raw(disk, &key, &ip, &script, None, Duration::from_secs(15))?;
             if out.exit_code != 0 {
                 bail!("could not read log {}: {}", lp, out.stderr.trim());
             }
@@ -394,6 +469,7 @@ pub fn manage_process(
                 "kill -TERM {pid} 2>/dev/null || true; sleep 0.2; kill -0 {pid} 2>/dev/null && kill -KILL {pid} 2>/dev/null || true"
             );
             let _ = run_ssh_raw(
+                disk,
                 &key,
                 &ip,
                 &format!("sh -c {}", shell_quote(&script)),
@@ -427,7 +503,7 @@ pub fn file_operation(
     match action {
         "read" => {
             let cmd = format!("cat -- {}", shell_quote(gp));
-            let out = run_ssh_raw(&key, &ip, &cmd, None, Duration::from_secs(30))?;
+            let out = run_ssh_raw(disk, &key, &ip, &cmd, None, Duration::from_secs(30))?;
             if out.exit_code != 0 {
                 bail!("cannot read {}: {}", gp, out.stderr.trim());
             }
@@ -444,6 +520,7 @@ pub fn file_operation(
                 q = shell_quote(gp)
             );
             let out = run_ssh_raw(
+                disk,
                 &key,
                 &ip,
                 &format!("sh -ceu {}", shell_quote(&script)),
@@ -468,9 +545,9 @@ pub fn file_operation(
                 bail!("hostPath does not exist: {hp_raw}");
             }
             if hp.is_dir() {
-                upload_dir(&key, &ip, hp, gp)?;
+                upload_dir(disk, &key, &ip, hp, gp)?;
             } else {
-                upload_file(&key, &ip, hp, gp)?;
+                upload_file(disk, &key, &ip, hp, gp)?;
             }
             Ok(serde_json::json!({
                 "uploaded": true,
@@ -484,7 +561,7 @@ pub fn file_operation(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("hostPath is required for 'download'"))?;
             let hp = Path::new(hp_raw);
-            download_path(&key, &ip, gp, hp)?;
+            download_path(disk, &key, &ip, gp, hp)?;
             Ok(serde_json::json!({
                 "downloaded": true,
                 "guestPath": gp,
@@ -596,7 +673,7 @@ os.replace(tmp, p)
 print(json.dumps({"guestPath": p, "replacementsApplied": count, "bytesWritten": len(out.encode("utf-8"))}))
 "#;
             let cmd = format!("python3 -c {}", shell_quote(py));
-            let out = run_ssh_raw(&key, &ip, &cmd, Some(&payload), Duration::from_secs(30))?;
+            let out = run_ssh_raw(disk, &key, &ip, &cmd, Some(&payload), Duration::from_secs(30))?;
             if out.exit_code != 0 {
                 bail!("cannot edit {}: {}", gp, out.stderr.trim());
             }
@@ -654,7 +731,7 @@ for item in req["files"]:
 print(json.dumps({"filesWritten": len(written), "totalBytesWritten": total, "paths": written}))
 "#;
             let cmd = format!("python3 -c {}", shell_quote(py));
-            let out = run_ssh_raw(&key, &ip, &cmd, Some(&payload), Duration::from_secs(60))?;
+            let out = run_ssh_raw(disk, &key, &ip, &cmd, Some(&payload), Duration::from_secs(60))?;
             if out.exit_code != 0 {
                 bail!("write_batch failed: {}", out.stderr.trim());
             }
@@ -688,7 +765,7 @@ for entry in sorted(os.scandir(p), key=lambda e: e.name):
 print(json.dumps({"guestPath": p, "entries": entries}))
 "#;
             let cmd = format!("python3 -c {} {}", shell_quote(py), shell_quote(gp));
-            let out = run_ssh_raw(&key, &ip, &cmd, None, Duration::from_secs(20))?;
+            let out = run_ssh_raw(disk, &key, &ip, &cmd, None, Duration::from_secs(20))?;
             if out.exit_code != 0 {
                 bail!("cannot list {}: {}", gp, out.stderr.trim());
             }
@@ -701,7 +778,7 @@ print(json.dumps({"guestPath": p, "entries": entries}))
     }
 }
 
-fn upload_file(key: &Path, ip: &str, host_file: &Path, guest_path: &str) -> Result<()> {
+fn upload_file(disk: &Path, key: &Path, ip: &str, host_file: &Path, guest_path: &str) -> Result<()> {
     let local = File::open(host_file)
         .map_err(|err| anyhow!("cannot open {}: {err}", host_file.display()))?;
     let name = host_file
@@ -715,7 +792,7 @@ fn upload_file(key: &Path, ip: &str, host_file: &Path, guest_path: &str) -> Resu
         q = shell_quote(guest_path),
         name = shell_quote(name)
     );
-    let mut ssh_cmd = ssh::isolated_ssh_command(key, ssh::ssh_port(), 10);
+    let mut ssh_cmd = ssh::isolated_ssh_command_for_disk(Some(disk), key, ssh::ssh_port(), 10);
     ssh_cmd
         .args(["--", &target_user_host(ip), &format!("sh -ceu {}", shell_quote(&script))])
         .stdin(Stdio::piped())
@@ -729,7 +806,7 @@ fn upload_file(key: &Path, ip: &str, host_file: &Path, guest_path: &str) -> Resu
     transfer(local, stdin, &mut [(&mut child, "upload")])
 }
 
-fn upload_dir(key: &Path, ip: &str, host_dir: &Path, guest_dir: &str) -> Result<()> {
+fn upload_dir(disk: &Path, key: &Path, ip: &str, host_dir: &Path, guest_dir: &str) -> Result<()> {
     let mut tar = Command::new("tar")
         .arg("-C")
         .arg(host_dir)
@@ -744,7 +821,7 @@ fn upload_dir(key: &Path, ip: &str, host_dir: &Path, guest_dir: &str) -> Result<
         "mkdir -p -- {q} && tar -C {q} -xf -",
         q = shell_quote(guest_dir)
     );
-    let mut ssh_cmd = ssh::isolated_ssh_command(key, ssh::ssh_port(), 10);
+    let mut ssh_cmd = ssh::isolated_ssh_command_for_disk(Some(disk), key, ssh::ssh_port(), 10);
     ssh_cmd
         .args(["--", &target_user_host(ip), &format!("sh -ceu {}", shell_quote(&remote))])
         .stdin(Stdio::piped())
@@ -772,8 +849,9 @@ fn upload_dir(key: &Path, ip: &str, host_dir: &Path, guest_dir: &str) -> Result<
     )
 }
 
-fn download_path(key: &Path, ip: &str, guest_path: &str, host_path: &Path) -> Result<()> {
+fn download_path(disk: &Path, key: &Path, ip: &str, guest_path: &str, host_path: &Path) -> Result<()> {
     let probe = run_ssh_raw(
+        disk,
         key,
         ip,
         &format!(
@@ -788,7 +866,7 @@ fn download_path(key: &Path, ip: &str, guest_path: &str, host_path: &Path) -> Re
             fs::create_dir_all(host_path)
                 .map_err(|err| anyhow!("cannot create {}: {err}", host_path.display()))?;
             let remote = format!("tar -C {} -cf - .", shell_quote(guest_path));
-            let mut ssh_cmd = ssh::isolated_ssh_command(key, ssh::ssh_port(), 10);
+            let mut ssh_cmd = ssh::isolated_ssh_command_for_disk(Some(disk), key, ssh::ssh_port(), 10);
             ssh_cmd
                 .args(["--", &target_user_host(ip), &remote])
                 .stdin(Stdio::null())
@@ -832,7 +910,7 @@ fn download_path(key: &Path, ip: &str, guest_path: &str, host_path: &Path) -> Re
             }
             let dest = File::create(host_path)
                 .map_err(|err| anyhow!("cannot create {}: {err}", host_path.display()))?;
-            let mut ssh_cmd = ssh::isolated_ssh_command(key, ssh::ssh_port(), 10);
+            let mut ssh_cmd = ssh::isolated_ssh_command_for_disk(Some(disk), key, ssh::ssh_port(), 10);
             ssh_cmd
                 .args([
                     "--",
@@ -917,13 +995,37 @@ fn read_capped<R: Read + Send + 'static>(mut reader: R, cap: usize) -> thread::J
 }
 
 fn run_ssh_raw(
+    disk: &Path,
     key: &Path,
     ip: &str,
     remote_cmd: &str,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<RawOutput> {
-    let mut cmd = ssh::isolated_ssh_command(key, ssh::ssh_port(), 8);
+    let used_vsock = ssh::has_vsock_ssh(disk);
+    let out = run_ssh_raw_once(Some(disk), true, key, ip, remote_cmd, stdin_bytes, timeout)?;
+    if used_vsock && out.exit_code == 255 && !out.timed_out {
+        let fallback_ip = (ip != "127.0.0.1")
+            .then(|| ip.to_string())
+            .or_else(|| ssh::leased_ip(disk).filter(|lan| lan != "127.0.0.1"));
+        if let Some(lan_ip) = fallback_ip {
+            return run_ssh_raw_once(None, false, key, &lan_ip, remote_cmd, stdin_bytes, timeout);
+        }
+    }
+    Ok(out)
+}
+
+fn run_ssh_raw_once(
+    disk: Option<&Path>,
+    allow_vsock: bool,
+    key: &Path,
+    ip: &str,
+    remote_cmd: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<RawOutput> {
+    let mut cmd =
+        ssh::isolated_ssh_command_for_disk_mode(disk, allow_vsock, key, ssh::ssh_port(), 8);
     cmd.args(["--", &target_user_host(ip), remote_cmd])
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()

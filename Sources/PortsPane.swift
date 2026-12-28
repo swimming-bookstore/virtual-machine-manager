@@ -49,7 +49,7 @@ struct MachinePortsView: View {
                         ForEach(Array(unforwardedDetectedPorts.enumerated()), id: \.element) { idx, port in
                             if idx > 0 { VMMRowDivider() }
                             HStack(spacing: 8) {
-                                Text(":\(port)")
+                                Text(verbatim: Self.detectedPortLabel(port))
                                     .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                                     .monospacedDigit()
                                 Spacer(minLength: 8)
@@ -326,14 +326,13 @@ struct MachinePortsView: View {
         _ = commit(updated)
     }
 
+    static func detectedPortLabel(_ port: Int) -> String {
+        ":\(port)"
+    }
+
     private func quickForwardDetected(port: Int) {
-        var hostCandidate = port
-        let usedHostPorts = Set(rules.map(\.hostPort))
-        while usedHostPorts.contains(hostCandidate) && hostCandidate < 65535 {
-            hostCandidate += 1
-        }
         var updated = rules
-        updated.append(PortForwardItem(hostPort: hostCandidate, guestPort: port, label: "", enabled: true))
+        updated.append(PortForwardItem(hostPort: port, guestPort: port, label: "", enabled: true))
         _ = commit(updated)
     }
 
@@ -468,19 +467,14 @@ struct MachinePortsView: View {
             return
         }
         var updated = rules
-        if let idx = updated.firstIndex(where: { $0.hostPort == hp }) {
-            updated[idx].guestPort = gp
-            updated[idx].enabled = true
-        } else {
-            updated.append(
-                PortForwardItem(
-                    hostPort: hp,
-                    guestPort: gp,
-                    label: "",
-                    enabled: true
-                )
+        updated.append(
+            PortForwardItem(
+                hostPort: hp,
+                guestPort: gp,
+                label: "",
+                enabled: true
             )
-        }
+        )
         if commit(updated) {
             addingForward = false
             resetComposer()

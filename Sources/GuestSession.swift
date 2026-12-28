@@ -5,6 +5,32 @@ import CoreGraphics
 import CoreImage
 import IOSurface
 import Virtualization
+import Darwin
+
+private final class CappedStderrBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private let limit: Int
+
+    init(limit: Int = 2048) {
+        self.limit = limit
+    }
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        let remaining = limit - data.count
+        if remaining > 0 {
+            data.append(chunk.prefix(remaining))
+        }
+        lock.unlock()
+    }
+
+    var string: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+}
 
 private func failureText(_ error: Error?) -> String? {
     error?.localizedDescription
@@ -375,6 +401,13 @@ final class GuestSession: ObservableObject {
     }
     private var portTunnels: [Int: ActivePortTunnel] = [:]
     private var liveCheckpointInFlight = false
+    private var shareSyncInFlight = false
+    private var shareSyncPending = false
+    private var configuredMemoryBytes: UInt64 = 0
+    private(set) var memoryBalloonEnabled = true
+    private(set) var appliedBalloonTargetBytes: UInt64 = 0
+    private var runningActivity: NSObjectProtocol?
+    var hasRunningActivity: Bool { runningActivity != nil }
 
     init(paused: Bool = false) {
         self.paused = paused
@@ -400,8 +433,10 @@ final class GuestSession: ObservableObject {
     }
 
     convenience init(disk: String) {
-        let status = Worker.status(disk: URL(fileURLWithPath: disk))
-        self.init(disk: disk, paused: status.paused, previewPath: status.preview)
+        let url = URL(fileURLWithPath: disk)
+        let isPaused = GuestPause.isPaused(beside: url)
+        let preview = isPaused ? GuestPause.previewPath(beside: url) : nil
+        self.init(disk: disk, paused: isPaused, previewPath: preview)
     }
 
     deinit {
@@ -412,6 +447,7 @@ final class GuestSession: ObservableObject {
         stopAllPortForwards()
         ipTimer?.invalidate()
         finishPauseCompletions()
+        endRunningActivity()
         let running = machine
         machine = nil
         running?.delegate = nil
@@ -468,10 +504,7 @@ final class GuestSession: ObservableObject {
             }
             let attached = self.reloadLiveShares()
             if attached, !self.stopped, !self.paused, self.sshReady {
-                let currentIP = self.ip
-                DispatchQueue.global(qos: .userInitiated).async {
-                    _ = Worker.syncLiveShares(disk: url, ip: currentIP)
-                }
+                self.scheduleLiveShareSync(url: url)
             }
         }
         let sObs = center.addObserver(forName: .vmmSharesChanged, object: nil, queue: .main) { note in
@@ -488,18 +521,94 @@ final class GuestSession: ObservableObject {
             handleSync(nil)
             self?.reconcilePortForwards()
         }
-        shareObservers = [sObs, portObs, pObs]
+        let bObs = center.addObserver(forName: .vmmMemoryBalloonChanged, object: nil, queue: .main) { [weak self] note in
+            guard let self, let url = self.diskURL else { return }
+            if let targetDisk = note.object as? String, !targetDisk.isEmpty, targetDisk != url.path {
+                return
+            }
+            let explicit = note.userInfo?["enabled"] as? Bool
+            self.reloadMemoryBalloonSetting(enabled: explicit)
+        }
+        let mObs = center.addObserver(forName: .vmmHostMemoryPressureChanged, object: nil, queue: .main) { [weak self] _ in
+            self?.reconcileMemoryBalloon()
+        }
+        shareObservers = [sObs, portObs, pObs, bObs, mObs]
+    }
+
+    private func scheduleLiveShareSync(url: URL) {
+        guard !stopped, !paused, sshReady else { return }
+        if shareSyncInFlight {
+            shareSyncPending = true
+            return
+        }
+        shareSyncInFlight = true
+        shareSyncPending = false
+        let currentIP = ip
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = Worker.syncLiveShares(disk: url, ip: currentIP)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.shareSyncInFlight = false
+                if self.shareSyncPending, let latestURL = self.diskURL {
+                    self.shareSyncPending = false
+                    self.scheduleLiveShareSync(url: latestURL)
+                }
+            }
+        }
+    }
+
+    /// Reloads the per-VM `Memory Balloon` toggle from disk (or an explicit value) and immediately
+    /// updates `VZVirtioTraditionalMemoryBalloonDevice.targetVirtualMachineMemorySize` on a live VM.
+    func reloadMemoryBalloonSetting(enabled override: Bool? = nil) {
+        if let override {
+            memoryBalloonEnabled = override
+        } else if let url = diskURL {
+            memoryBalloonEnabled = Worker.isMemoryBalloonEnabled(disk: url)
+        } else {
+            memoryBalloonEnabled = true
+        }
+        reconcileMemoryBalloon()
+    }
+
+    /// Reconciles the running VM's VirtIO memory balloon target with host memory pressure and the per-VM toggle.
+    /// When `Memory Balloon` is Off or host pressure is `.normal`, deflates the balloon back to 100% of configured RAM.
+    @discardableResult
+    func reconcileMemoryBalloon(pressure overridePressure: GuestMemoryPressureLevel? = nil) -> UInt64 {
+        guard !stopped, !paused, !pausing,
+              let vm = machine,
+              configuredMemoryBytes > 0,
+              let balloon = vm.memoryBalloonDevices.compactMap({ $0 as? VZVirtioTraditionalMemoryBalloonDevice }).first else {
+            return appliedBalloonTargetBytes
+        }
+        let target = GuestMemoryBalloon.targetMemorySize(
+            configuredBytes: configuredMemoryBytes,
+            enabled: memoryBalloonEnabled,
+            pressure: overridePressure ?? HostMemoryPressureMonitor.shared.level
+        )
+        if balloon.targetVirtualMachineMemorySize != target {
+            balloon.targetVirtualMachineMemorySize = target
+        }
+        appliedBalloonTargetBytes = target
+        return target
     }
 
     /// Reconciles live background `/usr/bin/ssh -N -L 127.0.0.1:<hostPort>:127.0.0.1:<guestPort>` tunnels with `ports.json`.
-    func reconcilePortForwards() {
+    /// Returns an error message when one or more requested Mac ports are already in use on the host.
+    @discardableResult
+    func reconcilePortForwards() -> String? {
         guard !stopped, !paused, !pausing, !starting, !stopping,
               sshReady,
-              let currentIP = ip?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !currentIP.isEmpty,
               let url = diskURL else {
             stopAllPortForwards()
-            return
+            return nil
+        }
+        let hasVsock = GuestVsockRegistry.socketDevice(for: url.path) != nil
+        let trimmedIP = ip?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tunnelIdentity = hasVsock ? "vsock" : trimmedIP
+        let sshTargetIP = hasVsock ? "127.0.0.1" : trimmedIP
+        guard !sshTargetIP.isEmpty else {
+            stopAllPortForwards()
+            return nil
         }
         let desired = Worker.ports(disk: url, activeOnly: true)
         var wantedByHost: [Int: PortForwardItem] = [:]
@@ -507,24 +616,32 @@ final class GuestSession: ObservableObject {
             wantedByHost[item.hostPort] = item
         }
 
-        // Prune exited, removed, or reconfigured tunnels.
+        // Prune exited, removed, or reconfigured tunnels before probing/rebinding host ports.
         for (hostPort, active) in Array(portTunnels) {
             let keep = active.process.isRunning
-                && active.ip == currentIP
+                && active.ip == tunnelIdentity
                 && wantedByHost[hostPort]?.guestPort == active.guestPort
             if !keep {
-                if active.process.isRunning {
-                    active.process.terminate()
-                }
+                Self.terminatePortTunnelProcess(active.process)
                 portTunnels.removeValue(forKey: hostPort)
             }
         }
 
-        // Spawn missing active tunnels.
+        var conflictingHostPorts: Set<Int> = []
+        var firstConflictError: String? = nil
+
+        // Spawn missing active tunnels after verifying the Mac host port is free across IPv4/IPv6 loopback & wildcard.
         for item in desired where portTunnels[item.hostPort] == nil {
+            if let conflict = Worker.checkHostPortAvailable(item.hostPort) {
+                conflictingHostPorts.insert(item.hostPort)
+                if firstConflictError == nil {
+                    firstConflictError = conflict
+                }
+                continue
+            }
             guard let argv = Worker.sshTunnelArgv(
                 disk: url,
-                ip: currentIP,
+                ip: sshTargetIP,
                 hostPort: item.hostPort,
                 guestPort: item.guestPort
             ) else { continue }
@@ -533,20 +650,93 @@ final class GuestSession: ObservableObject {
             proc.arguments = argv
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
+            let errPipe = Pipe()
+            let errHandle = errPipe.fileHandleForReading
+            let errBuf = CappedStderrBuffer()
+            errHandle.readabilityHandler = { handle in
+                let chunk = handle.availableData
+                if chunk.isEmpty {
+                    handle.readabilityHandler = nil
+                } else {
+                    errBuf.append(chunk)
+                }
+            }
+            proc.standardError = errPipe
+            let hostPort = item.hostPort
+            proc.terminationHandler = { [weak self] finished in
+                errHandle.readabilityHandler = nil
+                let tail = errHandle.readDataToEndOfFile()
+                if !tail.isEmpty {
+                    errBuf.append(tail)
+                }
+                guard Self.isLocalForwardBindFailure(errBuf.string) else { return }
+                DispatchQueue.main.async {
+                    guard let self,
+                          let currentURL = self.diskURL,
+                          currentURL == url,
+                          self.portTunnels[hostPort]?.process === finished else {
+                        return
+                    }
+                    self.portTunnels.removeValue(forKey: hostPort)
+                    self.disableConflictingPortForwards([hostPort], for: currentURL)
+                }
+            }
             if (try? proc.run()) != nil {
                 portTunnels[item.hostPort] = ActivePortTunnel(
                     guestPort: item.guestPort,
-                    ip: currentIP,
+                    ip: tunnelIdentity,
                     process: proc
                 )
+            } else {
+                errHandle.readabilityHandler = nil
             }
         }
+
+        if !conflictingHostPorts.isEmpty {
+            disableConflictingPortForwards(conflictingHostPorts, for: url)
+        }
+        return firstConflictError
+    }
+
+    private static func isLocalForwardBindFailure(_ stderrText: String) -> Bool {
+        let lower = stderrText.lowercased()
+        return lower.contains("address already in use")
+            || lower.contains("cannot listen to port")
+            || lower.contains("could not request local forwarding")
+    }
+
+    private static func terminatePortTunnelProcess(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminationHandler = nil
+        process.terminate()
+        for _ in 0..<30 where process.isRunning {
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        if process.isRunning {
+            let pid = process.processIdentifier
+            if pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+        }
+    }
+
+    private func disableConflictingPortForwards(_ hostPorts: Set<Int>, for url: URL) {
+        guard !hostPorts.isEmpty else { return }
+        var rules = Worker.ports(disk: url, activeOnly: false)
+        var changed = false
+        for idx in rules.indices where hostPorts.contains(rules[idx].hostPort) && rules[idx].enabled {
+            rules[idx].enabled = false
+            changed = true
+        }
+        guard changed else { return }
+        _ = Worker.savePorts(disk: url, items: rules, checkHost: false)
+        NotificationCenter.default.post(name: .vmmPortsChanged, object: url.path)
     }
 
     private func stopAllPortForwards() {
         guard !portTunnels.isEmpty else { return }
         for (_, active) in portTunnels where active.process.isRunning {
+            active.process.terminationHandler = nil
             active.process.terminate()
         }
         portTunnels.removeAll()
@@ -669,8 +859,9 @@ final class GuestSession: ObservableObject {
     /// Reloads paused/stopped disk & preview metadata after an in-place checkpoint rollback.
     func reloadAfterCheckpointRestore() {
         guard let url = diskURL, stopped, !starting, !pausing, !stopping else { return }
-        let status = Worker.status(disk: url)
-        syncIdleFromWorker(disk: url.path, paused: status.paused, previewPath: status.preview)
+        let isPaused = GuestPause.isPaused(beside: url)
+        let preview = isPaused ? GuestPause.previewPath(beside: url) : nil
+        syncIdleFromWorker(disk: url.path, paused: isPaused, previewPath: preview)
         currentPane?.show(pausePreview)
         publishLibrary()
     }
@@ -743,8 +934,9 @@ final class GuestSession: ObservableObject {
         if started && (!stopped || pausing || starting || stopping) { return }
         if paused, machine != nil, diskURL?.path == path { return }
         let target = URL(fileURLWithPath: path)
-        let status = Worker.status(disk: target)
-        syncIdleFromWorker(disk: path, paused: status.paused, previewPath: status.preview)
+        let isPaused = GuestPause.isPaused(beside: target)
+        let preview = isPaused ? GuestPause.previewPath(beside: target) : nil
+        syncIdleFromWorker(disk: path, paused: isPaused, previewPath: preview)
     }
 
     /// Non-blocking variant for tab switches: keeps cached state immediately and refreshes disk metadata off the main thread.
@@ -970,10 +1162,12 @@ final class GuestSession: ObservableObject {
         }
         stopped = false
         headline = "Debian is running from the guest disk."
+        reconcileMemoryBalloon()
         startIPMonitoring()
     }
 
     private func resumePaused(_ vm: VZVirtualMachine, disk: URL) {
+        beginRunningActivity()
         paused = true
         headline = "Resuming Debian."
         let token = generation
@@ -1147,6 +1341,7 @@ final class GuestSession: ObservableObject {
                 self.pausePreview = nil
                 self.stopped = false
                 self.headline = "Debian is running from the guest disk."
+                self.reconcileMemoryBalloon()
                 self.startIPMonitoring()
                 self.publishLibrary()
             }
@@ -1277,6 +1472,7 @@ final class GuestSession: ObservableObject {
                         }
                     }
                 } else {
+                    self.endRunningActivity()
                     self.pausing = false
                     self.paused = true
                     self.stopped = true
@@ -1288,11 +1484,43 @@ final class GuestSession: ObservableObject {
         }
     }
 
+    /// Holds a macOS `.userInitiated` activity assertion while a VM is actively running so
+    /// App Nap / RunningBoard never demotes the hypervisor coalition or prioritizes swapping out
+    /// active guest RAM when `virtual-machine-manager.app` is in the background.
+    func beginRunningActivity() {
+        guard runningActivity == nil else { return }
+        runningActivity = ProcessInfo.processInfo.beginActivity(
+            options: .userInitiated,
+            reason: "Running Debian virtual machine"
+        )
+        HostMemoryPressureMonitor.shared.retainActiveVM()
+    }
+
+    func endRunningActivity() {
+        guard let token = runningActivity else { return }
+        runningActivity = nil
+        ProcessInfo.processInfo.endActivity(token)
+        HostMemoryPressureMonitor.shared.releaseActiveVM()
+    }
+
     private func bind(_ vm: VZVirtualMachine) {
+        beginRunningActivity()
         generation += 1
         callbacks.token = generation
         vm.delegate = callbacks
         machine = vm
+        if let url = diskURL {
+            memoryBalloonEnabled = Worker.isMemoryBalloonEnabled(disk: url)
+        } else {
+            memoryBalloonEnabled = true
+        }
+        if let balloon = vm.memoryBalloonDevices.compactMap({ $0 as? VZVirtioTraditionalMemoryBalloonDevice }).first {
+            configuredMemoryBytes = balloon.targetVirtualMachineMemorySize
+            appliedBalloonTargetBytes = configuredMemoryBytes
+        } else {
+            configuredMemoryBytes = 0
+            appliedBalloonTargetBytes = 0
+        }
         if let path = diskURL?.path {
             GuestVsockRegistry.register(disk: path, vm: vm)
         }
@@ -1319,6 +1547,9 @@ final class GuestSession: ObservableObject {
             finishPauseCompletions()
         }
         restoredNetRetryPolls = 0
+        configuredMemoryBytes = 0
+        appliedBalloonTargetBytes = 0
+        endRunningActivity()
         let running = machine
         machine = nil
         running?.delegate = nil
@@ -1374,7 +1605,7 @@ final class GuestSession: ObservableObject {
             // probes never trip or pin OpenSSH 9.8+ PerSourcePenalties on older VMs.
             let nextInterval: TimeInterval
             if resolved.sshReady {
-                nextInterval = 10.0
+                nextInterval = 30.0
             } else if nextIP == nil {
                 nextInterval = 2.0
             } else {

@@ -53,35 +53,37 @@ Returns `snapshotReady` (whether the golden OpenPGP-verified Debian 13 base imag
 
 ## 2. `virtual_machine_create`
 
-Creates a Debian 13 virtual machine in `~10ms` via APFS copy-on-write (`clonefile(2)`), either from the golden Debian snapshot or forked from an existing stopped or paused VM.
+Creates a Debian 13 virtual machine using `~10ms` APFS copy-on-write disk cloning (`clonefile(2)`) from the shut-down golden Debian image (or forked from an existing stopped or paused VM) and cold-boots it with your chosen hardware.
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `name` | `string` | Auto-generated | Display name for the virtual machine (e.g. `"My Debian Anki"`). |
 | `cloneFrom` | `string` | — | Optional name or key of an existing **stopped or paused** VM to fork instead of the golden snapshot. |
-| `cpu` | `integer` | `2` | Virtual CPU core count. |
-| `memoryGB` | `integer` | `2` | Guest RAM allocation in GiB. |
-| `diskGB` | `integer` | Snapshot size (`8`) | Disk size in GiB. Debian automatically expands its LVM root filesystem on boot when enlarged. |
+| `cpu` | `integer` | `2` | Virtual CPU core count (any supported core count cold-boots cleanly). |
+| `memoryGB` | `integer` | `2` | Guest RAM allocation in GiB (any supported size cold-boots cleanly). |
+| `diskGB` | `integer` | `20` | Disk size in GiB (sparse APFS image; Debian expands its LVM/`ext4` root volume in early `bootcmd` before `waitForSsh` returns). |
 | `sharedFolders` | `array` | `[]` | Array of `{ hostPath, guestPath, readOnly? }` VirtioFS mounts (`readOnly` defaults to `true`). |
-| `start` | `boolean` | `true` | Boot immediately headless in the background without opening a macOS window. |
-| `waitForSsh` | `boolean` | `true` | Wait until SSH is authenticated and return the guest IPv4 address. |
+| `deleteProtected` | `boolean` | `true` | Lock the created VM against accidental `delete` calls (`false` for disposable test VMs). |
+| `start` | `boolean` | `true` | Boot immediately in Virtual Machine Manager just like a manual start. |
+| `waitForSsh` | `boolean` | `true` | Wait until SSH is authenticated and first-boot `cloud-init` / root expansion has settled, then return the guest IPv4 address. |
 
 ---
 
 ## 3. `virtual_machine_control`
 
-Manages VM lifecycle state, renames machines, updates hardware/shares while stopped, or deletes clones.
+Manages VM lifecycle state, renames machines, locks/unlocks delete protection, toggles dynamic VirtIO memory ballooning live, updates hardware while stopped, or deletes clones.
 
 | Parameter | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `vm` | `string` | **Yes** | VM name, key, or `disk.img` path. |
-| `action` | `string` | **Yes** | One of: `"start"`, `"pause"`, `"resume"`, `"stop"`, `"delete"`, `"rename"`, `"configure"`. |
+| `action` | `string` | **Yes** | One of: `"start"`, `"pause"`, `"resume"`, `"stop"`, `"delete"`, `"rename"`, `"configure"`, `"protect"`, `"unprotect"`. |
 | `waitForSsh` | `boolean` | No | Wait for SSH readiness on `"start"` or `"resume"` (default: `true`). |
 | `name` | `string` | For `"rename"` | New display name (moves `machines/<name>/` and syncs plugins/memory). |
 | `cpu` | `integer` | For `"configure"` | New CPU core count (**requires stopped VM**). |
 | `memoryGB` | `integer` | For `"configure"` | New RAM in GiB (**requires stopped VM**). |
 | `diskGB` | `integer` | For `"configure"` | New disk size in GiB (**requires stopped VM**; grows only). |
-| `sharedFolders` | `array` | For `"configure"` | Replace VirtioFS mounts `{ hostPath, guestPath, readOnly? }` (**requires stopped VM**). |
+| `memoryBalloon` | `boolean` | For `"configure"` | Enable or disable dynamic `virtio_balloon` reclaim under macOS memory pressure (**live-toggleable while running, paused, or stopped**; default: `true`). |
+| `sharedFolders` | `array` | For `"configure"` | Replace VirtioFS mounts `{ hostPath, guestPath, readOnly? }` (live on running VMs with `vmmshares`). |
 
 ---
 

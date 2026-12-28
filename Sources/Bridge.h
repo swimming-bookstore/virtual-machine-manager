@@ -111,5 +111,6 @@ void vmm_apt_cancel(const VmmApt *apt);
 void vmm_apt_free(VmmApt *apt);
 
 bool vmm_console_open(const uint8_t *disk_ptr, size_t disk_len, int32_t *out_in_fd, int32_t *out_out_fd);
+bool vmm_host_memory_status(int32_t *out_available_pct, int32_t *out_pressure_level);
 
 #endif

@@ -52,19 +52,19 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_create",
-            "description": "Create an isolated Debian 13 Linux virtual machine using instant APFS copy-on-write cloning (from the verified Debian golden snapshot or forked via cloneFrom). Omit sharedFolders by default so code, builds, and tests stay sandboxed inside guest ext4 (/home/debian/<project>) isolated from the Mac host.",
+            "description": "Create an isolated Debian 13 Linux virtual machine using ~10ms APFS copy-on-write disk cloning from the shut-down golden Debian image (or forked via cloneFrom) and cold-boot it cleanly with any cpu, memoryGB, and diskGB (auto-expanding the LVM/ext4 root volume before waitForSsh returns; live RAM state belongs to per-VM pause/resume and virtual_machine_checkpoint). Omit sharedFolders by default so code, builds, and tests stay sandboxed inside guest ext4 (/home/debian/<project>) isolated from the Mac host.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Display name for the virtual machine (optional; auto-generated if omitted)." },
                     "cloneFrom": { "type": "string", "description": "Optional name or key of an existing stopped/paused VM to fork instead of the golden Debian snapshot." },
-                    "cpu": { "type": "integer", "description": "CPU core count (default: 2)." },
-                    "memoryGB": { "type": "integer", "description": "Memory in GiB (default: 2)." },
-                    "diskGB": { "type": "integer", "description": "Disk size in GiB (default: 20 for fresh Debian clones; sparse APFS image uses zero extra host storage until written)." },
+                    "cpu": { "type": "integer", "description": "CPU core count (default: 2; any supported core count cold-boots cleanly)." },
+                    "memoryGB": { "type": "integer", "description": "Memory in GiB (default: 2; any supported size cold-boots cleanly)." },
+                    "diskGB": { "type": "integer", "description": "Disk size in GiB (default: 20 for fresh Debian clones; sparse APFS image uses zero extra host storage until written and expands LVM/ext4 on boot before waitForSsh completes)." },
                     "sharedFolders": share_schema,
                     "deleteProtected": { "type": "boolean", "description": "Enable delete protection on the created VM so accidental 'delete' calls are blocked (default: true; pass false for disposable test VMs)." },
-                    "start": { "type": "boolean", "description": "Boot immediately in the background without opening a window (default: true)." },
-                    "waitForSsh": { "type": "boolean", "description": "When starting, wait until SSH is authenticated and return the guest IP (default: true)." }
+                    "start": { "type": "boolean", "description": "Boot immediately in Virtual Machine Manager just like a manual start (default: true)." },
+                    "waitForSsh": { "type": "boolean", "description": "When starting, wait until SSH is authenticated and first-boot cloud-init/root expansion has settled, then return the guest IP (default: true)." }
                 }
             }
         }),
@@ -84,6 +84,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "cpu": { "type": "integer", "description": "CPU cores when action is 'configure' (requires stopped VM)." },
                     "memoryGB": { "type": "integer", "description": "Memory in GiB when action is 'configure' (requires stopped VM)." },
                     "diskGB": { "type": "integer", "description": "Disk size in GiB when action is 'configure' (requires stopped VM)." },
+                    "memoryBalloon": { "type": "boolean", "description": "Enable or disable dynamic VirtIO memory ballooning when action is 'configure' (live-toggleable while running, paused, or stopped)." },
                     "waitForSsh": { "type": "boolean", "description": "When starting or resuming, wait until SSH is ready (default: true)." }
                 },
                 "required": ["vm", "action"]

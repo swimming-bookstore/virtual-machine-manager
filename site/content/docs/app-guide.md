@@ -13,7 +13,7 @@ Virtual Machine Manager is written in **100% native SwiftUI and AppKit** (zero E
 
 - **Collapsible Left Sidebar (`⌃⌘S`):** Fuzzy-search all VMs, view live `16:10` preview cards for `Running` and `Paused` VMs alongside compact `Stopped` rows, create a new VM (`+ New`), or open any VM in its own dedicated window (`⌘N`).
 - **Unified Right Inspector (`⌥⌘I`):** Switch between 7 modular plugins and built-in `Settings` from the top Jump-Bar (`⌥⌘1`–`⌥⌘8`), with a stationary per-VM enable/disable switch on every plugin pane.
-- **Background Headless Execution:** AI agents connected over MCP can boot, exec into, and automate VMs completely headless in the background (`start: true`) without stealing window focus on your Mac.
+- **MCP Agent Automation:** AI agents connected over MCP can boot, exec into, and automate VMs directly inside Virtual Machine Manager (`start: true`), launching and presenting the app just like a manual start so macOS keeps the hypervisor out of background memory pressure.
 
 ---
 
@@ -31,7 +31,7 @@ Virtual Machine Manager is written in **100% native SwiftUI and AppKit** (zero E
 | `⌥⌘5` | Switch Inspector to **Port Forwards** (`vmm-ports` persisted `127.0.0.1` SSH tunnels) |
 | `⌥⌘6` | Switch Inspector to **Shared Folders** (`vmm-share` zero-reboot live VirtioFS folder sharing) |
 | `⌥⌘7` | Switch Inspector to **Memory** (`vmm-memory` `SOUL.md` / `MEMORY.md` toggle & viewer) |
-| `⌥⌘8` | Switch Inspector to **Settings** (CPU, Memory, Storage) |
+| `⌥⌘8` | Switch Inspector to **Settings** (CPU, Memory, Storage, Memory Balloon, Delete Protection) |
 | `⌘,` | Open **Plugins** window (manage global & bundled plugins) |
 
 ---
@@ -69,10 +69,12 @@ Use VirtioFS shared folders for **source code, static media, and read-only refer
 Enable or disable the bundled **`vmm-memory`** plugin per virtual machine and inspect or edit the human-editable Markdown files (`MEMORY.md`, `SOUL.md`, `skills/*.md`, and read-only `daily/*.md` logs) that AI agents use to remember how that specific VM is configured.
 
 ### 8. Settings (`⌥⌘8`)
-Adjust virtual hardware while the VM is stopped:
+Configure virtual hardware (while stopped) and live runtime safety switches (editable at any time, even while running or paused):
 - **CPU:** Adjust virtual core allocation.
 - **Memory:** Scale guest RAM allocation (GB).
 - **Storage:** Resize the guest `disk.img` capacity (GB). On the next boot, Debian automatically grows the partition and online-resizes the root `ext4` filesystem.
+- **Memory Balloon:** Live-toggleable `virtio_balloon` memory reclaim (on by default). Pairs a macOS `.userInitiated` activity assertion (preventing App Nap background coalition swap-out) with hysteresis-guarded `kern.memorystatus_level` (`<= 20%` warning / `<= 10%` critical, accounting for reclaimable macOS file cache) and `DispatchSource` monitoring—reclaiming idle Linux page cache above an OOM-safe guest floor (`>= 1 GiB` on `>= 2 GiB` VMs, `>= 640 MiB` on `1 GiB` VMs) and restoring 100% guest RAM at `>= 25%` or immediately when toggled off.
+- **Delete Protection:** Live-toggleable lock (on by default) preventing accidental VM deletion from the sidebar, keyboard shortcuts, Settings, or MCP until turned off.
 
 ---
 

@@ -83,8 +83,26 @@ pub fn preseed_cfg(example: &str) -> Result<String> {
 /// `desktop` is never read. pkgsel/include installs openssh-server, spice-vdagent, and git.
 /// <https://www.debian.org/releases/trixie/example-preseed.txt>
 /// <https://www.debian.org/releases/stable/amd64/apbs05.en.html>
-pub fn debian_cfg() -> &'static str {
-    include_str!("../debian.cfg")
+pub fn debian_cfg() -> String {
+    let base = include_str!("../debian.cfg");
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut out = String::with_capacity(base.len() + 32);
+        for line in base.lines() {
+            if line.starts_with("d-i pkgsel/include string ") {
+                out.push_str(line);
+                out.push_str(" linux-image-arm64-16k\n");
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        base.to_string()
+    }
 }
 
 /// OpenSSH public key line. The matching private key stays on the host.
@@ -1112,6 +1130,11 @@ mod tests {
         assert!(answers
             .contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
         assert!(answers.contains("systemd-timesyncd"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(answers.contains("linux-image-arm64-16k"));
+            assert!(!answers.contains("base-installer/kernel/image"));
+        }
         assert!(answers.contains("cloud-init cloud-init/datasources multiselect NoCloud, None"));
         assert!(!answers.contains("apt-install"));
         assert!(!answers.contains("systemctl enable ssh"));

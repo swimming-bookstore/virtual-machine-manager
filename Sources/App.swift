@@ -23,7 +23,11 @@ struct VirtualMachinesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @StateObject private var quickStart = QuickStartModel()
-    @StateObject private var library = LibraryModel()
+    @StateObject private var library: LibraryModel = {
+        let model = LibraryModel()
+        model.refresh()
+        return model
+    }()
 
     /// The machine active in the key workspace window, for Machine menu commands.
     private var selectedGuest: (disk: String, session: GuestSession)? {

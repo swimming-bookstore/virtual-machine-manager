@@ -23,6 +23,7 @@ use crate::preseed::USER;
 use crate::ssh::{self, shell_quote};
 
 pub const GUEST_BORGMATIC_CONFIG: &str = "/etc/borgmatic/config.yaml";
+pub const CONFIG_CACHE_FILE: &str = ".backup-config.json";
 pub const SNAPSHOTS_CACHE_FILE: &str = "backup-snapshots.json";
 pub const TOOL_VERSIONS_FILE: &str = ".backup-tool-versions.json";
 pub const PYPI_CACHE_FILE: &str = ".pypi-latest.json";
@@ -399,7 +400,7 @@ pub fn tool_versions_for(disk: &Path) -> BackupToolVersions {
 
     if let (Some(ip), Some(key)) = (live_ip, ssh::private_key(disk)) {
         let target = ssh::target_user_host(&ip);
-        let mut cmd = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 3);
+        let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &key, ssh::ssh_port(), 3);
         cmd.args([
             "--",
             &target,
@@ -469,7 +470,7 @@ pub fn update_tool(vm_name: &str, disk: &Path, tool: &str) -> Result<BackupToolV
         .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
     let target = ssh::target_user_host(&ip);
 
-    let mut cmd = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 10);
+    let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &key, ssh::ssh_port(), 10);
     cmd.args(["--", &target, &format!("sh -c {}", shell_quote(&script))])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -524,7 +525,7 @@ fn probe_path_kinds_online(disk: &Path, paths: &[String]) -> Option<HashMap<Stri
         remote_cmd.push(' ');
         remote_cmd.push_str(&shell_quote(p));
     }
-    let mut cmd = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 3);
+    let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &key, ssh::ssh_port(), 3);
     cmd.args(["--", &target, &remote_cmd])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -631,7 +632,7 @@ pub fn read_guest_borgmatic_yaml(disk: &Path) -> Result<(bool, String, String)> 
             "if sudo -n test -f {0}; then sudo -n cat {0}; else exit 44; fi",
             shell_quote(GUEST_BORGMATIC_CONFIG)
         );
-        let mut cmd = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 5);
+        let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &key, ssh::ssh_port(), 5);
         cmd.args(["--", &target, &remote_cmd])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -659,6 +660,51 @@ pub fn read_guest_borgmatic_yaml(disk: &Path) -> Result<(bool, String, String)> 
     Ok((false, String::new(), "uninitialized".to_string()))
 }
 
+fn config_cache_path(disk: &Path) -> PathBuf {
+    vm_dir_for(disk).join(CONFIG_CACHE_FILE)
+}
+
+fn read_config_cache(disk: &Path) -> Option<BackupConfig> {
+    let text = fs::read_to_string(config_cache_path(disk)).ok()?;
+    serde_json::from_str::<BackupConfig>(&text).ok()
+}
+
+fn write_config_cache(disk: &Path, cfg: &BackupConfig) {
+    if !disk.is_file() {
+        return;
+    }
+    if let Ok(bytes) = serde_json::to_vec(cfg) {
+        let _ = crate::write_atomic(&config_cache_path(disk), &bytes);
+    }
+}
+
+/// Fast non-SSH backup summary reader for `Action::Status` and `describe_machine` (`virtual_machine_list`).
+/// Never spawns `ssh`, `arp`, or TCP `:22` probes; reads `.backup-config.json` beside `disk.img` and
+/// performs at most a one-time local `OfflineFs` check on uncached ext4 disks.
+pub fn load_config_cached(disk: &Path) -> BackupConfig {
+    if let Some(cached) = read_config_cache(disk) {
+        return cached;
+    }
+    if let Ok(fs) = crate::offline_fs::OfflineFs::open(disk) {
+        let cfg = match fs
+            .stat(GUEST_BORGMATIC_CONFIG)
+            .and_then(|meta| fs.read_all(&meta))
+        {
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes);
+                let mut parsed = parse_borgmatic_yaml(&text);
+                parsed.config_exists = true;
+                parsed.config_source = "vm-offline".to_string();
+                parsed
+            }
+            Err(_) => BackupConfig::default(),
+        };
+        write_config_cache(disk, &cfg);
+        return cfg;
+    }
+    BackupConfig::default()
+}
+
 /// Load the VM's borgmatic configuration directly from `/etc/borgmatic/config.yaml` inside the VM
 /// (online via SSH when running, or read-only from `disk.img` when stopped/paused).
 pub fn load_config(disk: &Path) -> BackupConfig {
@@ -667,9 +713,17 @@ pub fn load_config(disk: &Path) -> BackupConfig {
             let mut cfg = parse_borgmatic_yaml(&yaml);
             cfg.config_exists = true;
             cfg.config_source = source;
+            write_config_cache(disk, &cfg);
             cfg
         }
-        _ => BackupConfig::default(),
+        Ok((false, _, _)) => {
+            let cfg = BackupConfig::default();
+            if crate::offline_fs::OfflineFs::open(disk).is_ok() || live_ssh_ip(disk).is_some() {
+                write_config_cache(disk, &cfg);
+            }
+            cfg
+        }
+        Err(_) => BackupConfig::default(),
     }
 }
 
@@ -695,6 +749,7 @@ pub fn generate_guest_borgmatic_config(
     let mut cfg = parse_borgmatic_yaml(&yaml);
     cfg.config_exists = true;
     cfg.config_source = "vm-online".to_string();
+    write_config_cache(disk, &cfg);
     Ok((yaml, cfg))
 }
 
@@ -741,6 +796,7 @@ pub fn save_guest_borgmatic_yaml(
     let mut cfg = parse_borgmatic_yaml(&saved_yaml);
     cfg.config_exists = true;
     cfg.config_source = "vm-online".to_string();
+    write_config_cache(disk, &cfg);
     Ok((saved_yaml, cfg))
 }
 
@@ -893,6 +949,7 @@ pub fn update_guest_borgmatic_config(
     let mut cfg = parse_borgmatic_yaml(&yaml);
     cfg.config_exists = true;
     cfg.config_source = "vm-online".to_string();
+    write_config_cache(disk, &cfg);
     Ok(cfg)
 }
 
@@ -1133,7 +1190,7 @@ fn run_guest_borg_python(disk: &Path, ip: &str, script: &str, mut payload: Value
     }
     let stdin_bytes = serde_json::to_vec(&payload)?;
 
-    let mut cmd = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 10);
+    let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &key, ssh::ssh_port(), 10);
     cmd.args(["--", &target, &python_invocation(script)])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1578,7 +1635,7 @@ pub fn browse_guest_directory(
     let target = ssh::target_user_host(&ip);
     let script = build_guest_browse_script(&expanded, show_hidden);
 
-    let mut cmd = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 10);
+    let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &key, ssh::ssh_port(), 10);
     cmd.args(["--", &target, &python_invocation(&script)])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1959,5 +2016,37 @@ repositories:
         for bad in ["", "-a", "x::y", "a/b", "a\\b", "..", "a\nb"] {
             assert!(validate_archive_name(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn load_config_cached_uses_sidecar_cache_without_live_ssh_probes() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vmm-bkp-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vm_dir = dir.join("machines").join("cached-vm");
+        fs::create_dir_all(&vm_dir)?;
+        let disk = vm_dir.join("disk.img");
+        fs::write(&disk, crate::offline_fs::tests::build_synthetic_ext4())?;
+
+        // First cached read inspects OfflineFs once and writes `.backup-config.json`.
+        let initial = load_config_cached(&disk);
+        assert!(!initial.config_exists);
+        assert!(vm_dir.join(CONFIG_CACHE_FILE).is_file());
+
+        // Subsequent cached reads return the persisted sidecar config directly without opening SSH or disk.
+        let expected = BackupConfig {
+            app: Some("Anki".to_string()),
+            paths: vec!["/home/debian/.local/share/Anki2".to_string()],
+            config_exists: true,
+            config_source: "vm-online".to_string(),
+            ..Default::default()
+        };
+        write_config_cache(&disk, &expected);
+        let hit = load_config_cached(&disk);
+        assert_eq!(hit.app.as_deref(), Some("Anki"));
+        assert_eq!(hit.paths, vec!["/home/debian/.local/share/Anki2".to_string()]);
+        assert!(hit.config_exists);
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

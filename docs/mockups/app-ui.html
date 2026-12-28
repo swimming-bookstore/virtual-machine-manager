@@ -1236,6 +1236,7 @@ function renderMemoryPane() {
 function renderSettingsPane(vm) {
   const locked = vm.status !== "stopped";
   const prot = vm.deleteProtected !== false;
+  const balloon = vm.memoryBalloon !== false;
   return `
     <div class="flex-1 overflow-y-auto p-3.5 space-y-3.5">
       <div class="vmm-group">
@@ -1271,6 +1272,10 @@ function renderSettingsPane(vm) {
       </div>
 
       <div class="vmm-group">
+        <div class="vmm-row justify-between">
+          <span>Memory Balloon</span>
+          <div id="hwBalloonSw" class="mac-switch ${balloon ? "on" : "off"}" title="Reclaim unused guest memory when Mac memory is low"><span></span></div>
+        </div>
         <div class="vmm-row justify-between">
           <span>Delete Protection</span>
           <div id="hwDelProtSw" class="mac-switch ${prot ? "on" : "off"}" title="Prevent this virtual machine from being deleted"><span></span></div>
@@ -2244,6 +2249,12 @@ function bindWorkspaceEvents() {
   if (hdi) hdi.onblur = () => {
     const n = parseInt(hdi.value, 10);
     if (!Number.isNaN(n)) getVm().disk = Math.min(510, Math.max(8, n));
+    renderStage();
+  };
+  const hbs = document.getElementById("hwBalloonSw");
+  if (hbs) hbs.onclick = () => {
+    const v = getVm();
+    v.memoryBalloon = v.memoryBalloon === false;
     renderStage();
   };
   const hdp = document.getElementById("hwDelProtSw");

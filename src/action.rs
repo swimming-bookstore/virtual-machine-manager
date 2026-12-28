@@ -49,6 +49,10 @@ pub enum Action {
         disk: PathBuf,
         protected: Option<bool>,
     },
+    MemoryBalloon {
+        disk: PathBuf,
+        enabled: Option<bool>,
+    },
     Hardware {
         disk: PathBuf,
         cpu: Option<u32>,
@@ -68,6 +72,8 @@ pub enum Action {
         disk: PathBuf,
         ports: Option<Vec<ports::PortForwardRule>>,
         active_only: bool,
+        check_host: bool,
+        check_host_port: Option<u16>,
         tunnel_ip: Option<String>,
         host_port: Option<u16>,
         guest_port: Option<u16>,
@@ -278,6 +284,17 @@ pub fn exec_action(action: Action) -> (i32, String) {
             event.delete_protected = Some(snapshot::is_delete_protected(&disk));
             ok_json(event)
         }
+        Action::MemoryBalloon { disk, enabled } => {
+            if let Some(on) = enabled {
+                if let Err(err) = snapshot::set_memory_balloon_enabled(&disk, on) {
+                    return err_json(err);
+                }
+            }
+            let mut event = ev("memory-balloon", None, Some("done"));
+            event.disk = Some(disk.display().to_string());
+            event.memory_balloon = Some(snapshot::is_memory_balloon_enabled(&disk));
+            ok_json(event)
+        }
         Action::Hardware {
             disk,
             cpu,
@@ -345,10 +362,18 @@ pub fn exec_action(action: Action) -> (i32, String) {
             disk,
             ports: items,
             active_only,
+            check_host,
+            check_host_port,
             tunnel_ip,
             host_port,
             guest_port,
         } => {
+            if let Some(hp) = check_host_port {
+                return match ports::ensure_host_port_available(hp) {
+                    Ok(()) => ok_json(ev("ports", None, Some("done"))),
+                    Err(err) => err_json(err),
+                };
+            }
             if let (Some(ip), Some(hp), Some(gp)) = (tunnel_ip.as_deref(), host_port, guest_port) {
                 match ports::ssh_tunnel_argv(&disk, ip, hp, gp) {
                     Ok(argv) => {
@@ -366,7 +391,7 @@ pub fn exec_action(action: Action) -> (i32, String) {
                 } else {
                     ports::load(&disk)
                 }),
-                Some(rules) => ports::save(&disk, &rules),
+                Some(rules) => ports::save_with_options(&disk, &rules, check_host),
             };
             match result {
                 Ok(saved) => {
@@ -460,7 +485,11 @@ pub fn exec_action(action: Action) -> (i32, String) {
                     }
                 }
                 let hw = hardware::load(&disk);
-                let leased = if paused { None } else { ssh::leased_ip(&disk) };
+                let leased = if paused || prepare {
+                    None
+                } else {
+                    ssh::leased_ip(&disk)
+                };
                 event.disk = Some(disk.display().to_string());
                 event.key = snapshot::machine_key_for_disk(&disk);
                 event.mac = Some(ssh::mac_string(&disk));
@@ -479,13 +508,14 @@ pub fn exec_action(action: Action) -> (i32, String) {
                 event.installed = Some(disk::is_installed(&disk));
                 event.paused = Some(paused);
                 event.delete_protected = Some(snapshot::is_delete_protected(&disk));
+                event.memory_balloon = Some(snapshot::is_memory_balloon_enabled(&disk));
                 event.preview = pause::preview_path(&disk);
                 event.machine_id = Some(snapshot::has_machine_id(&disk));
                 let loaded_shares = share::load(&disk);
                 if !loaded_shares.is_empty() {
                     event.shares = Some(loaded_shares);
                 }
-                let bcfg = backup::load_config(&disk);
+                let bcfg = backup::load_config_cached(&disk);
                 event.backup_configured = Some(!bcfg.paths.is_empty());
                 event.backup_app = bcfg.app.clone();
                 event.backup_count = Some(backup::list_snapshots_for(&disk).len());
