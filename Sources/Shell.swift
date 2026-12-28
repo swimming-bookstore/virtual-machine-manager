@@ -185,15 +185,9 @@ final class TerminalBuffer {
 // MARK: - Persistent Per-Machine Shell Session (OpenSSH over VirtIO Vsock Port 22 + TCP Fallback)
 
 final class ShellSession: ObservableObject {
-    enum Transport: Equatable {
-        case ssh
-        case vsock
-    }
-
     @Published private(set) var connected = false
     @Published private(set) var connecting = false
     @Published private(set) var exitedRemotely = false
-    @Published private(set) var transport: Transport = .ssh
     @Published private(set) var ip: String?
     @Published private(set) var sshReady = false
     @Published private(set) var remoteTitle = ""
@@ -295,7 +289,6 @@ final class ShellSession: ObservableObject {
         epoch: Int,
         initialSize: (Int, Int)
     ) {
-        transport = GuestVsockRegistry.socketDevice(for: targetDisk) != nil ? .vsock : .ssh
         let cb = RustBridge.registerCallback { [weak self] in
             self?.drainEvents(epoch: epoch)
         }

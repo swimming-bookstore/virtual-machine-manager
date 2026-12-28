@@ -1612,11 +1612,6 @@ fn snapshot_clone_rename_delete_pause_hardware_disk_and_status() -> Result<()> {
         seed_before, seed_after,
         "--prepare must refresh cidata.img for rotated SSH key"
     );
-    let shared_after = fs::read_to_string(prod_dir.join("ssh-keys/authorized_keys"))?;
-    assert!(
-        shared_after.contains(new_pub.trim()),
-        "refreshed ssh-keys/authorized_keys must contain newly generated public key"
-    );
 
     // `ssh-command` repairs widened key permissions, honors VMM_SSH_PORT, rejects bad IPs, and writes 0700 launcher.
     fs::set_permissions(&regen_key, fs::Permissions::from_mode(0o644))?;

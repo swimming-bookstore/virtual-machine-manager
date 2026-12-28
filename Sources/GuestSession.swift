@@ -475,26 +475,6 @@ final class GuestSession: ObservableObject {
         return false
     }
 
-    /// Hot-reload the read-only `vmmssh` VirtioFS share after a live rename so guest `sshd`
-    /// continues reading `<vm_dir>/ssh-keys/authorized_keys` without rebooting.
-    @discardableResult
-    func reloadSshKeysShare() -> Bool {
-        guard let vm = machine, let url = diskURL else { return false }
-        let sshKeysURL = url.deletingLastPathComponent().appendingPathComponent("ssh-keys", isDirectory: true)
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: sshKeysURL.path, isDirectory: &isDir),
-              isDir.boolValue else {
-            return false
-        }
-        for dev in vm.directorySharingDevices {
-            if let virtio = dev as? VZVirtioFileSystemDevice, virtio.tag == "vmmssh" {
-                virtio.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: sshKeysURL, readOnly: true))
-                return true
-            }
-        }
-        return false
-    }
-
     private func installShareObservers() {
         let center = NotificationCenter.default
         let handleSync: (String?) -> Void = { [weak self] targetDisk in
@@ -888,7 +868,6 @@ final class GuestSession: ObservableObject {
                     GuestVsockRegistry.unregister(disk: previousPath, vm: vm)
                 }
                 GuestVsockRegistry.register(disk: next.path, vm: vm)
-                reloadSshKeysShare()
             }
         }
     }

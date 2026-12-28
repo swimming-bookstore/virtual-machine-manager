@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::net::IpAddr;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -20,9 +19,6 @@ use crate::preseed::AUTHORIZED;
 use crate::ssh;
 
 pub const FILE: &str = "authorized_keys";
-pub const SHARE_DIR: &str = "ssh-keys";
-pub const ATTACHED_MARKER: &str = ".attached";
-pub const GUEST_READY_MARKER: &str = ".guest-ready";
 pub const MAX_KEYS: usize = 64;
 
 const ALLOWED_KEY_TYPES: &[&str] = &[
@@ -71,57 +67,6 @@ pub struct AuthorizedKeysState {
 
 pub fn path(disk: &Path) -> PathBuf {
     disk.parent().unwrap_or_else(|| Path::new(".")).join(FILE)
-}
-
-/// Host directory shared read-only into the guest via VirtioFS (`vmmssh`).
-pub fn share_dir(disk: &Path) -> PathBuf {
-    disk.parent().unwrap_or_else(|| Path::new(".")).join(SHARE_DIR)
-}
-
-/// Effective `authorized_keys` file inside the read-only VirtioFS share (`<vm_dir>/ssh-keys/authorized_keys`).
-pub fn share_file(disk: &Path) -> PathBuf {
-    share_dir(disk).join(FILE)
-}
-
-/// True when the running/last-booted VM configuration attached the `vmmssh` VirtioFS share.
-pub fn is_share_attached(disk: &Path) -> bool {
-    share_dir(disk).join(ATTACHED_MARKER).is_file()
-}
-
-/// True when the guest OS has been confirmed to have `vmmssh` mounted and `AuthorizedKeysCommand` configured.
-pub fn is_guest_share_ready(disk: &Path) -> bool {
-    share_dir(disk).join(GUEST_READY_MARKER).is_file()
-}
-
-fn mark_guest_share_ready(disk: &Path) {
-    let dir = share_dir(disk);
-    if dir.is_dir() {
-        let _ = crate::write_atomic(&dir.join(GUEST_READY_MARKER), b"1\n");
-    }
-}
-
-/// Atomically write the deduplicated effective `authorized_keys` (built-in host key + custom keys)
-/// to `<vm_dir>/ssh-keys/authorized_keys` for live VirtioFS reads by guest `sshd`.
-pub fn sync_share_file(disk: &Path) -> Result<PathBuf> {
-    let support = ssh::support_dir_for_disk(disk)
-        .ok_or_else(|| anyhow!("guest disk has no support directory"))?;
-    if support.is_dir() {
-        let _ = ssh::ensure_for_support(&support);
-    }
-    let keys = effective_keys(&support, disk);
-    let body = if keys.is_empty() {
-        String::new()
-    } else {
-        format!("{}\n", keys.join("\n"))
-    };
-    let dir = share_dir(disk);
-    fs::create_dir_all(&dir)
-        .map_err(|err| anyhow!("cannot create {}: {err}", dir.display()))?;
-    let dest = share_file(disk);
-    crate::write_atomic(&dest, body.as_bytes())
-        .map_err(|err| anyhow!("cannot write {}: {err}", dest.display()))?;
-    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o644));
-    Ok(dest)
 }
 
 /// Load custom per-VM authorized keys stored beside `disk`.
@@ -366,28 +311,12 @@ pub fn save_and_patch(
         seed_updated = true;
     }
 
-    if !crate::pause::is_paused(disk) || share_dir(disk).is_dir() {
-        let _ = sync_share_file(disk);
-    }
-
     let mut live_patched = false;
     let mut live_error = None;
     if apply_live {
-        if is_share_attached(disk) && is_guest_share_ready(disk) {
-            match sync_share_file(disk) {
-                Ok(_) => live_patched = true,
-                Err(err) => live_error = Some(err.to_string()),
-            }
-        } else {
-            match patch_running_guest(disk, explicit_ip) {
-                Ok(()) => {
-                    if is_share_attached(disk) {
-                        mark_guest_share_ready(disk);
-                    }
-                    live_patched = true;
-                }
-                Err(err) => live_error = Some(err.to_string()),
-            }
+        match patch_running_guest(disk, explicit_ip) {
+            Ok(()) => live_patched = true,
+            Err(err) => live_error = Some(err.to_string()),
         }
     }
 
@@ -398,8 +327,8 @@ pub fn save_and_patch(
     Ok(st)
 }
 
-/// Atomically replace `/home/debian/.ssh/authorized_keys` (and mount `vmmssh` if attached)
-/// on a running VM via isolated key-authenticated SSH, always preserving the built-in host key first.
+/// Atomically replace `/home/debian/.ssh/authorized_keys` on a running VM via isolated
+/// key-authenticated SSH, always preserving the built-in host key first.
 pub fn patch_running_guest(disk: &Path, explicit_ip: Option<&str>) -> Result<()> {
     if crate::pause::is_paused(disk) {
         bail!("Virtual machine is paused. Resume it to update SSH keys.");
@@ -428,16 +357,10 @@ pub fn patch_running_guest(disk: &Path, explicit_ip: Option<&str>) -> Result<()>
     let target = ssh::target_user_host(&ip);
 
     let remote_cmd = concat!(
-        "sudo -n mkdir -p /mnt/vmm-ssh 2>/dev/null || true; ",
-        "(mountpoint -q /mnt/vmm-ssh || sudo -n mount -t virtiofs -o ro vmmssh /mnt/vmm-ssh 2>/dev/null || true); ",
-        "if [ -r /mnt/vmm-ssh/authorized_keys ] && grep -q 'AuthorizedKeysCommand' /etc/ssh/sshd_config.d/99-vmm.conf 2>/dev/null; then ",
-        "cat >/dev/null; ",
-        "else ",
         "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && ",
         "cat > ~/.ssh/authorized_keys.vmm.tmp && ",
         "chmod 600 ~/.ssh/authorized_keys.vmm.tmp && ",
-        "mv -f ~/.ssh/authorized_keys.vmm.tmp ~/.ssh/authorized_keys; ",
-        "fi"
+        "mv -f ~/.ssh/authorized_keys.vmm.tmp ~/.ssh/authorized_keys"
     );
 
     let mut cmd = ssh::isolated_ssh_command_for_disk(Some(disk), &private, ssh::ssh_port(), 8);
@@ -653,47 +576,5 @@ mod tests {
             format_ssh_patch_error(Some(255), ""),
             "SSH patch exited with status 255"
         );
-    }
-
-    #[test]
-    fn live_patch_uses_virtiofs_share_without_ssh_when_attached() -> Result<()> {
-        let root = temp_root("virtiofs");
-        let ssh_dir = root.join("ssh");
-        let vm_dir = root.join("machines").join("My Debian 02");
-        fs::create_dir_all(&ssh_dir)?;
-        fs::create_dir_all(&vm_dir)?;
-        fs::write(ssh_dir.join(AUTHORIZED), format!("{SAMPLE_KEY_1}\n"))?;
-        let disk = vm_dir.join("disk.img");
-        fs::write(&disk, b"fake-disk")?;
-
-        // Simulate Guest.swift having attached the `vmmssh` VirtioFS share and guest setup confirmed.
-        fs::create_dir_all(share_dir(&disk))?;
-        fs::write(share_dir(&disk).join(ATTACHED_MARKER), b"1\n")?;
-        fs::write(share_dir(&disk).join(GUEST_READY_MARKER), b"1\n")?;
-        assert!(is_share_attached(&disk));
-        assert!(is_guest_share_ready(&disk));
-
-        // Passing apply_live=true with no running VM/SSH still succeeds via VirtioFS file write
-        // and deduplicates keys while preserving the built-in host key first.
-        let st = save_and_patch(
-            &disk,
-            Some(&[SAMPLE_KEY_1.to_string(), SAMPLE_KEY_2.to_string(), SAMPLE_KEY_2.to_string()]),
-            true,
-            None,
-        )?;
-        assert!(st.live_patched);
-        assert!(st.live_error.is_none());
-        let shared = fs::read_to_string(share_file(&disk))?;
-        assert_eq!(shared, format!("{SAMPLE_KEY_1}\n{SAMPLE_KEY_2}\n"));
-
-        // Removing the custom key updates the shared file to only the built-in host key.
-        let st2 = save_and_patch(&disk, Some(&[]), true, None)?;
-        assert!(st2.live_patched);
-        assert!(st2.live_error.is_none());
-        let shared2 = fs::read_to_string(share_file(&disk))?;
-        assert_eq!(shared2, format!("{SAMPLE_KEY_1}\n"));
-
-        let _ = fs::remove_dir_all(&root);
-        Ok(())
     }
 }

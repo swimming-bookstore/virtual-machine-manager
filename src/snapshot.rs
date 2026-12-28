@@ -631,7 +631,6 @@ pub fn prepare_boot(disk: &Path) {
         return;
     };
     let _ = ssh::ensure_for_support(&support);
-    let _ = crate::authorized_keys::sync_share_file(disk);
     let keys = crate::authorized_keys::effective_keys(&support, disk);
     let _ = crate::offline_fs::ensure_authorized_keys(disk, &keys);
     let _ = crate::write_atomic(&dir.join("vsock"), b"1\n");
@@ -1177,19 +1176,15 @@ mod tests {
         let c2 = clone_machine(&dir, Some("two"))?;
         assert_ne!(ssh::mac_string(&c1.disk), ssh::mac_string(&c2.disk));
         let seed_before = fs::read(c1.dir.join(crate::seed::FILE))?;
-        let shared_before = fs::read_to_string(crate::authorized_keys::share_file(&c1.disk))?;
-        assert!(shared_before.contains("AAAAKEYONE"));
 
-        // Rotate authorized_keys: prepare_boot updates ssh-keys/authorized_keys & bumps cidata.img instance-id.
+        // Rotate authorized_keys: prepare_boot bumps cidata.img instance-id.
         fs::write(
             dir.join("ssh").join("authorized_keys"),
             b"ssh-ed25519 AAAAKEYTWO\n",
         )?;
         prepare_boot(&c1.disk);
         let seed_after = fs::read(c1.dir.join(crate::seed::FILE))?;
-        let shared_after = fs::read_to_string(crate::authorized_keys::share_file(&c1.disk))?;
         assert_ne!(seed_before, seed_after);
-        assert!(shared_after.contains("AAAAKEYTWO"));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

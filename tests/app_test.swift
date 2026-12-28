@@ -2437,7 +2437,7 @@ func testGuestAudioDeviceConfiguration() throws {
     let installerConfig = try Guest.configuration(disk: disk, extra: [iso, preseed], pointer: false, keyboard: false)
     try check(installerConfig.audioDevices.isEmpty, "installer VM does not attach an audio device")
     let installerTags = installerConfig.directorySharingDevices.compactMap { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag }
-    try checkEqual(installerTags, ["vmmssh"], "installer VM attaches the vmmssh key share so first-boot SSH verify can log in")
+    try checkEqual(installerTags, [], "installer VM does not attach VirtioFS devices")
 
     if ProcessInfo.processInfo.environment["VMM_VZ_TESTS"] == "1" {
         try guestConfig.validate()
@@ -2795,7 +2795,7 @@ func testControlServerAndVirtioFSShares() throws {
     let baseDisk = URL(fileURLWithPath: library.machines[0].disk)
     let vzConfig = try Guest.configuration(disk: baseDisk, extra: [], pointer: true)
     let shareTags = vzConfig.directorySharingDevices.compactMap { ($0 as? VZVirtioFileSystemDeviceConfiguration)?.tag }
-    try checkEqual(shareTags, ["vmmshares", "vmmssh"], "VirtioFS live multiplexer and ssh-keys devices attached")
+    try checkEqual(shareTags, ["vmmshares"], "VirtioFS live multiplexer device attached")
     let muxShare = (vzConfig.directorySharingDevices.first as? VZVirtioFileSystemDeviceConfiguration)?.share as? VZMultipleDirectoryShare
     try check(muxShare?.directories["vmmshare0"] != nil, "VZMultipleDirectoryShare exposes vmmshare0 directory")
     try checkEqual(vzConfig.serialPorts.count, 1, "VirtIO serial console (/dev/hvc0) attached on prepared boot")

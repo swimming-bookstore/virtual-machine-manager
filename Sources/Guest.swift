@@ -315,22 +315,6 @@ enum Guest {
                 }
             }
         }
-        // `vmmssh` is attached to the installer VM too: the guest's sshd reads keys only from this share,
-        // so the first boot after the installer reboots can already pass SSH verification.
-        let sshKeysURL = disk.deletingLastPathComponent().appendingPathComponent("ssh-keys", isDirectory: true)
-        let sshMarkerURL = sshKeysURL.appendingPathComponent(".attached")
-        var sshIsDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: sshKeysURL.path, isDirectory: &sshIsDir),
-           sshIsDir.boolValue,
-           (try? VZVirtioFileSystemDeviceConfiguration.validateTag("vmmssh")) != nil {
-            let dir = VZSharedDirectory(url: sshKeysURL, readOnly: true)
-            let fs = VZVirtioFileSystemDeviceConfiguration(tag: "vmmssh")
-            fs.share = VZSingleDirectoryShare(directory: dir)
-            shared.append(fs)
-            try? Data("1\n".utf8).write(to: sshMarkerURL, options: .atomic)
-        } else {
-            try? FileManager.default.removeItem(at: sshMarkerURL)
-        }
         if !shared.isEmpty {
             config.directorySharingDevices = shared
         }

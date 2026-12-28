@@ -59,8 +59,6 @@ bootcmd:
     - |
       mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/{USER} 2>/dev/null || true
       export PATH=/usr/sbin:/sbin:/usr/bin:/bin
-      for k in /etc/ssh/ssh_host_*_key; do [ -e \"$k\" ] && [ ! -s \"$k\" ] && rm -f \"$k\" \"$k.pub\"; done
-      ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1 || ssh-keygen -A >/dev/null 2>&1 || true
       PV=$(pvs --noheadings -o pv_name 2>/dev/null | awk 'NR==1{{print $1}}')
       LV=$(findmnt -no SOURCE / 2>/dev/null)
       if [ -n \"$PV\" ] && [ -n \"$LV\" ]; then
@@ -109,12 +107,8 @@ users:
 "
     );
     out.push_str("runcmd:\n");
-    out.push_str(
-        "  - [ sh, -c, \"sed -i '/# vmm-ssh$/d' /etc/fstab && (umount /mnt/vmm-ssh 2>/dev/null || true) && (systemctl disable --now vmm-vsock-shell.service >/dev/null 2>&1 || true) && rm -f /etc/systemd/system/vmm-vsock-shell.service /usr/local/bin/vmm-authorized-keys /usr/local/bin/vmm-vsock-shell /usr/libexec/vmm-authorized-keys /usr/libexec/vmm-vsock-shell\" ]\n",
-    );
-    out.push_str("  - [ systemctl, daemon-reload ]\n");
     out.push_str(&format!(
-        "  - [ sh, -c, \"mkdir -p /var/lib/systemd/linger && touch /var/lib/systemd/linger/{USER} && (loginctl enable-linger {USER} >/dev/null 2>&1 || true)\" ]\n"
+        "  - [ sh, -c, \"loginctl enable-linger {USER} >/dev/null 2>&1 || true\" ]\n"
     ));
     out.push_str("  - [ systemctl, reload-or-restart, ssh ]\n");
     out.push_str(
@@ -138,7 +132,6 @@ pub fn write(support: &Path, dir: &Path, instance_id: &str, name: &str) -> Resul
     let img = image(support, dir, instance_id, name)?;
     let dest = dir.join(FILE);
     crate::write_atomic(&dest, &img)?;
-    let _ = crate::authorized_keys::sync_share_file(&dir.join(DISK));
     Ok(dest)
 }
 
@@ -263,9 +256,6 @@ mod tests {
         assert!(bytes
             .windows(b"ssh_deletekeys: false".len())
             .any(|w| w == b"ssh_deletekeys: false"));
-        assert!(bytes
-            .windows(b"ssh-keygen -A".len())
-            .any(|w| w == b"ssh-keygen -A"));
         let rendered = user_data_with_shares("my-debian-01", None);
         let script_block = rendered
             .split("    - |\n")
