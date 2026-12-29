@@ -27,8 +27,8 @@ Whenever asked to prototype, write, build, test, or run a new application, servi
    - Note: `snapshots/debian` is a shut-down golden disk image (cloned in ~10ms via APFS CoW, then cold-booted with any `cpu`/`memoryGB`/`diskGB` while `cloud-init` expands LVM/`ext4` before `waitForSsh` returns; live `.vzvmsave` RAM state belongs to per-VM `pause`/`resume` and `virtual_machine_checkpoint`). If a cold boot is interrupted or still shows `sshReady: false`, call `virtual_machine_control(action: "start", vm: "<vm>", waitForSsh: true)` on that VM instead of deleting and recreating it.
 2. **Author & Edit Code Directly Inside Guest `ext4` (`/home/debian/<project>`):**
    - Scaffold multiple files in one SSH round-trip using `virtual_machine_files(action: "write_batch", vm: "<vm>", files: [{guestPath: "/home/debian/<project>/...", content: "..."}])`.
-   - Apply surgical edits in place using `virtual_machine_files(action: "edit", vm: "<vm>", guestPath: "...", target: "...", replacement: "...")` (or `edits: [{target, replacement}]`).
-   - Inspect files with `virtual_machine_files(action: "read" | "list")`.
+   - Apply surgical edits in place using `virtual_machine_files(action: "edit", vm: "<vm>", guestPath: "...", target: "...", replacement: "...")` (or line-bounded `startLine` + `endLine` + optional `anchor`, or `edits: [...]`).
+   - Inspect and search files with `virtual_machine_files(action: "read"` with optional `startLine`/`endLine`/`lineNumbers`, `action: "grep"`, or `action: "list")`.
    - **Never** write new project code to macOS `scratch/`, `/tmp`, or `~/...` folders and never mount read-write `sharedFolders` via VirtioFS as an editing shortcut unless the user explicitly asks to share a Mac folder.
 3. **Compile, Test & Run Inside Debian:**
    - Install toolchains (`cargo`, `rustc`, `nodejs`, `pytest`, etc.), compile, and run tests strictly inside the VM via `virtual_machine_exec`.
@@ -46,11 +46,11 @@ Whenever asked to prototype, write, build, test, or run a new application, servi
 - `virtual_machine_list`: Check `snapshotReady` and inspect VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `memoryBalloon`, `diskGB`, `deleteProtected`, `sharedFolders`, `backup`, and per-VM `memory` status).
 - `virtual_machine_create`: Clone a VM disk in ~10ms via APFS CoW from the shut-down golden Debian image (or fork via `cloneFrom`) and cold-boot cleanly in Virtual Machine Manager (`start: true`, `waitForSsh: true` waits for SSH + LVM/`ext4` expansion). Omit `sharedFolders` by default for sandbox isolation.
 - `virtual_machine_control`: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk while stopped; `memoryBalloon` live-toggleable while running, paused, or stopped), `protect` / `unprotect`, or `delete`.
-- `virtual_machine_files`: `write`, `write_batch`, `edit`, `read`, `list` directly on guest `ext4`, plus explicit `upload` / `download` between macOS and Debian.
+- `virtual_machine_files`: `read` (full or `startLine`/`endLine`/`lineNumbers`), `grep`, `write`, `write_batch`, `edit` (exact `target` or line-bounded `startLine`+`endLine`+`anchor`), `list` directly on guest `ext4`, plus explicit `upload` / `download` between macOS and Debian.
 - `virtual_machine_exec`: Run non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true`).
 - `virtual_machine_process`: Check `status`, tail `logs`, or `kill` a background process by `pid`.
 - `virtual_machine_port_forward`: Persisted (`ports.json`, auto-reconnects on boot/resume) or ephemeral (`persist: false`) `127.0.0.1:<hostPort> → <guestPort>` tunnels (`list`, `add`/`open`, `remove`/`close`, `toggle`, `enable_vm`, `disable_vm`).
-- `virtual_machine_gui`: Semantic AT-SPI2 desktop & browser control (`open_url` auto-unlocks XFCE desktop if at LightDM greeter, `snapshot`, `click_element`, `wait_for`, `focus`, `screenshot`).
+- `virtual_machine_gui`: Semantic AT-SPI2 desktop & browser control (`open_url` auto-unlocks XFCE desktop if at LightDM greeter, `snapshot`, `click_element`, `batch`, `wait_for`, `wait_ms`, `focus`, `screenshot`).
 - `virtual_machine_checkpoint`: Instant ~10ms APFS copy-on-write full-VM checkpoints (`create`, `restore`, `list`, `delete`).
 - `virtual_machine_share`: Live VirtioFS shared folder toggle (`list`, `add`, `remove`, `toggle`, `enable_vm`, `disable_vm`) when the user explicitly requests host folder sharing.
 - `virtual_machine_backup`: Encrypted **Borg + borgmatic** (`repokey`) backups inside guest `ext4` (`/var/backups/vmm/borg`).
