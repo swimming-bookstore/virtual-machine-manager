@@ -1303,6 +1303,7 @@ final class GuestSession: ObservableObject {
         if restoredFromFile {
             restoredNetRetryPolls = 4
             rebindNetworkAttachment(token)
+            screen.fallbackHostCursor = true
         } else {
             restoredNetRetryPolls = 0
         }
@@ -1506,6 +1507,10 @@ final class GuestSession: ObservableObject {
         let view = screen
         view.capture = false
         view.keyboard = false
+        view.fallbackHostCursor = false
+        if let pane = currentPane {
+            pane.prepareScreenForBind(self)
+        }
         if view.virtualMachine !== vm {
             clearResidualFrame(view)
             view.virtualMachine = vm
@@ -1805,6 +1810,22 @@ final class GuestPane: NSView {
         syncMachine()
     }
 
+    /// Mounts `session.screen` behind `still` with real non-zero bounds and a live `NSWindow`
+    /// before `virtualMachine` is bound or `restoreMachineStateFrom` runs, so `_VZFramebufferView`
+    /// initializes with valid window and display geometry during state restoration.
+    func prepareScreenForBind(_ session: GuestSession) {
+        guard window != nil, boundSession === session, session.activePane === self else { return }
+        let target = mountSessionScreen(session)
+        target.capture = false
+        target.keyboard = false
+        if bounds.width > 1, bounds.height > 1, target.frame != bounds {
+            target.frame = bounds
+        }
+        updateVisibility()
+        target.needsLayout = true
+        target.layoutSubtreeIfNeeded()
+    }
+
     private func updateVisibility() {
         let hasPreview = still.image != nil
         still.isHidden = !hasPreview
@@ -1812,7 +1833,10 @@ final class GuestPane: NSView {
         still.layer?.zPosition = 10
 
         let isOwner = boundSession?.activePane === self
-        let showLive = !hasPreview && isOwner && boundSession?.machine != nil && window != nil
+        let hasLiveVM = boundSession?.machine != nil
+        // Keep the live VZVirtualMachineView unhidden behind the opaque pause still while a VM is
+        // actively restoring so `_VZFramebufferView` receives display & cursor updates on restore.
+        let showLive = isOwner && hasLiveVM && window != nil
         let activeScreen = screen
         activeScreen.isHidden = !showLive
         activeScreen.alphaValue = showLive ? 1 : 0
@@ -2004,6 +2028,16 @@ final class InstallScreen: VZVirtualMachineView {
         }
     }
 
+    /// Keeps the macOS host arrow cursor visible after `restoreMachineStateFrom`, working around a
+    /// macOS Virtualization.framework bug where `VZVirtioGraphicsDevice` drops its hardware cursor
+    /// plane across state restoration while `VZVirtualMachineView` still hides the host cursor.
+    var fallbackHostCursor = false {
+        didSet {
+            guard fallbackHostCursor != oldValue else { return }
+            applyCapture()
+        }
+    }
+
     func snapshot() -> NSImage? {
         cachedPixels()
     }
@@ -2067,14 +2101,17 @@ final class InstallScreen: VZVirtualMachineView {
         super.layout()
         if capture {
             updateTrackingAreas()
-            window?.invalidateCursorRects(for: self)
+            invalidateAllCursorRects()
         } else {
             disarm()
         }
     }
 
     override func mouseEntered(with event: NSEvent) {
-        if capture { super.mouseEntered(with: event) }
+        if capture {
+            super.mouseEntered(with: event)
+            if fallbackHostCursor { restoreVisibleHostCursor() }
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -2082,7 +2119,18 @@ final class InstallScreen: VZVirtualMachineView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        if capture, eventInGuest(event) { super.mouseMoved(with: event) }
+        if capture, eventInGuest(event) {
+            super.mouseMoved(with: event)
+            if fallbackHostCursor { restoreVisibleHostCursor() }
+        }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if capture && !fallbackHostCursor {
+            super.cursorUpdate(with: event)
+        } else {
+            restoreVisibleHostCursor()
+        }
     }
 
     override func addTrackingArea(_ trackingArea: NSTrackingArea) {
@@ -2094,16 +2142,19 @@ final class InstallScreen: VZVirtualMachineView {
     }
 
     override func resetCursorRects() {
-        if capture {
+        if capture && !fallbackHostCursor {
             super.resetCursorRects()
         } else {
             discardCursorRects()
+            for subview in subviews {
+                subview.discardCursorRects()
+            }
             addCursorRect(bounds, cursor: .arrow)
         }
     }
 
     override func addCursorRect(_ rect: NSRect, cursor: NSCursor) {
-        super.addCursorRect(rect, cursor: capture ? cursor : .arrow)
+        super.addCursorRect(rect, cursor: (capture && !fallbackHostCursor) ? cursor : .arrow)
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -2124,12 +2175,32 @@ final class InstallScreen: VZVirtualMachineView {
 
     override func mouseDown(with event: NSEvent) {
         if capture || keyboard { window?.makeFirstResponder(self) }
-        if capture { super.mouseDown(with: event) }
+        if capture {
+            super.mouseDown(with: event)
+            if fallbackHostCursor { restoreVisibleHostCursor() }
+        }
     }
 
-    override func mouseUp(with event: NSEvent) { if capture { super.mouseUp(with: event) } }
-    override func mouseDragged(with event: NSEvent) { if capture { super.mouseDragged(with: event) } }
-    override func rightMouseDown(with event: NSEvent) { if capture { super.rightMouseDown(with: event) } }
+    override func mouseUp(with event: NSEvent) {
+        if capture {
+            super.mouseUp(with: event)
+            if fallbackHostCursor { restoreVisibleHostCursor() }
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if capture {
+            super.mouseDragged(with: event)
+            if fallbackHostCursor { restoreVisibleHostCursor() }
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if capture {
+            super.rightMouseDown(with: event)
+            if fallbackHostCursor { restoreVisibleHostCursor() }
+        }
+    }
 
     override func scrollWheel(with event: NSEvent) {
         guard capture, eventInGuest(event) else {
@@ -2153,13 +2224,32 @@ final class InstallScreen: VZVirtualMachineView {
             if !(window?.firstResponder is TerminalCanvasView) && !(window?.firstResponder is NSTextView) {
                 window?.makeFirstResponder(self)
             }
+            if fallbackHostCursor {
+                for subview in subviews {
+                    subview.discardCursorRects()
+                }
+                restoreVisibleHostCursor()
+            }
         } else {
             disarm()
             if window?.firstResponder === self { window?.makeFirstResponder(nil) }
             NSCursor.unhide()
             _ = CGAssociateMouseAndMouseCursorPosition(1)
         }
-        window?.invalidateCursorRects(for: self)
+        invalidateAllCursorRects()
+    }
+
+    private func restoreVisibleHostCursor() {
+        NSCursor.unhide()
+        NSCursor.arrow.set()
+    }
+
+    private func invalidateAllCursorRects() {
+        guard let window else { return }
+        window.invalidateCursorRects(for: self)
+        for subview in subviews {
+            window.invalidateCursorRects(for: subview)
+        }
     }
 
     private var guestRect: NSRect {

@@ -3079,6 +3079,11 @@ func testGuestPaneUnpauseRearmsCaptureAndVisibility() throws {
     try check(pane.screen.capture && pane.screen.keyboard, "unpaused pane arms capture")
     try check(win.acceptsMouseMovedEvents, "unpaused pane enables window mouseMoved events")
     try check(win.firstResponder === pane.screen, "unpaused pane makes screen first responder")
+
+    // Restored-from-file fallback cursor mode keeps capture armed while forcing the host arrow cursor.
+    pane.screen.fallbackHostCursor = true
+    pane.screen.resetCursorRects()
+    try check(pane.screen.capture && pane.screen.fallbackHostCursor, "fallbackHostCursor keeps capture armed after restore")
 }
 
 func testCloseLastTabReopensAsNewTabAndGuestPaneHandoff() throws {
