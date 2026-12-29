@@ -1415,6 +1415,9 @@ pub unsafe extern "C" fn vmm_console_open(
 /// Read macOS XNU available-memory percentage (`kern.memorystatus_level`, `0..=100`, accounting for
 /// reclaimable file-backed cache, with a Mach `host_statistics64` fallback) and raw kernel VM
 /// pressure tier (`kern.memorystatus_vm_pressure_level`: `1` normal, `2` warning, `4` critical).
+///
+/// # Safety
+/// `out_available_pct` and `out_pressure_level` must each be non-null and valid for writing one `i32`.
 #[no_mangle]
 pub unsafe extern "C" fn vmm_host_memory_status(
     out_available_pct: *mut i32,

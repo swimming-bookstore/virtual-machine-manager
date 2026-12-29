@@ -931,10 +931,16 @@ impl OfflineFs {
             11
         };
         let inode_size = if rev_level >= 1 {
-            le_u16(&sb_buf, 0x58).max(128)
+            le_u16(&sb_buf, 0x58)
         } else {
             128
         };
+        if inode_size < 128
+            || !inode_size.is_power_of_two()
+            || u64::from(inode_size) > block_size
+        {
+            bail!("invalid ext4 inode size {inode_size}");
+        }
         let incompat_flags = le_u32(&sb_buf, 0x60);
         let ro_compat_flags = le_u32(&sb_buf, 0x64);
         let is_64bit = (incompat_flags & EXT4_INCOMPAT_64BIT) != 0;
@@ -984,32 +990,7 @@ impl OfflineFs {
     }
 
     pub fn read_inode(&self, ino: u32) -> Result<InodeMeta> {
-        if ino == 0 || ino > self.sb.inodes_count {
-            bail!("invalid inode number {ino}");
-        }
-        let group = u64::from((ino - 1) / self.sb.inodes_per_group);
-        let index = u64::from((ino - 1) % self.sb.inodes_per_group);
-
-        let gdt_offset = if self.sb.block_size == 1024 {
-            2048
-        } else {
-            self.sb.block_size
-        };
-        let desc_off = gdt_offset + group * u64::from(self.sb.desc_size);
-        let mut desc = vec![0u8; usize::from(self.sb.desc_size)];
-        self.vol.read_exact_at(desc_off, &mut desc)?;
-
-        let mut inode_table_blk = u64::from(le_u32(&desc, 8));
-        if self.sb.desc_size >= 64 && (self.sb.incompat_flags & EXT4_INCOMPAT_64BIT) != 0 {
-            inode_table_blk |= u64::from(le_u32(&desc, 40)) << 32;
-        }
-
-        let inode_off = inode_table_blk
-            .checked_mul(self.sb.block_size)
-            .and_then(|b| b.checked_add(index * u64::from(self.sb.inode_size)))
-            .ok_or_else(|| anyhow!("inode offset overflow for inode {ino}"))?;
-        let mut raw = vec![0u8; usize::from(self.sb.inode_size)];
-        self.vol.read_exact_at(inode_off, &mut raw)?;
+        let raw = self.read_raw_inode(ino)?;
 
         let raw_mode = le_u16(&raw, 0x00);
         let kind = match raw_mode & S_IFMT {
@@ -1745,7 +1726,7 @@ impl OfflineFs {
             let gen = le_u32(raw, 0x64);
             let seed = self.inode_seed(ino, gen);
             put_u16(raw, 0x7C, 0);
-            let has_hi = raw.len() > 128 && usize::from(le_u16(raw, 0x80)) >= 4;
+            let has_hi = raw.len() >= 0x84 && usize::from(le_u16(raw, 0x80)) >= 4;
             if has_hi {
                 put_u16(raw, 0x82, 0);
             }
@@ -2002,7 +1983,7 @@ impl OfflineFs {
         let bs = self.sb.block_size as usize;
         let bpg = self.sb.blocks_per_group as usize;
         let csum_bytes = bpg / 8;
-        if csum_bytes > bs {
+        if bpg.div_ceil(8) > bs {
             bail!("ext4 block bitmap exceeds block size");
         }
 

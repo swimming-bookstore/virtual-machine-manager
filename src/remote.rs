@@ -914,6 +914,65 @@ fn parse_edit_items(args: &serde_json::Value) -> Result<Vec<serde_json::Value>> 
     }
 }
 
+const WRITE_BATCH_PY: &str = r#"
+import json, os, sys
+req = json.load(sys.stdin)
+written = []
+total = 0
+for item in req["files"]:
+    p = item["guestPath"]
+    d = os.path.dirname(p)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    data = item["content"].encode("utf-8")
+    tmp = f"{p}.vmm.{os.getpid()}"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, p)
+    written.append(p)
+    total += len(data)
+print(json.dumps({"filesWritten": len(written), "totalBytesWritten": total, "paths": written}))
+"#;
+
+const LIST_PY: &str = r#"
+import json, os, sys
+p = json.load(sys.stdin)["guestPath"]
+if not os.path.exists(p):
+    sys.stderr.write(f"path does not exist: {p}\n")
+    sys.exit(2)
+if not os.path.isdir(p):
+    st = os.lstat(p)
+    print(json.dumps({"guestPath": p, "entries": [{"name": os.path.basename(p), "type": "file", "size": st.st_size}]}))
+    sys.exit(0)
+entries = []
+for entry in sorted(os.scandir(p), key=lambda e: e.name):
+    st = entry.stat(follow_symlinks=False)
+    kind = "symlink" if entry.is_symlink() else ("dir" if entry.is_dir(follow_symlinks=False) else "file")
+    entries.append({"name": entry.name, "type": kind, "size": st.st_size})
+print(json.dumps({"guestPath": p, "entries": entries}))
+"#;
+
+fn run_guest_python_json(
+    disk: &Path,
+    action: &str,
+    script: &str,
+    payload: &serde_json::Value,
+    timeout: Duration,
+    err_prefix: &str,
+) -> Result<serde_json::Value> {
+    let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
+    let key = ssh::private_key(disk)
+        .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
+    let stdin = serde_json::to_vec(payload)?;
+    let cmd = format!("python3 -c {}", shell_quote(script));
+    let out = run_ssh_raw(disk, &key, &ip, &cmd, Some(&stdin), timeout)?;
+    if out.exit_code != 0 {
+        bail!("{err_prefix}: {}", out.stderr.trim());
+    }
+    serde_json::from_str(out.stdout.trim())
+        .map_err(|e| anyhow!("invalid {action} response from guest: {e}"))
+}
+
 /// Extended file operation dispatcher supporting in-VM development actions (`edit`, `write_batch`,
 /// `list`, `grep`, plus line-ranged `read`) in addition to `read`, `write`, `upload`, and `download`,
 /// so AI coding agents can read, search, write, and refactor entire projects directly on guest `ext4`
@@ -943,37 +1002,32 @@ pub fn file_operation_ext(
             if gp.is_empty() {
                 bail!("guestPath is required for 'read'");
             }
-            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
-            let key = ssh::private_key(disk)
-                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
-            let payload = serde_json::to_vec(&serde_json::json!({
+            let payload = serde_json::json!({
                 "guestPath": gp,
                 "startLine": start_line,
                 "endLine": end_line,
                 "lineNumbers": line_numbers,
-            }))?;
-            let cmd = format!("python3 -c {}", shell_quote(READ_RANGE_PY));
-            let out = run_ssh_raw(disk, &key, &ip, &cmd, Some(&payload), Duration::from_secs(30))?;
-            if out.exit_code != 0 {
-                bail!("cannot read {}: {}", gp, out.stderr.trim());
-            }
-            serde_json::from_str(out.stdout.trim())
-                .map_err(|e| anyhow!("invalid read response from guest: {e}"))
+            });
+            run_guest_python_json(
+                disk,
+                "read",
+                READ_RANGE_PY,
+                &payload,
+                Duration::from_secs(30),
+                &format!("cannot read {gp}"),
+            )
         }
         "grep" => {
-            let payload_val = parse_grep_args(guest_path, args)?;
-            let gp = payload_val["guestPath"].as_str().unwrap_or("/home/debian");
-            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
-            let key = ssh::private_key(disk)
-                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
-            let payload = serde_json::to_vec(&payload_val)?;
-            let cmd = format!("python3 -c {}", shell_quote(GREP_PY));
-            let out = run_ssh_raw(disk, &key, &ip, &cmd, Some(&payload), Duration::from_secs(45))?;
-            if out.exit_code != 0 {
-                bail!("grep failed on {}: {}", gp, out.stderr.trim());
-            }
-            serde_json::from_str(out.stdout.trim())
-                .map_err(|e| anyhow!("invalid grep response from guest: {e}"))
+            let payload = parse_grep_args(guest_path, args)?;
+            let gp = payload["guestPath"].as_str().unwrap_or("/home/debian");
+            run_guest_python_json(
+                disk,
+                "grep",
+                GREP_PY,
+                &payload,
+                Duration::from_secs(45),
+                &format!("grep failed on {gp}"),
+            )
         }
         "write" | "upload" | "download" => {
             file_operation(disk, action, guest_path, host_path, content)
@@ -983,22 +1037,16 @@ pub fn file_operation_ext(
             if gp.is_empty() {
                 bail!("guestPath is required for 'edit'");
             }
-            let pairs = parse_edit_items(args)?;
-
-            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
-            let key = ssh::private_key(disk)
-                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
-            let payload = serde_json::to_vec(&serde_json::json!({
-                "guestPath": gp,
-                "edits": pairs,
-            }))?;
-            let cmd = format!("python3 -c {}", shell_quote(EDIT_PY));
-            let out = run_ssh_raw(disk, &key, &ip, &cmd, Some(&payload), Duration::from_secs(30))?;
-            if out.exit_code != 0 {
-                bail!("cannot edit {}: {}", gp, out.stderr.trim());
-            }
-            serde_json::from_str(out.stdout.trim())
-                .map_err(|e| anyhow!("invalid edit response from guest: {e}"))
+            let edits = parse_edit_items(args)?;
+            let payload = serde_json::json!({ "guestPath": gp, "edits": edits });
+            run_guest_python_json(
+                disk,
+                "edit",
+                EDIT_PY,
+                &payload,
+                Duration::from_secs(30),
+                &format!("cannot edit {gp}"),
+            )
         }
         "write_batch" => {
             let arr = args
@@ -1026,37 +1074,15 @@ pub fn file_operation_ext(
                     .ok_or_else(|| anyhow!("each item in 'files' requires a UTF-8 'content' string"))?;
                 normalized.push(serde_json::json!({ "guestPath": p, "content": c }));
             }
-
-            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
-            let key = ssh::private_key(disk)
-                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
-            let payload = serde_json::to_vec(&serde_json::json!({ "files": normalized }))?;
-            let py = r#"
-import json, os, sys
-req = json.load(sys.stdin)
-written = []
-total = 0
-for item in req["files"]:
-    p = item["guestPath"]
-    d = os.path.dirname(p)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    data = item["content"].encode("utf-8")
-    tmp = f"{p}.vmm.{os.getpid()}"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, p)
-    written.append(p)
-    total += len(data)
-print(json.dumps({"filesWritten": len(written), "totalBytesWritten": total, "paths": written}))
-"#;
-            let cmd = format!("python3 -c {}", shell_quote(py));
-            let out = run_ssh_raw(disk, &key, &ip, &cmd, Some(&payload), Duration::from_secs(60))?;
-            if out.exit_code != 0 {
-                bail!("write_batch failed: {}", out.stderr.trim());
-            }
-            serde_json::from_str(out.stdout.trim())
-                .map_err(|e| anyhow!("invalid write_batch response from guest: {e}"))
+            let payload = serde_json::json!({ "files": normalized });
+            run_guest_python_json(
+                disk,
+                "write_batch",
+                WRITE_BATCH_PY,
+                &payload,
+                Duration::from_secs(60),
+                "write_batch failed",
+            )
         }
         "list" => {
             let gp = if guest_path.trim().is_empty() {
@@ -1064,33 +1090,15 @@ print(json.dumps({"filesWritten": len(written), "totalBytesWritten": total, "pat
             } else {
                 guest_path.trim()
             };
-            let ip = wait_for_ssh(disk, Duration::from_secs(30))?;
-            let key = ssh::private_key(disk)
-                .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
-            let py = r#"
-import json, os, sys
-p = sys.argv[1]
-if not os.path.exists(p):
-    sys.stderr.write(f"path does not exist: {p}\n")
-    sys.exit(2)
-if not os.path.isdir(p):
-    st = os.lstat(p)
-    print(json.dumps({"guestPath": p, "entries": [{"name": os.path.basename(p), "type": "file", "size": st.st_size}]}))
-    sys.exit(0)
-entries = []
-for entry in sorted(os.scandir(p), key=lambda e: e.name):
-    st = entry.stat(follow_symlinks=False)
-    kind = "symlink" if entry.is_symlink() else ("dir" if entry.is_dir(follow_symlinks=False) else "file")
-    entries.append({"name": entry.name, "type": kind, "size": st.st_size})
-print(json.dumps({"guestPath": p, "entries": entries}))
-"#;
-            let cmd = format!("python3 -c {} {}", shell_quote(py), shell_quote(gp));
-            let out = run_ssh_raw(disk, &key, &ip, &cmd, None, Duration::from_secs(20))?;
-            if out.exit_code != 0 {
-                bail!("cannot list {}: {}", gp, out.stderr.trim());
-            }
-            serde_json::from_str(out.stdout.trim())
-                .map_err(|e| anyhow!("invalid list response from guest: {e}"))
+            let payload = serde_json::json!({ "guestPath": gp });
+            run_guest_python_json(
+                disk,
+                "list",
+                LIST_PY,
+                &payload,
+                Duration::from_secs(20),
+                &format!("cannot list {gp}"),
+            )
         }
         other => bail!(
             "unsupported file action '{other}' (use 'read', 'grep', 'write', 'write_batch', 'edit', 'list', 'upload', or 'download')"

@@ -472,27 +472,28 @@ fn normalize_batch_step(step: &Value, index: usize) -> Result<(String, Value)> {
         return Ok((act, step.clone()));
     }
     if obj.len() == 1 {
-        let (k, v) = obj.iter().next().unwrap();
-        let act = match k.trim().to_ascii_lowercase().as_str() {
-            "waitms" => "wait_ms".to_string(),
-            other => other.to_string(),
-        };
-        if act == "batch" {
-            bail!("batch step {index} cannot nest 'batch'");
-        }
-        let step_args = match v {
-            Value::Object(_) => v.clone(),
-            Value::Number(_) if matches!(act.as_str(), "wait_ms" | "wait" | "sleep") => {
-                json!({ "ms": v })
+        if let Some((k, v)) = obj.iter().next() {
+            let act = match k.trim().to_ascii_lowercase().as_str() {
+                "waitms" => "wait_ms".to_string(),
+                other => other.to_string(),
+            };
+            if act == "batch" {
+                bail!("batch step {index} cannot nest 'batch'");
             }
-            Value::String(s) if act == "click_element" => json!({ "name": s }),
-            Value::String(s) if act == "type" => json!({ "text": s }),
-            Value::String(s) if act == "key" => json!({ "key": s }),
-            Value::String(s) if act == "open_url" => json!({ "url": s }),
-            Value::Bool(true) | Value::Null => json!({}),
-            _ => bail!("batch step {index} has invalid shorthand value for '{k}'"),
-        };
-        return Ok((act, step_args));
+            let step_args = match v {
+                Value::Object(_) => v.clone(),
+                Value::Number(_) if matches!(act.as_str(), "wait_ms" | "wait" | "sleep") => {
+                    json!({ "ms": v })
+                }
+                Value::String(s) if act == "click_element" => json!({ "name": s }),
+                Value::String(s) if act == "type" => json!({ "text": s }),
+                Value::String(s) if act == "key" => json!({ "key": s }),
+                Value::String(s) if act == "open_url" => json!({ "url": s }),
+                Value::Bool(true) | Value::Null => json!({}),
+                _ => bail!("batch step {index} has invalid shorthand value for '{k}'"),
+            };
+            return Ok((act, step_args));
+        }
     }
     bail!("batch step {index} requires an 'action' string")
 }

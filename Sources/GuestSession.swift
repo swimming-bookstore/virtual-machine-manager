@@ -7,31 +7,6 @@ import IOSurface
 import Virtualization
 import Darwin
 
-private final class CappedStderrBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data = Data()
-    private let limit: Int
-
-    init(limit: Int = 2048) {
-        self.limit = limit
-    }
-
-    func append(_ chunk: Data) {
-        lock.lock()
-        let remaining = limit - data.count
-        if remaining > 0 {
-            data.append(chunk.prefix(remaining))
-        }
-        lock.unlock()
-    }
-
-    var string: String {
-        lock.lock()
-        defer { lock.unlock() }
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-}
-
 private func failureText(_ error: Error?) -> String? {
     error?.localizedDescription
 }
@@ -398,6 +373,7 @@ final class GuestSession: ObservableObject {
         let guestPort: Int
         let ip: String
         let process: Process
+        let stderrSource: DispatchSourceRead?
     }
     private var portTunnels: [Int: ActivePortTunnel] = [:]
     private var liveCheckpointInFlight = false
@@ -602,6 +578,7 @@ final class GuestSession: ObservableObject {
                 && active.ip == tunnelIdentity
                 && wantedByHost[hostPort]?.guestPort == active.guestPort
             if !keep {
+                active.stderrSource?.cancel()
                 Self.terminatePortTunnelProcess(active.process)
                 portTunnels.removeValue(forKey: hostPort)
             }
@@ -631,45 +608,66 @@ final class GuestSession: ObservableObject {
             proc.standardInput = FileHandle.nullDevice
             proc.standardOutput = FileHandle.nullDevice
             let errPipe = Pipe()
-            let errHandle = errPipe.fileHandleForReading
-            let errBuf = CappedStderrBuffer()
-            errHandle.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                if chunk.isEmpty {
-                    handle.readabilityHandler = nil
-                } else {
-                    errBuf.append(chunk)
-                }
-            }
             proc.standardError = errPipe
+            guard (try? proc.run()) != nil else { continue }
+            try? errPipe.fileHandleForWriting.close()
+            let readFD = Darwin.dup(errPipe.fileHandleForReading.fileDescriptor)
+            try? errPipe.fileHandleForReading.close()
+
             let hostPort = item.hostPort
-            proc.terminationHandler = { [weak self] finished in
-                errHandle.readabilityHandler = nil
-                let tail = errHandle.readDataToEndOfFile()
-                if !tail.isEmpty {
-                    errBuf.append(tail)
-                }
-                guard Self.isLocalForwardBindFailure(errBuf.string) else { return }
-                DispatchQueue.main.async {
-                    guard let self,
-                          let currentURL = self.diskURL,
-                          currentURL == url,
-                          self.portTunnels[hostPort]?.process === finished else {
-                        return
+            var stderrSource: DispatchSourceRead?
+            if readFD >= 0 {
+                let fl = Darwin.fcntl(readFD, F_GETFL, 0)
+                if fl >= 0 { _ = Darwin.fcntl(readFD, F_SETFL, fl | O_NONBLOCK) }
+                _ = Darwin.fcntl(readFD, F_SETFD, FD_CLOEXEC)
+                let src = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: .main)
+                var captured = Data()
+                var done = false
+                src.setEventHandler { [weak self] in
+                    guard !done else { return }
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    while true {
+                        let n = Darwin.read(readFD, &buf, buf.count)
+                        if n > 0 {
+                            let room = 2048 - captured.count
+                            if room > 0 {
+                                captured.append(buf, count: min(n, room))
+                            }
+                        } else if n == 0 {
+                            done = true
+                            src.cancel()
+                            let stderrText = String(data: captured, encoding: .utf8) ?? ""
+                            guard Self.isLocalForwardBindFailure(stderrText),
+                                  let self,
+                                  let currentURL = self.diskURL,
+                                  currentURL == url,
+                                  self.portTunnels[hostPort]?.process === proc else {
+                                return
+                            }
+                            self.portTunnels.removeValue(forKey: hostPort)
+                            self.disableConflictingPortForwards([hostPort], for: currentURL)
+                            return
+                        } else {
+                            if errno == EINTR { continue }
+                            if errno == EAGAIN || errno == EWOULDBLOCK { break }
+                            done = true
+                            src.cancel()
+                            return
+                        }
                     }
-                    self.portTunnels.removeValue(forKey: hostPort)
-                    self.disableConflictingPortForwards([hostPort], for: currentURL)
                 }
+                src.setCancelHandler {
+                    _ = Darwin.close(readFD)
+                }
+                stderrSource = src
             }
-            if (try? proc.run()) != nil {
-                portTunnels[item.hostPort] = ActivePortTunnel(
-                    guestPort: item.guestPort,
-                    ip: tunnelIdentity,
-                    process: proc
-                )
-            } else {
-                errHandle.readabilityHandler = nil
-            }
+            portTunnels[hostPort] = ActivePortTunnel(
+                guestPort: item.guestPort,
+                ip: tunnelIdentity,
+                process: proc,
+                stderrSource: stderrSource
+            )
+            stderrSource?.resume()
         }
 
         if !conflictingHostPorts.isEmpty {
@@ -715,9 +713,11 @@ final class GuestSession: ObservableObject {
 
     private func stopAllPortForwards() {
         guard !portTunnels.isEmpty else { return }
-        for (_, active) in portTunnels where active.process.isRunning {
-            active.process.terminationHandler = nil
-            active.process.terminate()
+        for (_, active) in portTunnels {
+            active.stderrSource?.cancel()
+            if active.process.isRunning {
+                active.process.terminate()
+            }
         }
         portTunnels.removeAll()
     }

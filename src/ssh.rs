@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -167,34 +166,17 @@ pub(crate) fn isolated_ssh_command_for_disk_mode(
     ])
     .arg(private);
     if allow_vsock {
-        if let Some(proxy) = disk.and_then(vsock_proxy_for_disk) {
-            match proxy {
-                VsockProxy::PerlRelay { perl, sock } => {
-                    let proxy_cmd = format!(
-                        "exec {} -e {} {}",
-                        shell_quote(&perl.to_string_lossy()),
-                        shell_quote(VSOCK_PERL_RELAY),
-                        shell_quote(&sock.to_string_lossy())
-                    );
-                    cmd.args([
-                        "-o",
-                        &format!("ProxyCommand={}", escape_openssh_percent(&proxy_cmd)),
-                    ]);
-                }
-                VsockProxy::WorkerFdpass { worker, sock } => {
-                    let proxy_cmd = format!(
-                        "exec {} vsock-fdpass {}",
-                        shell_quote(&worker.to_string_lossy()),
-                        shell_quote(&sock.to_string_lossy())
-                    );
-                    cmd.args([
-                        "-o",
-                        "ProxyUseFdpass=yes",
-                        "-o",
-                        &format!("ProxyCommand={}", escape_openssh_percent(&proxy_cmd)),
-                    ]);
-                }
-            }
+        if let Some(sock) = disk.and_then(vsock_proxy_for_disk) {
+            let proxy_cmd = format!(
+                "exec {} -e {} {}",
+                shell_quote(SYSTEM_PERL),
+                shell_quote(VSOCK_PERL_RELAY),
+                shell_quote(&sock.to_string_lossy())
+            );
+            cmd.args([
+                "-o",
+                &format!("ProxyCommand={}", escape_openssh_percent(&proxy_cmd)),
+            ]);
         }
     }
     cmd.env_remove("SSH_AUTH_SOCK");
@@ -257,152 +239,11 @@ pub fn vsock_banner_ready(disk: &Path, timeout: Duration) -> Option<bool> {
     }
 }
 
-enum VsockProxy {
-    PerlRelay { perl: PathBuf, sock: PathBuf },
-    WorkerFdpass { worker: PathBuf, sock: PathBuf },
-}
-
-fn find_worker_binary() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if exe
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n == "virtual-machine-worker")
-            && exe.is_file()
-        {
-            return Some(exe);
-        }
-        if let Some(parent) = exe.parent() {
-            let sibling = parent.join("virtual-machine-worker");
-            if sibling.is_file() {
-                return Some(sibling);
-            }
-        }
+fn vsock_proxy_for_disk(disk: &Path) -> Option<PathBuf> {
+    if !Path::new(SYSTEM_PERL).is_file() {
+        return None;
     }
-    if let Some(env_bin) = std::env::var_os("CARGO_BIN_EXE_virtual-machine-worker") {
-        let p = PathBuf::from(env_bin);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    for rel in [
-        "target/release/virtual-machine-worker",
-        "target/debug/virtual-machine-worker",
-    ] {
-        let p = PathBuf::from(rel);
-        if p.is_file() {
-            if let Ok(abs) = fs::canonicalize(&p) {
-                return Some(abs);
-            }
-            return Some(p);
-        }
-    }
-    None
-}
-
-fn vsock_proxy_for_disk(disk: &Path) -> Option<VsockProxy> {
-    let sock = vsock_socket_for_disk(disk)?;
-    let perl = PathBuf::from(SYSTEM_PERL);
-    if perl.is_file() {
-        return Some(VsockProxy::PerlRelay { perl, sock });
-    }
-    let worker = find_worker_binary()?;
-    Some(VsockProxy::WorkerFdpass { worker, sock })
-}
-
-/// OpenSSH `ProxyUseFdpass=yes` dialer: connect to the host app's `vsock:22` Unix domain socket,
-/// pass the connected file descriptor over `STDOUT_FILENO` (`SCM_RIGHTS`), and exit immediately.
-pub fn vsock_fdpass(sock: &Path) -> Result<()> {
-    let stream = UnixStream::connect(sock)
-        .map_err(|err| anyhow!("cannot connect to vsock bridge {}: {err}", sock.display()))?;
-    send_fd_stdout(stream.as_raw_fd())
-}
-
-#[cfg(unix)]
-fn send_fd_stdout(fd_to_pass: i32) -> Result<()> {
-    use std::ffi::c_void;
-
-    #[cfg(target_os = "macos")]
-    const SOL_SOCKET_VAL: i32 = 0xffff;
-    #[cfg(not(target_os = "macos"))]
-    const SOL_SOCKET_VAL: i32 = 1;
-    const SCM_RIGHTS_VAL: i32 = 0x01;
-
-    #[repr(C)]
-    struct IoVec {
-        iov_base: *mut c_void,
-        iov_len: usize,
-    }
-
-    #[cfg(target_os = "macos")]
-    #[repr(C)]
-    struct MsgHdr {
-        msg_name: *mut c_void,
-        msg_namelen: u32,
-        msg_iov: *mut IoVec,
-        msg_iovlen: i32,
-        msg_control: *mut c_void,
-        msg_controllen: u32,
-        msg_flags: i32,
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[repr(C)]
-    struct MsgHdr {
-        msg_name: *mut c_void,
-        msg_namelen: u32,
-        msg_iov: *mut IoVec,
-        msg_iovlen: usize,
-        msg_control: *mut c_void,
-        msg_controllen: usize,
-        msg_flags: i32,
-    }
-
-    #[repr(C)]
-    struct CmsgFd {
-        #[cfg(target_os = "macos")]
-        cmsg_len: u32,
-        #[cfg(not(target_os = "macos"))]
-        cmsg_len: usize,
-        cmsg_level: i32,
-        cmsg_type: i32,
-        fd: i32,
-    }
-
-    extern "C" {
-        fn sendmsg(socket: i32, message: *const MsgHdr, flags: i32) -> isize;
-    }
-
-    let mut dummy: u8 = 0;
-    let mut iov = IoVec {
-        iov_base: (&mut dummy as *mut u8).cast::<c_void>(),
-        iov_len: 1,
-    };
-    let mut cmsg = CmsgFd {
-        cmsg_len: std::mem::size_of::<CmsgFd>() as _,
-        cmsg_level: SOL_SOCKET_VAL,
-        cmsg_type: SCM_RIGHTS_VAL,
-        fd: fd_to_pass,
-    };
-    let hdr = MsgHdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: (&mut cmsg as *mut CmsgFd).cast::<c_void>(),
-        msg_controllen: std::mem::size_of::<CmsgFd>() as _,
-        msg_flags: 0,
-    };
-
-    // SAFETY: `hdr`, `iov`, and `cmsg` point to valid initialized stack buffers matching the platform C ABI.
-    let rc = unsafe { sendmsg(1, &hdr, 0) };
-    if rc < 0 {
-        bail!(
-            "sendmsg SCM_RIGHTS failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
+    vsock_socket_for_disk(disk)
 }
 
 pub fn shell_quote(raw: &str) -> String {
@@ -2139,17 +1980,9 @@ bridge101: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect();
-            if Path::new(SYSTEM_PERL).is_file() {
-                assert!(!args.iter().any(|a| a == "ProxyUseFdpass=yes"));
-                assert!(args
-                    .iter()
-                    .any(|a| a.starts_with("ProxyCommand=exec '/usr/bin/perl' -e ")));
-            } else {
-                assert!(args.iter().any(|a| a == "ProxyUseFdpass=yes"));
-                assert!(args
-                    .iter()
-                    .any(|a| a.starts_with("ProxyCommand=") && a.contains("vsock-fdpass")));
-            }
+            assert!(args
+                .iter()
+                .any(|a| a.starts_with("ProxyCommand=exec '/usr/bin/perl' -e ")));
             let tcp_only = isolated_ssh_command_for_disk_mode(Some(&disk), false, &key, 22, 3);
             let tcp_args: Vec<String> = tcp_only
                 .get_args()

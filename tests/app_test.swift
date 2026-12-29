@@ -1190,7 +1190,7 @@ func testTerminalBufferAndPersistentShellSessions() throws {
     let extCmd = GuestSSH.commandString(beside: URL(fileURLWithPath: renamedDisk), ip: "198.51.100.210")
     try check(extCmd.contains("-F /dev/null") && extCmd.contains("IdentityAgent=none"), "GuestSSH delegates isolated command generation to Rust")
     let launcherURL = Worker.sshLauncher(disk: URL(fileURLWithPath: renamedDisk), ip: "198.51.100.210")
-    try check(launcherURL != nil && FileManager.default.isExecutableFile(atPath: launcherURL!.path), "Worker.sshLauncher writes executable .command script")
+    try check(launcherURL.map { FileManager.default.isExecutableFile(atPath: $0.path) } == true, "Worker.sshLauncher writes executable .command script")
 
     // Stopping an unselected/background VM via LibraryModel's GuestSession immediately halts its ShellSession too
     library.selected = betaDisk
@@ -2741,8 +2741,9 @@ func testControlServerAndVirtioFSShares() throws {
                 return
             }
             body.append(0x0A)
-            _ = body.withUnsafeBytes { raw in
-                Darwin.write(fd, raw.baseAddress!, body.count)
+            _ = body.withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(fd, base, body.count)
             }
             var reply = Data()
             var buf = [UInt8](repeating: 0, count: 4096)

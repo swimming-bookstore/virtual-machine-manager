@@ -151,9 +151,6 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// OpenSSH `ProxyUseFdpass=yes` dialer for the hypervisor's local `vsock:22` Unix socket.
-    #[command(hide = true, name = "vsock-fdpass")]
-    VsockFdpass { sock: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -269,12 +266,6 @@ fn main() {
         Command::Builtin { id, args } => {
             if let Err(err) = plugin::run_builtin_cli(&id, &args) {
                 let _ = writeln!(io::stderr().lock(), "error: {err}");
-                std::process::exit(1);
-            }
-        }
-        Command::VsockFdpass { sock } => {
-            if let Err(err) = virtual_machine_worker::ssh::vsock_fdpass(&sock) {
-                let _ = writeln!(io::stderr().lock(), "{err}");
                 std::process::exit(1);
             }
         }

@@ -791,19 +791,7 @@ final class ChromeView: WindowLifecycleView {
 
     override func enforceToolbar(_ window: NSWindow) {
         if !splash {
-            if window.toolbar == nil {
-                AppWindow.applyLibraryChrome(window)
-                return
-            }
-            if window.toolbar?.showsBaselineSeparator != false {
-                window.toolbar?.showsBaselineSeparator = false
-            }
-            if !window.titlebarAppearsTransparent {
-                window.titlebarAppearsTransparent = true
-            }
-            if window.titleVisibility != .hidden {
-                window.titleVisibility = .hidden
-            }
+            AppWindow.applyLibraryChrome(window)
         }
         super.enforceToolbar(window)
     }

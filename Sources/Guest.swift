@@ -528,35 +528,10 @@ enum GuestPause {
 
 /// Main-thread single-owner mapping from VM disk path to its running `VZVirtualMachine`,
 /// exposing a local `0600` Unix domain socket beside `.vsock-ssh` that bridges OpenSSH
-/// (`ProxyUseFdpass=yes`) directly to Debian 13's built-in `sshd-vsock.socket` (`vsock:22`).
+/// `ProxyCommand` connections directly to Debian 13's built-in `sshd-vsock.socket` (`vsock:22`).
 enum GuestVsockRegistry {
     static let sshPort: UInt32 = 22
     static let pointerFileName = ".vsock-ssh"
-
-    private final class RelayCompletionGate: @unchecked Sendable {
-        private let lock = NSLock()
-        private var remaining = 2
-        private let clientWriteFD: Int32
-        private let connection: VZVirtioSocketConnection
-
-        init(clientWriteFD: Int32, connection: VZVirtioSocketConnection) {
-            self.clientWriteFD = clientWriteFD
-            self.connection = connection
-        }
-
-        func pumpFinished() {
-            lock.lock()
-            remaining -= 1
-            let done = (remaining == 0)
-            lock.unlock()
-            guard done else { return }
-            _ = Darwin.close(clientWriteFD)
-            let conn = connection
-            DispatchQueue.main.async {
-                conn.close()
-            }
-        }
-    }
 
     private final class Entry {
         weak var vm: VZVirtualMachine?
@@ -715,14 +690,16 @@ enum GuestVsockRegistry {
                 return
             }
 
-            let gate = RelayCompletionGate(clientWriteFD: clientWriteFD, connection: connection)
-            DispatchQueue.global(qos: .userInitiated).async {
+            let group = DispatchGroup()
+            DispatchQueue.global(qos: .userInitiated).async(group: group) {
                 Self.pumpHalf(readFD: clientReadFD, writeFD: vsockWriteFD)
-                gate.pumpFinished()
             }
-            DispatchQueue.global(qos: .userInitiated).async {
+            DispatchQueue.global(qos: .userInitiated).async(group: group) {
                 Self.pumpHalf(readFD: vsockReadFD, writeFD: clientWriteFD)
-                gate.pumpFinished()
+            }
+            group.notify(queue: .main) {
+                _ = Darwin.close(clientWriteFD)
+                connection.close()
             }
         }
 

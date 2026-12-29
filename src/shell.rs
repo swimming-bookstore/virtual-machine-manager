@@ -403,13 +403,17 @@ else printf '\\033]777;vmm-shell;sh\\007'; exec /bin/sh -i; fi"
     )
 }
 
-fn attempt_ssh_session(
-    disk: &Path,
+struct SessionTarget<'a> {
+    disk: &'a Path,
     allow_vsock: bool,
-    private: &Path,
-    host: &str,
-    display_ip: &str,
-    want_mac: &str,
+    private: &'a Path,
+    host: &'a str,
+    display_ip: &'a str,
+    want_mac: &'a str,
+}
+
+fn attempt_ssh_session(
+    target: &SessionTarget<'_>,
     mut state: SessionState,
     emit_fn: &mut dyn FnMut(ShellEvent),
 ) -> Result<AttemptOutcome> {
@@ -420,9 +424,14 @@ fn attempt_ssh_session(
         .map_err(|err| anyhow!("dup pty master: {err}"))?;
     let master_reader = pty.master;
 
-    let remote_cmd = remote_session_command(want_mac);
-    let mut cmd =
-        ssh::isolated_ssh_command_for_disk_mode(Some(disk), allow_vsock, private, ssh::ssh_port(), 4);
+    let remote_cmd = remote_session_command(target.want_mac);
+    let mut cmd = ssh::isolated_ssh_command_for_disk_mode(
+        Some(target.disk),
+        target.allow_vsock,
+        target.private,
+        ssh::ssh_port(),
+        4,
+    );
     let mut child = cmd
         .args([
             "-tt",
@@ -433,7 +442,7 @@ fn attempt_ssh_session(
             "-l",
             USER,
             "--",
-            host,
+            target.host,
             &remote_cmd,
         ])
         .stdin(Stdio::from(pty.slave_in))
@@ -505,7 +514,7 @@ fn attempt_ssh_session(
             let _ = terminate_and_reap(&mut child, Duration::from_millis(250));
             return Ok(AttemptOutcome::FailedBeforeReady(
                 state,
-                format!("Timed out establishing SSH session to {host}."),
+                format!("Timed out establishing SSH session to {}.", target.host),
             ));
         }
         let step_wait = (handshake_deadline - now).min(Duration::from_millis(50));
@@ -515,7 +524,7 @@ fn attempt_ssh_session(
                 pre_ready_text.push_str(&text);
                 if saw_ready {
                     ready_emitted = true;
-                    emit_fn(ShellEvent::Ready(display_ip.to_string()));
+                    emit_fn(ShellEvent::Ready(target.display_ip.to_string()));
                     if !pre_ready_text.is_empty() {
                         emit_fn(ShellEvent::Data(std::mem::take(&mut pre_ready_text)));
                     }
@@ -545,7 +554,7 @@ fn attempt_ssh_session(
         }
         if code == 0 {
             if !pre_ready_text.is_empty() {
-                emit_fn(ShellEvent::Ready(display_ip.to_string()));
+                emit_fn(ShellEvent::Ready(target.display_ip.to_string()));
                 emit_fn(ShellEvent::Data(pre_ready_text));
             }
             emit_fn(ShellEvent::Done(code));
@@ -557,7 +566,7 @@ fn attempt_ssh_session(
         } else if !cleaned.is_empty() {
             cleaned.to_string()
         } else {
-            format!("SSH connection to {host} failed (exit {code}).")
+            format!("SSH connection to {} failed (exit {code}).", target.host)
         };
         return Ok(AttemptOutcome::FailedBeforeReady(state, detail));
     }
@@ -761,9 +770,15 @@ pub fn run_session(
         };
 
         if let Some((host, disp_ip, use_vsock)) = candidate_host {
-            match attempt_ssh_session(
-                disk, use_vsock, &private, &host, &disp_ip, &want_mac, state, emit_fn,
-            )? {
+            let target = SessionTarget {
+                disk,
+                allow_vsock: use_vsock,
+                private: &private,
+                host: &host,
+                display_ip: &disp_ip,
+                want_mac: &want_mac,
+            };
+            match attempt_ssh_session(&target, state, emit_fn)? {
                 AttemptOutcome::Finished | AttemptOutcome::ClosedByCaller => return Ok(()),
                 AttemptOutcome::FailedBeforeReady(returned_state, err_detail) => {
                     ssh::clear_beside(disk);
