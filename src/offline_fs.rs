@@ -1,13 +1,15 @@
-//! Pure-Rust read-only guest disk filesystem reader (GPT/MBR + LVM2 + ext2/3/4).
+//! Pure-Rust offline guest disk filesystem reader and targeted `authorized_keys` patcher
+//! (GPT/MBR + LVM2 + ext2/3/4).
 //!
-//! Used to perform offline file-level incremental backups and guest directory browsing
-//! when a Debian VM is stopped or paused, without booting the VM or modifying `disk.img`.
+//! Used to perform offline file-level incremental backups, guest directory browsing, and
+//! pre-boot `/home/debian/.ssh/authorized_keys` self-healing when a Debian VM is stopped.
 
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Result};
 
@@ -17,11 +19,26 @@ const EXT4_SUPER_MAGIC: u16 = 0xEF53;
 const EXT4_ROOT_INO: u32 = 2;
 
 const EXT4_INCOMPAT_FILETYPE: u32 = 0x0002;
+const EXT4_INCOMPAT_RECOVER: u32 = 0x0004;
 const EXT4_INCOMPAT_64BIT: u32 = 0x0080;
+const EXT4_INCOMPAT_CSUM_SEED: u32 = 0x2000;
 
+const EXT4_RO_COMPAT_GDT_CSUM: u32 = 0x0010;
+const EXT4_RO_COMPAT_BIGALLOC: u32 = 0x0200;
+const EXT4_RO_COMPAT_METADATA_CSUM: u32 = 0x0400;
+const EXT4_RO_COMPAT_READONLY: u32 = 0x1000;
+const EXT4_RO_COMPAT_ORPHAN_PRESENT: u32 = 0x10000;
+
+const EXT4_BG_INODE_UNINIT: u16 = 0x0001;
+const EXT4_BG_BLOCK_UNINIT: u16 = 0x0002;
+
+const EXT4_INDEX_FL: u32 = 0x0000_1000;
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
 const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXT4_EXTENT_MAGIC: u16 = 0xF30A;
+const EXT4_FT_REG_FILE: u8 = 1;
+const EXT4_FT_DIR: u8 = 2;
+const EXT4_FT_DIR_CSUM: u8 = 0xDE;
 
 const S_IFMT: u16 = 0o170000;
 const S_IFREG: u16 = 0o100000;
@@ -138,6 +155,38 @@ impl MappedVolume {
         }
         Ok(())
     }
+
+    fn write_exact_at(&self, mut offset: u64, mut buf: &[u8]) -> Result<()> {
+        while !buf.is_empty() {
+            if offset >= self.total_len {
+                bail!(
+                    "write past end of guest volume (offset {offset}, len {})",
+                    self.total_len
+                );
+            }
+            let Some(ext) = self.extents.iter().find(|e| {
+                offset >= e.logical_start && offset < e.logical_start.saturating_add(e.len)
+            }) else {
+                bail!("cannot write to unmapped LVM gap at logical offset {offset}");
+            };
+            let within = offset - ext.logical_start;
+            let avail = ext.len - within;
+            let want = (avail.min(buf.len() as u64)) as usize;
+            let phys = ext
+                .physical_start
+                .checked_add(within)
+                .ok_or_else(|| anyhow!("physical offset overflow in guest volume write"))?;
+            write_file_exact_at(&self.file, phys, &buf[..want])?;
+            offset += want as u64;
+            buf = &buf[want..];
+        }
+        Ok(())
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.file.sync_all()?;
+        Ok(())
+    }
 }
 
 fn read_file_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Result<()> {
@@ -147,6 +196,21 @@ fn read_file_exact_at(file: &File, mut offset: u64, mut buf: &mut [u8]) -> Resul
             Ok(n) => {
                 offset += n as u64;
                 buf = &mut buf[n..];
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
+}
+
+fn write_file_exact_at(file: &File, mut offset: u64, mut buf: &[u8]) -> Result<()> {
+    while !buf.is_empty() {
+        match file.write_at(buf, offset) {
+            Ok(0) => bail!("write_at returned 0 bytes at offset {offset}"),
+            Ok(n) => {
+                offset += n as u64;
+                buf = &buf[n..];
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.into()),
@@ -727,11 +791,21 @@ fn parse_lvm2_metadata_text(text: &str, part_offset: u64) -> Vec<LvmVolume> {
 
 struct Superblock {
     block_size: u64,
+    blocks_count: u64,
+    first_data_block: u64,
+    blocks_per_group: u32,
+    clusters_per_group: u32,
     inodes_per_group: u32,
+    first_ino: u32,
     inode_size: u16,
+    want_extra_isize: u16,
     desc_size: u16,
     incompat_flags: u32,
+    ro_compat_flags: u32,
     inodes_count: u32,
+    csum_type: u8,
+    csum_seed: u32,
+    uuid: [u8; 16],
 }
 
 pub struct OfflineFs {
@@ -743,11 +817,22 @@ impl OfflineFs {
     /// Open a guest `disk.img` strictly read-only and locate the Debian root ext2/3/4 filesystem
     /// (handling GPT/MBR partitions, LVM2 logical volumes, and raw ext4 images).
     pub fn open(disk: &Path) -> Result<Self> {
+        Self::open_with_mode(disk, false)
+    }
+
+    fn open_rw(disk: &Path) -> Result<Self> {
+        Self::open_with_mode(disk, true)
+    }
+
+    fn open_with_mode(disk: &Path, writable: bool) -> Result<Self> {
         if !disk.is_file() {
             bail!("guest disk is missing: {}", disk.display());
         }
         let disk_len = disk.metadata()?.len();
-        let file = File::open(disk)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .open(disk)?;
 
         let mut candidates: Vec<(String, MappedVolume)> = Vec::new();
         let partitions = scan_partitions(&file, disk_len);
@@ -832,65 +917,80 @@ impl OfflineFs {
         }
         let block_size = 1024u64 << log_block_size;
         let inodes_count = le_u32(&sb_buf, 0x00);
+        let first_data_block = u64::from(le_u32(&sb_buf, 0x14));
+        let blocks_per_group = le_u32(&sb_buf, 0x20);
+        let clusters_per_group = le_u32(&sb_buf, 0x24);
         let inodes_per_group = le_u32(&sb_buf, 0x28);
         if inodes_per_group == 0 {
             bail!("invalid ext4 superblock: inodes_per_group is 0");
         }
         let rev_level = le_u32(&sb_buf, 0x4C);
+        let first_ino = if rev_level >= 1 {
+            le_u32(&sb_buf, 0x54).max(11)
+        } else {
+            11
+        };
         let inode_size = if rev_level >= 1 {
-            le_u16(&sb_buf, 0x58).max(128)
+            le_u16(&sb_buf, 0x58)
         } else {
             128
         };
+        if inode_size < 128
+            || !inode_size.is_power_of_two()
+            || u64::from(inode_size) > block_size
+        {
+            bail!("invalid ext4 inode size {inode_size}");
+        }
         let incompat_flags = le_u32(&sb_buf, 0x60);
+        let ro_compat_flags = le_u32(&sb_buf, 0x64);
         let is_64bit = (incompat_flags & EXT4_INCOMPAT_64BIT) != 0;
+        let blocks_count = u64::from(le_u32(&sb_buf, 0x04))
+            | if is_64bit {
+                u64::from(le_u32(&sb_buf, 0x150)) << 32
+            } else {
+                0
+            };
+        let want_extra_isize = le_u16(&sb_buf, 0x15C);
         let raw_desc_size = le_u16(&sb_buf, 0xFE);
         let desc_size = if is_64bit && raw_desc_size >= 64 {
             raw_desc_size
         } else {
             32
         };
+        let mut uuid = [0u8; 16];
+        uuid.copy_from_slice(&sb_buf[0x68..0x78]);
+        let csum_type = sb_buf[0x175];
+        let csum_seed = if (incompat_flags & EXT4_INCOMPAT_CSUM_SEED) != 0 {
+            le_u32(&sb_buf, 0x270)
+        } else {
+            crc32c_update(0xFFFF_FFFF, &uuid)
+        };
 
         Ok(Self {
             vol,
             sb: Superblock {
                 block_size,
+                blocks_count,
+                first_data_block,
+                blocks_per_group,
+                clusters_per_group,
                 inodes_per_group,
+                first_ino,
                 inode_size,
+                want_extra_isize,
                 desc_size,
                 incompat_flags,
+                ro_compat_flags,
                 inodes_count,
+                csum_type,
+                csum_seed,
+                uuid,
             },
         })
     }
 
     pub fn read_inode(&self, ino: u32) -> Result<InodeMeta> {
-        if ino == 0 || ino > self.sb.inodes_count {
-            bail!("invalid inode number {ino}");
-        }
-        let group = u64::from((ino - 1) / self.sb.inodes_per_group);
-        let index = u64::from((ino - 1) % self.sb.inodes_per_group);
-
-        let gdt_offset = if self.sb.block_size == 1024 {
-            2048
-        } else {
-            self.sb.block_size
-        };
-        let desc_off = gdt_offset + group * u64::from(self.sb.desc_size);
-        let mut desc = vec![0u8; usize::from(self.sb.desc_size)];
-        self.vol.read_exact_at(desc_off, &mut desc)?;
-
-        let mut inode_table_blk = u64::from(le_u32(&desc, 8));
-        if self.sb.desc_size >= 64 && (self.sb.incompat_flags & EXT4_INCOMPAT_64BIT) != 0 {
-            inode_table_blk |= u64::from(le_u32(&desc, 40)) << 32;
-        }
-
-        let inode_off = inode_table_blk
-            .checked_mul(self.sb.block_size)
-            .and_then(|b| b.checked_add(index * u64::from(self.sb.inode_size)))
-            .ok_or_else(|| anyhow!("inode offset overflow for inode {ino}"))?;
-        let mut raw = vec![0u8; usize::from(self.sb.inode_size)];
-        self.vol.read_exact_at(inode_off, &mut raw)?;
+        let raw = self.read_raw_inode(ino)?;
 
         let raw_mode = le_u16(&raw, 0x00);
         let kind = match raw_mode & S_IFMT {
@@ -1277,6 +1377,955 @@ fn has_ext4_superblock(vol: &MappedVolume) -> bool {
     le_u16(&sb, 0x38) == EXT4_SUPER_MAGIC
 }
 
+/// Castagnoli CRC32C (`0x82F63B78`) matching Linux `crc32c_le(seed, data)` (no final XOR).
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
+        }
+    }
+    crc
+}
+
+/// Legacy ext4 `GDT_CSUM` CRC16 (`0xA001` reflected) used when `RO_COMPAT_GDT_CSUM` is set without `METADATA_CSUM`.
+fn crc16_update(mut crc: u16, data: &[u8]) -> u16 {
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+fn put_u16(buf: &mut [u8], at: usize, val: u16) {
+    buf[at..at + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+fn put_u32(buf: &mut [u8], at: usize, val: u32) {
+    buf[at..at + 4].copy_from_slice(&val.to_le_bytes());
+}
+
+fn now_unix_u32() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().min(u64::from(u32::MAX)) as u32)
+        .unwrap_or(1_735_000_000)
+}
+
+fn has_all_key_lines(existing_bytes: &[u8], want_keys: &[&str]) -> bool {
+    let Ok(existing) = std::str::from_utf8(existing_bytes) else {
+        return false;
+    };
+    want_keys
+        .iter()
+        .all(|want| existing.lines().any(|line| line.trim() == *want))
+}
+
+/// Offline pre-boot patcher: inspect `/home/debian/.ssh/authorized_keys` directly inside `disk.img`
+/// (GPT/MBR + LVM2 + ext4) while the VM is stopped and append any missing `keys` lines without
+/// removing existing user keys.
+///
+/// Returns `Ok(true)` if `disk.img` was modified, or `Ok(false)` if all keys were already present.
+pub fn ensure_authorized_keys(disk: &Path, keys: &[String]) -> Result<bool> {
+    let clean_keys: Vec<&str> = keys
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !s.contains('\n') && !s.contains('\r'))
+        .collect();
+    if clean_keys.is_empty() {
+        return Ok(false);
+    }
+
+    let user_home = format!("/home/{}", crate::preseed::USER);
+    let ssh_dir_path = format!("{user_home}/.ssh");
+    let ak_path = format!("{ssh_dir_path}/authorized_keys");
+
+    // Fast read-only pre-check: 99.9% of boots already have the host key + strict modes and touch 0 bytes.
+    {
+        let ro = OfflineFs::open(disk)?;
+        let home_ok = ro
+            .lstat(&user_home)
+            .is_ok_and(|m| m.kind == EntryKind::Dir && (m.mode & 0o022) == 0);
+        let dir_ok = ro
+            .lstat(&ssh_dir_path)
+            .is_ok_and(|m| m.kind == EntryKind::Dir && m.mode == 0o700);
+        if home_ok && dir_ok {
+            if let Ok(ak_meta) = ro.lstat(&ak_path) {
+                if ak_meta.kind == EntryKind::File && ak_meta.mode == 0o600 {
+                    if let Ok(bytes) = ro.read_all(&ak_meta) {
+                        if has_all_key_lines(&bytes, &clean_keys) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let fs = OfflineFs::open_rw(disk)?;
+    fs.validate_writable()?;
+
+    let home_meta = fs.lstat(&user_home)?;
+    if home_meta.kind != EntryKind::Dir {
+        bail!("{user_home} is not a directory");
+    }
+    let mut home_raw = fs.read_raw_inode(home_meta.ino)?;
+    let owner_uid = u32::from(le_u16(&home_raw, 0x02)) | (u32::from(le_u16(&home_raw, 0x78)) << 16);
+    let owner_gid = u32::from(le_u16(&home_raw, 0x18)) | (u32::from(le_u16(&home_raw, 0x7A)) << 16);
+    let now = now_unix_u32();
+    let preferred_group = (home_meta.ino - 1) / fs.sb.inodes_per_group;
+    let mut modified = false;
+
+    // Ensure `/home/debian` is not group/world-writable (`sshd` `StrictModes`).
+    let home_mode = le_u16(&home_raw, 0x00);
+    if (home_mode & 0o022) != 0 {
+        put_u16(&mut home_raw, 0x00, home_mode & !0o022);
+        put_u32(&mut home_raw, 0x0C, now);
+        fs.write_raw_inode(home_meta.ino, &mut home_raw)?;
+        modified = true;
+    }
+
+    // 1. Ensure `/home/debian/.ssh` exists as a `0700` directory owned by `debian:debian`.
+    let ssh_dir_ino = match fs.find_dir_entry(&home_meta, ".ssh")? {
+        Some(entry) => {
+            let meta = fs.read_inode(entry.ino)?;
+            if meta.kind != EntryKind::Dir {
+                bail!("{ssh_dir_path} exists but is not a directory");
+            }
+            let mut raw = fs.read_raw_inode(entry.ino)?;
+            if fs.ensure_inode_owner_and_mode(&mut raw, S_IFDIR | 0o700, owner_uid, owner_gid, now) {
+                fs.write_raw_inode(entry.ino, &mut raw)?;
+                modified = true;
+            }
+            entry.ino
+        }
+        None => {
+            let new_ino = fs.alloc_inode(preferred_group, true)?;
+            let new_blk = fs.alloc_block(preferred_group)?;
+            let gen = now ^ new_ino;
+            let mut dir_raw = fs.make_fresh_inode(
+                S_IFDIR | 0o700,
+                owner_uid,
+                owner_gid,
+                fs.sb.block_size,
+                2,
+                &[(0, new_blk, 1)],
+                gen,
+                now,
+            );
+            fs.write_raw_inode(new_ino, &mut dir_raw)?;
+
+            let mut dir_block = fs.format_empty_dir_block(new_ino, gen, home_meta.ino);
+            fs.finalize_dir_block_csum(new_ino, gen, &mut dir_block);
+            fs.vol
+                .write_exact_at(new_blk * fs.sb.block_size, &dir_block)?;
+
+            // Reload `home_raw` + `home_meta` in case group/bitmap allocation ran, insert `.ssh`,
+            // and bump `/home/debian`'s link count for `.ssh/..`.
+            let fresh_home = fs.read_inode(home_meta.ino)?;
+            fs.insert_dir_entry(&fresh_home, ".ssh", new_ino, EXT4_FT_DIR, preferred_group, now)?;
+            let mut parent_raw = fs.read_raw_inode(home_meta.ino)?;
+            let links = le_u16(&parent_raw, 0x1A).saturating_add(1);
+            put_u16(&mut parent_raw, 0x1A, links);
+            put_u32(&mut parent_raw, 0x0C, now);
+            put_u32(&mut parent_raw, 0x10, now);
+            fs.write_raw_inode(home_meta.ino, &mut parent_raw)?;
+            modified = true;
+            new_ino
+        }
+    };
+
+    // 2. Ensure `/home/debian/.ssh/authorized_keys` exists (`0600`, `debian:debian`) and contains all `clean_keys`.
+    let ssh_dir_meta = fs.read_inode(ssh_dir_ino)?;
+    match fs.find_dir_entry(&ssh_dir_meta, "authorized_keys")? {
+        Some(entry) => {
+            let ak_meta = fs.read_inode(entry.ino)?;
+            if ak_meta.kind != EntryKind::File {
+                bail!("{ak_path} exists but is not a regular file");
+            }
+            let existing = fs.read_all(&ak_meta)?;
+            let need_append = !has_all_key_lines(&existing, &clean_keys);
+            let mut raw = fs.read_raw_inode(entry.ino)?;
+            let perm_changed =
+                fs.ensure_inode_owner_and_mode(&mut raw, S_IFREG | 0o600, owner_uid, owner_gid, now);
+            if need_append {
+                let mut updated = existing;
+                if !updated.is_empty() && !updated.ends_with(b"\n") {
+                    updated.push(b'\n');
+                }
+                for key in &clean_keys {
+                    if !has_all_key_lines(&updated, &[key]) {
+                        updated.extend_from_slice(key.as_bytes());
+                        updated.push(b'\n');
+                    }
+                }
+                fs.write_extent_file_payload(entry.ino, &mut raw, &updated, preferred_group, now)?;
+                modified = true;
+            } else if perm_changed {
+                fs.write_raw_inode(entry.ino, &mut raw)?;
+                modified = true;
+            }
+        }
+        None => {
+            let mut payload = String::new();
+            for key in &clean_keys {
+                payload.push_str(key);
+                payload.push('\n');
+            }
+            let bytes = payload.as_bytes();
+            let bs = fs.sb.block_size as usize;
+            let needed_blocks = bytes.len().div_ceil(bs).max(1);
+            if needed_blocks > 4 {
+                bail!("initial authorized_keys exceeds 4 ext4 blocks ({} bytes)", bytes.len());
+            }
+            let new_ino = fs.alloc_inode(preferred_group, false)?;
+            let mut extents: Vec<(u32, u64, u16)> = Vec::new();
+            for idx in 0..needed_blocks {
+                let pblk = fs.alloc_block(preferred_group)?;
+                let mut blk_buf = vec![0u8; bs];
+                let start = idx * bs;
+                if start < bytes.len() {
+                    let end = (start + bs).min(bytes.len());
+                    blk_buf[..end - start].copy_from_slice(&bytes[start..end]);
+                }
+                fs.vol.write_exact_at(pblk * fs.sb.block_size, &blk_buf)?;
+                if let Some(last) = extents.last_mut() {
+                    if last.1 + u64::from(last.2) == pblk && last.2 < 32767 {
+                        last.2 += 1;
+                        continue;
+                    }
+                }
+                extents.push((idx as u32, pblk, 1));
+            }
+            let gen = now ^ new_ino;
+            let mut file_raw = fs.make_fresh_inode(
+                S_IFREG | 0o600,
+                owner_uid,
+                owner_gid,
+                bytes.len() as u64,
+                1,
+                &extents,
+                gen,
+                now,
+            );
+            fs.write_raw_inode(new_ino, &mut file_raw)?;
+            let fresh_ssh_dir = fs.read_inode(ssh_dir_ino)?;
+            fs.insert_dir_entry(
+                &fresh_ssh_dir,
+                "authorized_keys",
+                new_ino,
+                EXT4_FT_REG_FILE,
+                preferred_group,
+                now,
+            )?;
+            modified = true;
+        }
+    }
+
+    if modified {
+        fs.touch_superblock_wtime(now)?;
+        fs.vol.sync()?;
+    }
+    Ok(modified)
+}
+
+impl OfflineFs {
+    fn has_metadata_csum(&self) -> bool {
+        (self.sb.ro_compat_flags & EXT4_RO_COMPAT_METADATA_CSUM) != 0
+    }
+
+    fn has_gdt_csum(&self) -> bool {
+        !self.has_metadata_csum() && (self.sb.ro_compat_flags & EXT4_RO_COMPAT_GDT_CSUM) != 0
+    }
+
+    fn is_64bit(&self) -> bool {
+        (self.sb.incompat_flags & EXT4_INCOMPAT_64BIT) != 0
+    }
+
+    fn groups_count(&self) -> u32 {
+        if self.sb.blocks_per_group == 0 {
+            return 0;
+        }
+        self.sb
+            .blocks_count
+            .saturating_sub(self.sb.first_data_block)
+            .div_ceil(u64::from(self.sb.blocks_per_group)) as u32
+    }
+
+    fn gdt_offset(&self) -> u64 {
+        if self.sb.block_size == 1024 {
+            2048
+        } else {
+            self.sb.block_size
+        }
+    }
+
+    fn validate_writable(&self) -> Result<()> {
+        if (self.sb.incompat_flags & EXT4_INCOMPAT_RECOVER) != 0 {
+            bail!("ext4 filesystem needs journal recovery (unclean shutdown); skipping offline write");
+        }
+        if (self.sb.ro_compat_flags & EXT4_RO_COMPAT_ORPHAN_PRESENT) != 0 {
+            bail!("ext4 filesystem has orphan inodes present; skipping offline write");
+        }
+        if (self.sb.ro_compat_flags & EXT4_RO_COMPAT_READONLY) != 0 {
+            bail!("ext4 filesystem is marked read-only");
+        }
+        if (self.sb.ro_compat_flags & EXT4_RO_COMPAT_BIGALLOC) != 0
+            || (self.sb.clusters_per_group != 0
+                && self.sb.clusters_per_group != self.sb.blocks_per_group)
+        {
+            bail!("ext4 bigalloc volumes are not supported for offline writes");
+        }
+        if self.has_metadata_csum() && self.sb.csum_type != 1 {
+            bail!("unsupported ext4 metadata checksum algorithm {}", self.sb.csum_type);
+        }
+        if self.sb.blocks_per_group == 0 || self.groups_count() == 0 {
+            bail!("invalid ext4 block group geometry");
+        }
+        Ok(())
+    }
+
+    fn inode_seed(&self, ino: u32, generation: u32) -> u32 {
+        let c = crc32c_update(self.sb.csum_seed, &ino.to_le_bytes());
+        crc32c_update(c, &generation.to_le_bytes())
+    }
+
+    fn inode_disk_offset(&self, ino: u32) -> Result<u64> {
+        if ino == 0 || ino > self.sb.inodes_count {
+            bail!("invalid inode number {ino}");
+        }
+        let group = (ino - 1) / self.sb.inodes_per_group;
+        let index = u64::from((ino - 1) % self.sb.inodes_per_group);
+        let desc = self.read_group_desc(group)?;
+        let mut inode_table_blk = u64::from(le_u32(&desc, 8));
+        if self.sb.desc_size >= 64 && self.is_64bit() {
+            inode_table_blk |= u64::from(le_u32(&desc, 40)) << 32;
+        }
+        inode_table_blk
+            .checked_mul(self.sb.block_size)
+            .and_then(|b| b.checked_add(index * u64::from(self.sb.inode_size)))
+            .ok_or_else(|| anyhow!("inode offset overflow for inode {ino}"))
+    }
+
+    fn read_raw_inode(&self, ino: u32) -> Result<Vec<u8>> {
+        let off = self.inode_disk_offset(ino)?;
+        let mut raw = vec![0u8; usize::from(self.sb.inode_size)];
+        self.vol.read_exact_at(off, &mut raw)?;
+        Ok(raw)
+    }
+
+    fn write_raw_inode(&self, ino: u32, raw: &mut [u8]) -> Result<()> {
+        if self.has_metadata_csum() {
+            let gen = le_u32(raw, 0x64);
+            let seed = self.inode_seed(ino, gen);
+            put_u16(raw, 0x7C, 0);
+            let has_hi = raw.len() >= 0x84 && usize::from(le_u16(raw, 0x80)) >= 4;
+            if has_hi {
+                put_u16(raw, 0x82, 0);
+            }
+            let csum = crc32c_update(seed, raw);
+            put_u16(raw, 0x7C, (csum & 0xFFFF) as u16);
+            if has_hi {
+                put_u16(raw, 0x82, (csum >> 16) as u16);
+            }
+        }
+        let off = self.inode_disk_offset(ino)?;
+        self.vol.write_exact_at(off, raw)
+    }
+
+    fn ensure_inode_owner_and_mode(
+        &self,
+        raw: &mut [u8],
+        want_mode: u16,
+        uid: u32,
+        gid: u32,
+        now: u32,
+    ) -> bool {
+        let cur_mode = le_u16(raw, 0x00);
+        let cur_uid = u32::from(le_u16(raw, 0x02)) | (u32::from(le_u16(raw, 0x78)) << 16);
+        let cur_gid = u32::from(le_u16(raw, 0x18)) | (u32::from(le_u16(raw, 0x7A)) << 16);
+        if cur_mode == want_mode && cur_uid == uid && cur_gid == gid {
+            return false;
+        }
+        put_u16(raw, 0x00, want_mode);
+        put_u16(raw, 0x02, (uid & 0xFFFF) as u16);
+        put_u16(raw, 0x78, (uid >> 16) as u16);
+        put_u16(raw, 0x18, (gid & 0xFFFF) as u16);
+        put_u16(raw, 0x7A, (gid >> 16) as u16);
+        put_u32(raw, 0x0C, now);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_fresh_inode(
+        &self,
+        mode: u16,
+        uid: u32,
+        gid: u32,
+        size: u64,
+        links: u16,
+        extents: &[(u32, u64, u16)],
+        generation: u32,
+        now: u32,
+    ) -> Vec<u8> {
+        let mut raw = vec![0u8; usize::from(self.sb.inode_size)];
+        put_u16(&mut raw, 0x00, mode);
+        put_u16(&mut raw, 0x02, (uid & 0xFFFF) as u16);
+        put_u32(&mut raw, 0x04, (size & 0xFFFF_FFFF) as u32);
+        put_u32(&mut raw, 0x08, now); // atime
+        put_u32(&mut raw, 0x0C, now); // ctime
+        put_u32(&mut raw, 0x10, now); // mtime
+        put_u16(&mut raw, 0x18, (gid & 0xFFFF) as u16);
+        put_u16(&mut raw, 0x1A, links);
+
+        let total_fs_blocks: u64 = extents.iter().map(|(_, _, len)| u64::from(*len)).sum();
+        let sectors = total_fs_blocks * (self.sb.block_size / SECTOR);
+        put_u32(&mut raw, 0x1C, (sectors & 0xFFFF_FFFF) as u32);
+        put_u16(&mut raw, 0x74, ((sectors >> 32) & 0xFFFF) as u16);
+        put_u32(&mut raw, 0x20, EXT4_EXTENTS_FL);
+
+        // Root extent header + up to 4 leaf extents in `i_block[0..60]`.
+        let ib = &mut raw[0x28..0x64];
+        put_u16(ib, 0, EXT4_EXTENT_MAGIC);
+        put_u16(ib, 2, extents.len() as u16);
+        put_u16(ib, 4, 4); // eh_max
+        put_u16(ib, 6, 0); // eh_depth
+        for (i, &(lblk, pblk, len)) in extents.iter().take(4).enumerate() {
+            let off = 12 + i * 12;
+            put_u32(ib, off, lblk);
+            put_u16(ib, off + 4, len);
+            put_u16(ib, off + 6, ((pblk >> 32) & 0xFFFF) as u16);
+            put_u32(ib, off + 8, (pblk & 0xFFFF_FFFF) as u32);
+        }
+
+        put_u32(&mut raw, 0x64, generation);
+        if (mode & S_IFMT) == S_IFREG {
+            put_u32(&mut raw, 0x6C, (size >> 32) as u32);
+        }
+        put_u16(&mut raw, 0x78, (uid >> 16) as u16);
+        put_u16(&mut raw, 0x7A, (gid >> 16) as u16);
+
+        if raw.len() > 128 {
+            let max_extra = (raw.len() - 128) as u16;
+            let extra = self.sb.want_extra_isize.max(32).min(max_extra);
+            put_u16(&mut raw, 0x80, extra);
+            if usize::from(extra) >= 24 && raw.len() >= 0x94 {
+                put_u32(&mut raw, 0x90, now); // crtime
+            }
+        }
+        raw
+    }
+
+    fn read_group_desc(&self, group: u32) -> Result<Vec<u8>> {
+        let off = self.gdt_offset() + u64::from(group) * u64::from(self.sb.desc_size);
+        let mut desc = vec![0u8; usize::from(self.sb.desc_size)];
+        self.vol.read_exact_at(off, &mut desc)?;
+        Ok(desc)
+    }
+
+    fn write_group_desc(&self, group: u32, desc: &mut [u8]) -> Result<()> {
+        if self.has_metadata_csum() {
+            put_u16(desc, 0x1E, 0);
+            let c = crc32c_update(self.sb.csum_seed, &group.to_le_bytes());
+            let csum = (crc32c_update(c, desc) & 0xFFFF) as u16;
+            put_u16(desc, 0x1E, csum);
+        } else if self.has_gdt_csum() {
+            let c = crc16_update(0xFFFF, &self.sb.uuid);
+            let c = crc16_update(c, &group.to_le_bytes());
+            let c = crc16_update(c, &desc[..0x1E]);
+            let csum = if desc.len() > 0x20 {
+                crc16_update(c, &desc[0x20..])
+            } else {
+                c
+            };
+            put_u16(desc, 0x1E, csum);
+        }
+        let off = self.gdt_offset() + u64::from(group) * u64::from(self.sb.desc_size);
+        self.vol.write_exact_at(off, desc)
+    }
+
+    fn gd_u64(&self, desc: &[u8], lo_off: usize, hi_off: usize) -> u64 {
+        let mut v = u64::from(le_u32(desc, lo_off));
+        if self.sb.desc_size >= 64 && self.is_64bit() {
+            v |= u64::from(le_u32(desc, hi_off)) << 32;
+        }
+        v
+    }
+
+    fn gd_u32(&self, desc: &[u8], lo_off: usize, hi_off: usize) -> u32 {
+        let mut v = u32::from(le_u16(desc, lo_off));
+        if self.sb.desc_size >= 64 && self.is_64bit() {
+            v |= u32::from(le_u16(desc, hi_off)) << 16;
+        }
+        v
+    }
+
+    fn set_gd_u32(&self, desc: &mut [u8], lo_off: usize, hi_off: usize, val: u32) {
+        put_u16(desc, lo_off, (val & 0xFFFF) as u16);
+        if self.sb.desc_size >= 64 && self.is_64bit() {
+            put_u16(desc, hi_off, (val >> 16) as u16);
+        }
+    }
+
+    fn adjust_superblock_counts(&self, block_delta: i64, inode_delta: i32, now: u32) -> Result<()> {
+        let mut sb_buf = [0u8; 1024];
+        self.vol.read_exact_at(EXT4_SUPER_OFFSET, &mut sb_buf)?;
+        if block_delta != 0 {
+            let cur = u64::from(le_u32(&sb_buf, 0x0C))
+                | if self.is_64bit() {
+                    u64::from(le_u32(&sb_buf, 0x154)) << 32
+                } else {
+                    0
+                };
+            let next = if block_delta < 0 {
+                cur.saturating_sub((-block_delta) as u64)
+            } else {
+                cur.saturating_add(block_delta as u64)
+            };
+            put_u32(&mut sb_buf, 0x0C, (next & 0xFFFF_FFFF) as u32);
+            if self.is_64bit() {
+                put_u32(&mut sb_buf, 0x154, (next >> 32) as u32);
+            }
+        }
+        if inode_delta != 0 {
+            let cur = le_u32(&sb_buf, 0x10);
+            let next = if inode_delta < 0 {
+                cur.saturating_sub((-inode_delta) as u32)
+            } else {
+                cur.saturating_add(inode_delta as u32)
+            };
+            put_u32(&mut sb_buf, 0x10, next);
+        }
+        put_u32(&mut sb_buf, 0x30, now);
+        if self.has_metadata_csum() {
+            let csum = crc32c_update(0xFFFF_FFFF, &sb_buf[..0x3FC]);
+            put_u32(&mut sb_buf, 0x3FC, csum);
+        }
+        self.vol.write_exact_at(EXT4_SUPER_OFFSET, &sb_buf)
+    }
+
+    fn touch_superblock_wtime(&self, now: u32) -> Result<()> {
+        self.adjust_superblock_counts(0, 0, now)
+    }
+
+    fn alloc_inode(&self, preferred_group: u32, is_dir: bool) -> Result<u32> {
+        let ngroups = self.groups_count();
+        let bs = self.sb.block_size as usize;
+        let ipg = self.sb.inodes_per_group as usize;
+        let bitmap_bytes = ipg.div_ceil(8);
+        if bitmap_bytes > bs {
+            bail!("ext4 inode bitmap exceeds block size");
+        }
+
+        for step in 0..ngroups {
+            let group = (preferred_group + step) % ngroups;
+            let mut desc = self.read_group_desc(group)?;
+            let flags = le_u16(&desc, 0x12);
+            if (flags & EXT4_BG_INODE_UNINIT) != 0 {
+                continue;
+            }
+            let free_inodes = self.gd_u32(&desc, 0x0E, 0x2E);
+            let ib_blk = self.gd_u64(&desc, 0x04, 0x24);
+            if free_inodes == 0 || ib_blk == 0 {
+                continue;
+            }
+
+            let mut bitmap = vec![0u8; bs];
+            self.vol
+                .read_exact_at(ib_blk * self.sb.block_size, &mut bitmap)?;
+
+            for bit in 0..ipg {
+                let ino = group * self.sb.inodes_per_group + (bit as u32) + 1;
+                if ino < self.sb.first_ino || ino > self.sb.inodes_count {
+                    continue;
+                }
+                let byte_idx = bit / 8;
+                let mask = 1u8 << (bit % 8);
+                if (bitmap[byte_idx] & mask) != 0 {
+                    continue;
+                }
+
+                bitmap[byte_idx] |= mask;
+                self.vol
+                    .write_exact_at(ib_blk * self.sb.block_size, &bitmap)?;
+
+                self.set_gd_u32(&mut desc, 0x0E, 0x2E, free_inodes - 1);
+                if is_dir {
+                    let dirs = self.gd_u32(&desc, 0x10, 0x30);
+                    self.set_gd_u32(&mut desc, 0x10, 0x30, dirs.saturating_add(1));
+                }
+                let cur_unused = self.gd_u32(&desc, 0x1C, 0x3C);
+                let max_unused = self.sb.inodes_per_group.saturating_sub((bit as u32) + 1);
+                if cur_unused > max_unused {
+                    self.set_gd_u32(&mut desc, 0x1C, 0x3C, max_unused);
+                }
+                if self.has_metadata_csum() {
+                    let ib_csum = crc32c_update(self.sb.csum_seed, &bitmap[..bitmap_bytes]);
+                    self.set_gd_u32(&mut desc, 0x1A, 0x3A, ib_csum);
+                }
+                self.write_group_desc(group, &mut desc)?;
+                self.adjust_superblock_counts(0, -1, now_unix_u32())?;
+                return Ok(ino);
+            }
+        }
+        bail!("no free ext4 inodes available in initialized block groups")
+    }
+
+    fn alloc_block(&self, preferred_group: u32) -> Result<u64> {
+        let ngroups = self.groups_count();
+        let bs = self.sb.block_size as usize;
+        let bpg = self.sb.blocks_per_group as usize;
+        let csum_bytes = bpg / 8;
+        if bpg.div_ceil(8) > bs {
+            bail!("ext4 block bitmap exceeds block size");
+        }
+
+        for step in 0..ngroups {
+            let group = (preferred_group + step) % ngroups;
+            let mut desc = self.read_group_desc(group)?;
+            let flags = le_u16(&desc, 0x12);
+            if (flags & EXT4_BG_BLOCK_UNINIT) != 0 {
+                continue;
+            }
+            let free_blocks = self.gd_u32(&desc, 0x0C, 0x2C);
+            let bb_blk = self.gd_u64(&desc, 0x00, 0x20);
+            if free_blocks == 0 || bb_blk == 0 {
+                continue;
+            }
+
+            let group_start = self.sb.first_data_block + u64::from(group) * u64::from(self.sb.blocks_per_group);
+            if group_start >= self.sb.blocks_count {
+                continue;
+            }
+            let blocks_in_group = ((self.sb.blocks_count - group_start)
+                .min(u64::from(self.sb.blocks_per_group))) as usize;
+
+            let mut bitmap = vec![0u8; bs];
+            self.vol
+                .read_exact_at(bb_blk * self.sb.block_size, &mut bitmap)?;
+
+            for bit in 0..blocks_in_group {
+                let pblk = group_start + (bit as u64);
+                if pblk == 0 {
+                    continue;
+                }
+                let byte_idx = bit / 8;
+                let mask = 1u8 << (bit % 8);
+                if (bitmap[byte_idx] & mask) != 0 {
+                    continue;
+                }
+
+                bitmap[byte_idx] |= mask;
+                let zeros = vec![0u8; bs];
+                self.vol.write_exact_at(pblk * self.sb.block_size, &zeros)?;
+                self.vol
+                    .write_exact_at(bb_blk * self.sb.block_size, &bitmap)?;
+
+                self.set_gd_u32(&mut desc, 0x0C, 0x2C, free_blocks - 1);
+                if self.has_metadata_csum() {
+                    let bb_csum = crc32c_update(self.sb.csum_seed, &bitmap[..csum_bytes]);
+                    self.set_gd_u32(&mut desc, 0x18, 0x38, bb_csum);
+                }
+                self.write_group_desc(group, &mut desc)?;
+                self.adjust_superblock_counts(-1, 0, now_unix_u32())?;
+                return Ok(pblk);
+            }
+        }
+        bail!("no free ext4 data blocks available in initialized block groups")
+    }
+
+    fn format_empty_dir_block(&self, dir_ino: u32, _dir_gen: u32, parent_ino: u32) -> Vec<u8> {
+        let bs = self.sb.block_size as usize;
+        let mut blk = vec![0u8; bs];
+        let has_ftype = (self.sb.incompat_flags & EXT4_INCOMPAT_FILETYPE) != 0;
+        let tail_reserve = if self.has_metadata_csum() { 12 } else { 0 };
+
+        // `.`
+        put_u32(&mut blk, 0, dir_ino);
+        put_u16(&mut blk, 4, 12);
+        blk[6] = 1;
+        blk[7] = if has_ftype { EXT4_FT_DIR } else { 0 };
+        blk[8] = b'.';
+
+        // `..`
+        let dotdot_rec = (bs - 12 - tail_reserve) as u16;
+        put_u32(&mut blk, 12, parent_ino);
+        put_u16(&mut blk, 16, dotdot_rec);
+        blk[18] = 2;
+        blk[19] = if has_ftype { EXT4_FT_DIR } else { 0 };
+        blk[20] = b'.';
+        blk[21] = b'.';
+
+        if self.has_metadata_csum() {
+            let t = bs - 12;
+            put_u32(&mut blk, t, 0);
+            put_u16(&mut blk, t + 4, 12);
+            blk[t + 6] = 0;
+            blk[t + 7] = EXT4_FT_DIR_CSUM;
+        }
+        blk
+    }
+
+    fn finalize_dir_block_csum(&self, dir_ino: u32, dir_gen: u32, blk: &mut [u8]) {
+        if !self.has_metadata_csum() || blk.len() < 24 {
+            return;
+        }
+        let t = blk.len() - 12;
+        put_u32(blk, t, 0);
+        put_u16(blk, t + 4, 12);
+        blk[t + 6] = 0;
+        blk[t + 7] = EXT4_FT_DIR_CSUM;
+        let seed = self.inode_seed(dir_ino, dir_gen);
+        let csum = crc32c_update(seed, &blk[..t]);
+        put_u32(blk, t + 8, csum);
+    }
+
+    fn insert_dir_entry(
+        &self,
+        dir: &InodeMeta,
+        name: &str,
+        target_ino: u32,
+        ftype: u8,
+        preferred_group: u32,
+        now: u32,
+    ) -> Result<()> {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > 255 {
+            bail!("invalid ext4 directory entry name '{name}'");
+        }
+        let needed = (8 + name_bytes.len()).div_ceil(4) * 4;
+        let has_ftype = (self.sb.incompat_flags & EXT4_INCOMPAT_FILETYPE) != 0;
+        let bs = self.sb.block_size as usize;
+        let mut dir_raw = self.read_raw_inode(dir.ino)?;
+        let dir_gen = le_u32(&dir_raw, 0x64);
+        let is_htree = (dir.flags & EXT4_INDEX_FL) != 0;
+        let num_blocks = dir.size.div_ceil(self.sb.block_size);
+        let start_lblk = if is_htree { 1 } else { 0 };
+        let mut block = vec![0u8; bs];
+
+        for lblk in start_lblk..num_blocks {
+            let Some(pblk) = self.map_inode_phys_block(dir, lblk)? else {
+                continue;
+            };
+            self.vol
+                .read_exact_at(pblk * self.sb.block_size, &mut block)?;
+            let limit = if self.has_metadata_csum()
+                && block[bs - 12 + 7] == EXT4_FT_DIR_CSUM
+                && le_u32(&block, bs - 12) == 0
+                && le_u16(&block, bs - 8) == 12
+            {
+                bs - 12
+            } else {
+                bs
+            };
+
+            let mut off = 0usize;
+            while off + 8 <= limit {
+                let entry_ino = le_u32(&block, off);
+                let rec_len = usize::from(le_u16(&block, off + 4));
+                if rec_len < 8 || (rec_len % 4) != 0 || off + rec_len > limit {
+                    break;
+                }
+                if entry_ino == 0 {
+                    if rec_len >= needed {
+                        put_u32(&mut block, off, target_ino);
+                        put_u16(&mut block, off + 4, rec_len as u16);
+                        block[off + 6] = name_bytes.len() as u8;
+                        block[off + 7] = if has_ftype { ftype } else { 0 };
+                        block[off + 8..off + 8 + name_bytes.len()].copy_from_slice(name_bytes);
+                        self.finalize_dir_block_csum(dir.ino, dir_gen, &mut block);
+                        self.vol
+                            .write_exact_at(pblk * self.sb.block_size, &block)?;
+                        if is_htree {
+                            let fl = le_u32(&dir_raw, 0x20) & !EXT4_INDEX_FL;
+                            put_u32(&mut dir_raw, 0x20, fl);
+                        }
+                        put_u32(&mut dir_raw, 0x0C, now);
+                        put_u32(&mut dir_raw, 0x10, now);
+                        self.write_raw_inode(dir.ino, &mut dir_raw)?;
+                        return Ok(());
+                    }
+                } else {
+                    let nlen = if has_ftype {
+                        usize::from(block[off + 6])
+                    } else {
+                        usize::from(le_u16(&block, off + 6))
+                    };
+                    let min_len = (8 + nlen).div_ceil(4) * 4;
+                    if rec_len >= min_len + needed {
+                        let new_off = off + min_len;
+                        let new_rec = rec_len - min_len;
+                        put_u16(&mut block, off + 4, min_len as u16);
+                        put_u32(&mut block, new_off, target_ino);
+                        put_u16(&mut block, new_off + 4, new_rec as u16);
+                        block[new_off + 6] = name_bytes.len() as u8;
+                        block[new_off + 7] = if has_ftype { ftype } else { 0 };
+                        block[new_off + 8..new_off + 8 + name_bytes.len()]
+                            .copy_from_slice(name_bytes);
+                        self.finalize_dir_block_csum(dir.ino, dir_gen, &mut block);
+                        self.vol
+                            .write_exact_at(pblk * self.sb.block_size, &block)?;
+                        if is_htree {
+                            let fl = le_u32(&dir_raw, 0x20) & !EXT4_INDEX_FL;
+                            put_u32(&mut dir_raw, 0x20, fl);
+                        }
+                        put_u32(&mut dir_raw, 0x0C, now);
+                        put_u32(&mut dir_raw, 0x10, now);
+                        self.write_raw_inode(dir.ino, &mut dir_raw)?;
+                        return Ok(());
+                    }
+                }
+                off += rec_len;
+            }
+        }
+
+        // All existing directory blocks are full: append a new directory leaf block to `dir`.
+        let new_pblk = self.alloc_block(preferred_group)?;
+        self.append_root_extent_block(&mut dir_raw, num_blocks as u32, new_pblk)?;
+        let mut new_blk = vec![0u8; bs];
+        let tail_reserve = if self.has_metadata_csum() { 12 } else { 0 };
+        put_u32(&mut new_blk, 0, target_ino);
+        put_u16(&mut new_blk, 4, (bs - tail_reserve) as u16);
+        new_blk[6] = name_bytes.len() as u8;
+        new_blk[7] = if has_ftype { ftype } else { 0 };
+        new_blk[8..8 + name_bytes.len()].copy_from_slice(name_bytes);
+        self.finalize_dir_block_csum(dir.ino, dir_gen, &mut new_blk);
+        self.vol
+            .write_exact_at(new_pblk * self.sb.block_size, &new_blk)?;
+
+        let new_size = (num_blocks + 1) * self.sb.block_size;
+        put_u32(&mut dir_raw, 0x04, new_size as u32);
+        if is_htree {
+            let fl = le_u32(&dir_raw, 0x20) & !EXT4_INDEX_FL;
+            put_u32(&mut dir_raw, 0x20, fl);
+        }
+        put_u32(&mut dir_raw, 0x0C, now);
+        put_u32(&mut dir_raw, 0x10, now);
+        self.write_raw_inode(dir.ino, &mut dir_raw)
+    }
+
+    fn map_inode_phys_block(&self, inode: &InodeMeta, lblk: u64) -> Result<Option<u64>> {
+        if (inode.flags & EXT4_INLINE_DATA_FL) != 0 {
+            return Ok(None);
+        }
+        if (inode.flags & EXT4_EXTENTS_FL) != 0 {
+            self.map_extent_block(&inode.block_data, lblk, MAX_EXTENT_DEPTH)
+        } else {
+            self.map_indirect_block(inode, lblk)
+        }
+    }
+
+    fn append_root_extent_block(&self, raw: &mut [u8], lblk: u32, pblk: u64) -> Result<()> {
+        let flags = le_u32(raw, 0x20);
+        if (flags & EXT4_EXTENTS_FL) == 0 || (flags & EXT4_INLINE_DATA_FL) != 0 {
+            bail!("cannot append extent block to non-extent inode");
+        }
+        {
+            let ib = &mut raw[0x28..0x64];
+            if le_u16(ib, 0) != EXT4_EXTENT_MAGIC || le_u16(ib, 6) != 0 {
+                bail!("ext4 inode extent tree is multi-level; cannot append inline leaf extent");
+            }
+            let entries = usize::from(le_u16(ib, 2));
+            let max_entries = usize::from(le_u16(ib, 4)).min(4);
+            let mut merged = false;
+            if entries > 0 {
+                let last_off = 12 + (entries - 1) * 12;
+                let last_lblk = le_u32(ib, last_off);
+                let last_len = le_u16(ib, last_off + 4);
+                let last_pblk =
+                    (u64::from(le_u16(ib, last_off + 6)) << 32) | u64::from(le_u32(ib, last_off + 8));
+                if last_len < 32767
+                    && last_lblk.saturating_add(u32::from(last_len)) == lblk
+                    && last_pblk + u64::from(last_len) == pblk
+                {
+                    put_u16(ib, last_off + 4, last_len + 1);
+                    merged = true;
+                }
+            }
+            if !merged {
+                if entries >= max_entries {
+                    bail!("ext4 inline extent header is full ({entries}/{max_entries})");
+                }
+                let off = 12 + entries * 12;
+                put_u32(ib, off, lblk);
+                put_u16(ib, off + 4, 1);
+                put_u16(ib, off + 6, ((pblk >> 32) & 0xFFFF) as u16);
+                put_u32(ib, off + 8, (pblk & 0xFFFF_FFFF) as u32);
+                put_u16(ib, 2, (entries + 1) as u16);
+            }
+        }
+        let add_sectors = self.sb.block_size / SECTOR;
+        let cur_sectors =
+            u64::from(le_u32(raw, 0x1C)) | (u64::from(le_u16(raw, 0x74)) << 32);
+        let next_sectors = cur_sectors + add_sectors;
+        put_u32(raw, 0x1C, (next_sectors & 0xFFFF_FFFF) as u32);
+        put_u16(raw, 0x74, ((next_sectors >> 32) & 0xFFFF) as u16);
+        Ok(())
+    }
+
+    fn write_extent_file_payload(
+        &self,
+        ino: u32,
+        raw: &mut [u8],
+        payload: &[u8],
+        preferred_group: u32,
+        now: u32,
+    ) -> Result<()> {
+        let bs = self.sb.block_size as usize;
+        let needed_blocks = payload.len().div_ceil(bs).max(1);
+        let flags = le_u32(raw, 0x20);
+
+        // Convert inline-data files (`EXT4_INLINE_DATA_FL`) or unallocated 0-block extent files cleanly.
+        if (flags & EXT4_INLINE_DATA_FL) != 0 {
+            put_u32(raw, 0x20, (flags & !EXT4_INLINE_DATA_FL) | EXT4_EXTENTS_FL);
+            raw[0x28..0x64].fill(0);
+            put_u16(&mut raw[0x28..0x64], 0, EXT4_EXTENT_MAGIC);
+            put_u16(&mut raw[0x28..0x64], 4, 4);
+        }
+
+        for lblk in 0..needed_blocks {
+            let mut block_data = [0u8; 60];
+            block_data.copy_from_slice(&raw[0x28..0x64]);
+            let pblk = if (le_u32(raw, 0x20) & EXT4_EXTENTS_FL) != 0 {
+                match self.map_extent_block(&block_data, lblk as u64, MAX_EXTENT_DEPTH)? {
+                    Some(existing) => existing,
+                    None => {
+                        let allocated = self.alloc_block(preferred_group)?;
+                        self.append_root_extent_block(raw, lblk as u32, allocated)?;
+                        allocated
+                    }
+                }
+            } else {
+                let meta = self.read_inode(ino)?;
+                self.map_indirect_block(&meta, lblk as u64)?
+                    .ok_or_else(|| anyhow!("cannot extend legacy indirect-mapped authorized_keys"))?
+            };
+
+            let mut blk_buf = vec![0u8; bs];
+            let start = lblk * bs;
+            if start < payload.len() {
+                let end = (start + bs).min(payload.len());
+                blk_buf[..end - start].copy_from_slice(&payload[start..end]);
+            }
+            self.vol.write_exact_at(pblk * self.sb.block_size, &blk_buf)?;
+        }
+
+        let size = payload.len() as u64;
+        put_u32(raw, 0x04, (size & 0xFFFF_FFFF) as u32);
+        put_u32(raw, 0x6C, (size >> 32) as u32);
+        put_u32(raw, 0x0C, now);
+        put_u32(raw, 0x10, now);
+        self.write_raw_inode(ino, raw)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1293,19 +2342,39 @@ pub(crate) mod tests {
         let sb = &mut img[1024..2048];
         sb[0x00..0x04].copy_from_slice(&32u32.to_le_bytes()); // s_inodes_count
         sb[0x04..0x08].copy_from_slice(&(total_blocks as u32).to_le_bytes()); // s_blocks_count_lo
+        sb[0x0C..0x10].copy_from_slice(&44u32.to_le_bytes()); // s_free_blocks_count_lo (blocks 20..63)
+        sb[0x10..0x14].copy_from_slice(&17u32.to_le_bytes()); // s_free_inodes_count (inodes 16..32)
         sb[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes()); // s_log_block_size (4096)
         sb[0x20..0x24].copy_from_slice(&(total_blocks as u32).to_le_bytes()); // s_blocks_per_group
+        sb[0x24..0x28].copy_from_slice(&(total_blocks as u32).to_le_bytes()); // s_clusters_per_group
         sb[0x28..0x2C].copy_from_slice(&32u32.to_le_bytes()); // s_inodes_per_group
         sb[0x38..0x3A].copy_from_slice(&EXT4_SUPER_MAGIC.to_le_bytes());
         sb[0x4C..0x50].copy_from_slice(&1u32.to_le_bytes()); // s_rev_level = 1
+        sb[0x54..0x58].copy_from_slice(&11u32.to_le_bytes()); // s_first_ino = 11
         sb[0x58..0x5A].copy_from_slice(&256u16.to_le_bytes()); // s_inode_size = 256
         let incompat = EXT4_INCOMPAT_FILETYPE | EXT4_INCOMPAT_64BIT;
         sb[0x60..0x64].copy_from_slice(&incompat.to_le_bytes());
         sb[0xFE..0x100].copy_from_slice(&64u16.to_le_bytes()); // s_desc_size = 64
 
-        // Group descriptor table at block 1 (offset 4096)
+        // Group descriptor table at block 1 (offset 4096):
+        // inode table = blocks 2..3 (32 * 256 = 8192 bytes), block bitmap = block 4, inode bitmap = block 5
         let gdt = &mut img[bs..bs + 64];
+        gdt[0..4].copy_from_slice(&4u32.to_le_bytes()); // bg_block_bitmap_lo = block 4
+        gdt[4..8].copy_from_slice(&5u32.to_le_bytes()); // bg_inode_bitmap_lo = block 5
         gdt[8..12].copy_from_slice(&2u32.to_le_bytes()); // bg_inode_table_lo = block 2
+        gdt[0x0C..0x0E].copy_from_slice(&44u16.to_le_bytes()); // bg_free_blocks_count_lo
+        gdt[0x0E..0x10].copy_from_slice(&17u16.to_le_bytes()); // bg_free_inodes_count_lo
+        gdt[0x10..0x12].copy_from_slice(&4u16.to_le_bytes()); // bg_used_dirs_count_lo
+        gdt[0x1C..0x1E].copy_from_slice(&17u16.to_le_bytes()); // bg_itable_unused_lo
+
+        // Mark blocks 0..20 as used in block bitmap (block 4)
+        for b in 0..20usize {
+            img[4 * bs + (b / 8)] |= 1u8 << (b % 8);
+        }
+        // Mark inodes 1..=15 as used in inode bitmap (block 5)
+        for ino_idx in 0..15usize {
+            img[5 * bs + (ino_idx / 8)] |= 1u8 << (ino_idx % 8);
+        }
 
         let write_inode = |img: &mut [u8],
                            ino: u32,
@@ -1407,7 +2476,7 @@ pub(crate) mod tests {
         );
         write_dir_block(&mut img, 12, &[(12, 2, "."), (2, 2, "..")]);
 
-        // Inode 13: `/home/debian` at block 13
+        // Inode 13: `/home/debian` at block 13 (owned by uid=1000, gid=1000)
         write_inode(
             &mut img,
             13,
@@ -1419,6 +2488,10 @@ pub(crate) mod tests {
             8,
             &make_single_extent(13, 1),
         );
+        let deb_off = 2 * bs + 12 * 256;
+        img[deb_off + 0x02..deb_off + 0x04].copy_from_slice(&1000u16.to_le_bytes());
+        img[deb_off + 0x18..deb_off + 0x1A].copy_from_slice(&1000u16.to_le_bytes());
+        img[deb_off + 0x1A..deb_off + 0x1C].copy_from_slice(&2u16.to_le_bytes());
         write_dir_block(
             &mut img,
             13,
@@ -1561,6 +2634,32 @@ pub(crate) mod tests {
         let fs_reader = OfflineFs::open(&img_path)?;
         let meta = fs_reader.lstat("/home/debian/notes.txt")?;
         assert_eq!(fs_reader.read_all(&meta)?, b"hello from offline ext4!");
+
+        // Also test `ensure_authorized_keys` directly on the GPT + LVM2 + ext4 disk image:
+        // 1. Creates `/home/debian/.ssh` (0700) and `/home/debian/.ssh/authorized_keys` (0600) with key1.
+        let key1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKey1 host@mac".to_string();
+        let key2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHostKey2 extra@mac".to_string();
+        assert!(ensure_authorized_keys(&img_path, std::slice::from_ref(&key1))?);
+
+        // 2. Re-running with the same key is a zero-write no-op (`Ok(false)`).
+        assert!(!ensure_authorized_keys(&img_path, std::slice::from_ref(&key1))?);
+
+        // 3. Running with `[key1, key2]` appends `key2` without duplicating `key1`.
+        assert!(ensure_authorized_keys(&img_path, &[key1.clone(), key2.clone()])?);
+        assert!(!ensure_authorized_keys(&img_path, &[key1.clone(), key2.clone()])?);
+
+        let verify_fs = OfflineFs::open(&img_path)?;
+        let ssh_dir = verify_fs.lstat("/home/debian/.ssh")?;
+        assert_eq!(ssh_dir.kind, EntryKind::Dir);
+        assert_eq!(ssh_dir.mode, 0o700);
+        let ak_meta = verify_fs.lstat("/home/debian/.ssh/authorized_keys")?;
+        assert_eq!(ak_meta.kind, EntryKind::File);
+        assert_eq!(ak_meta.mode, 0o600);
+        let ak_text = String::from_utf8(verify_fs.read_all(&ak_meta)?)?;
+        assert_eq!(ak_text, format!("{key1}\n{key2}\n"));
+        // Existing sibling files in `/home/debian` remain untouched.
+        let notes = verify_fs.lstat("/home/debian/notes.txt")?;
+        assert_eq!(verify_fs.read_all(&notes)?, b"hello from offline ext4!");
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

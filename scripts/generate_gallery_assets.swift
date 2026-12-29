@@ -817,11 +817,15 @@ enum GenerateGalleryAssets {
         _ = Worker.checkpoints(disk: sandboxDisk, op: "create", name: "Before apt dist-upgrade")
 
         // Seed Port Forwards on `research-sandbox`
-        _ = Worker.savePorts(disk: sandboxDisk, items: [
-            PortForwardItem(hostPort: 1111, guestPort: 1111, label: "Zola preview", enabled: true),
-            PortForwardItem(hostPort: 5173, guestPort: 5173, label: "Vite dev", enabled: true),
-            PortForwardItem(hostPort: 5432, guestPort: 5432, label: "Postgres", enabled: true),
-        ])
+        _ = Worker.savePorts(
+            disk: sandboxDisk,
+            items: [
+                PortForwardItem(hostPort: 1111, guestPort: 1111, label: "Zola preview", enabled: true),
+                PortForwardItem(hostPort: 5173, guestPort: 5173, label: "Vite dev", enabled: true),
+                PortForwardItem(hostPort: 5432, guestPort: 5432, label: "Postgres", enabled: true),
+            ],
+            checkHost: false
+        )
 
         // Seed VirtioFS Shared Folders on `research-sandbox` (using real existing workspace directories so Rust validation succeeds!)
         let (savedShares, sharesErr) = Worker.saveShares(disk: sandboxDisk, items: [
@@ -1144,7 +1148,7 @@ enum GenerateGalleryAssets {
         )
 
         // --- SHOT 09: Dual Close-Up — One-Click Debian Updates (`⌥⌘4`) & Virtual Hardware (`⌥⌘8`) ---
-        let hwDualSize = CGSize(width: 820, height: 500)
+        let hwDualSize = CGSize(width: 820, height: 548)
         for isDark in [false, true] {
             let updatesTabs = MachineSideTabs(disk: sandboxMachine.disk, initialTool: .updates)
             let settingsTabs = MachineSideTabs(disk: sandboxMachine.disk, initialTool: .settings)
@@ -1164,7 +1168,7 @@ enum GenerateGalleryAssets {
                             panel: .constant(shown)
                         )
                     }
-                    .frame(width: 360, height: 444)
+                    .frame(width: 360, height: 492)
 
                     TitledUtilityWindow(title: "Settings", dark: isDark, showTitlebar: false) {
                         MachineSidePanel(
@@ -1175,7 +1179,7 @@ enum GenerateGalleryAssets {
                             panel: .constant(shown)
                         )
                     }
-                    .frame(width: 360, height: 444)
+                    .frame(width: 360, height: 492)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

@@ -26,6 +26,10 @@ extension Notification.Name {
     static let vmmMemoryChanged = Notification.Name("VMMMemoryChanged")
     /// Broadcast when a VM's Delete Protection state (`delete-protected`) changes in Settings or elsewhere.
     static let vmmDeleteProtectionChanged = Notification.Name("VMMDeleteProtectionChanged")
+    /// Broadcast when a VM's Memory Balloon toggle (`memory-balloon-off`) changes in Settings or via control API.
+    static let vmmMemoryBalloonChanged = Notification.Name("VMMMemoryBalloonChanged")
+    /// Broadcast when macOS host memory pressure transitions between `.normal`, `.warning`, and `.critical`.
+    static let vmmHostMemoryPressureChanged = Notification.Name("VMMHostMemoryPressureChanged")
 }
 
 struct Machine: Identifiable, Hashable {
@@ -94,6 +98,8 @@ final class LibraryModel: ObservableObject {
     /// Tracks which machine keys each open workspace window currently displays.
     @Published private(set) var openBrowserWindows: [UUID: Set<String>] = [:]
     var reopenAsNewTab = false
+    /// Reopens the primary workspace window when MCP starts a VM while all windows are closed.
+    var openMainWindow: (() -> Void)?
 
     func registerBrowserWindow(_ windowID: UUID, machineKeys: Set<String>) {
         if openBrowserWindows[windowID] != machineKeys {
@@ -409,6 +415,14 @@ final class LibraryModel: ObservableObject {
         let vmDir = URL(fileURLWithPath: disk).deletingLastPathComponent()
         guard FileManager.default.fileExists(atPath: vmDir.path) else {
             return disk
+        }
+        let idURL = vmDir.appendingPathComponent("id")
+        if let raw = try? String(contentsOf: idURL, encoding: .utf8) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty,
+               trimmed.utf8.allSatisfy({ ($0 >= 0x61 && $0 <= 0x7A) || ($0 >= 0x30 && $0 <= 0x39) }) {
+                return trimmed
+            }
         }
         return Worker.status(disk: URL(fileURLWithPath: disk)).key ?? disk
     }
@@ -796,7 +810,9 @@ enum AppWindow {
     static func prepareSplashFrame(_ window: NSWindow, recenter: Bool = true) {
         window.title = "Set Up Debian 13"
         window.titleVisibility = .visible
-        window.styleMask.remove(.resizable)
+        window.titlebarAppearsTransparent = false
+        window.styleMask.remove([.resizable, .fullSizeContentView])
+        window.toolbar = nil
         window.isRestorable = false
         window.contentView?.layoutSubtreeIfNeeded()
         let height = max(window.contentView?.fittingSize.height ?? 0, 260)
@@ -827,24 +843,61 @@ enum AppWindow {
         }
     }
 
-    static func prepareLibraryFrame(_ window: NSWindow, fillScreen: Bool = false) {
-        window.title = "Virtual Machine Manager"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
-        window.styleMask.insert([.resizable, .fullSizeContentView])
-        window.isRestorable = false
+    /// Enforces transparent full-size unified titlebar chrome so AppKit/SwiftUI never draws an opaque
+    /// `NSTitlebarBackgroundView` over the custom 50pt workspace top bar or leaves `contentView` clipped below it.
+    static func applyLibraryChrome(_ window: NSWindow) {
+        if window.title != "Virtual Machine Manager" {
+            window.title = "Virtual Machine Manager"
+        }
+        if !window.styleMask.contains(.resizable) || !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert([.resizable, .fullSizeContentView])
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.tabbingMode != .disallowed {
+            window.tabbingMode = .disallowed
+        }
+        if window.isRestorable {
+            window.isRestorable = false
+        }
         if window.toolbar == nil {
             let emptyToolbar = NSToolbar(identifier: "VMMStationaryWindowToolbar")
             emptyToolbar.showsBaselineSeparator = false
             emptyToolbar.allowsUserCustomization = false
             emptyToolbar.autosavesConfiguration = false
             emptyToolbar.displayMode = .iconOnly
+            if #available(macOS 15.0, *) {
+                emptyToolbar.allowsDisplayModeCustomization = false
+            }
             window.toolbar = emptyToolbar
         }
-        window.toolbar?.showsBaselineSeparator = false
-        if window.toolbarStyle != .unified {
-            window.toolbarStyle = .unified
+        if window.toolbar?.showsBaselineSeparator != false {
+            window.toolbar?.showsBaselineSeparator = false
         }
+        lockIconOnlyToolbar(window)
+        syncFullSizeContentViewFrame(window)
+    }
+
+    static func syncFullSizeContentViewFrame(_ window: NSWindow) {
+        guard window.styleMask.contains(.fullSizeContentView),
+              !window.styleMask.contains(.fullScreen),
+              let contentView = window.contentView,
+              let container = contentView.superview else { return }
+        if !contentView.autoresizingMask.contains([.width, .height]) {
+            contentView.autoresizingMask.insert([.width, .height])
+        }
+        if contentView.frame != container.bounds {
+            contentView.frame = container.bounds
+            contentView.needsLayout = true
+        }
+    }
+
+    static func prepareLibraryFrame(_ window: NSWindow, fillScreen: Bool = false) {
+        applyLibraryChrome(window)
         let minSize = NSSize(width: WindowMetrics.libraryMin.width, height: WindowMetrics.libraryMin.height)
         if window.contentMinSize != minSize {
             window.contentMinSize = minSize
@@ -853,10 +906,12 @@ enum AppWindow {
         let minW = min(WindowMetrics.libraryMin.width, screen.width)
         let minH = min(WindowMetrics.libraryMin.height, screen.height)
         let tooSmall = window.frame.width < minW || window.frame.height < minH
-        guard (fillScreen && window.attachedSheet == nil) || tooSmall else { return }
-        if window.frame != screen {
-            window.setFrame(screen, display: window.isVisible)
+        if (fillScreen && window.attachedSheet == nil) || tooSmall {
+            if window.frame != screen {
+                window.setFrame(screen, display: window.isVisible)
+            }
         }
+        syncFullSizeContentViewFrame(window)
     }
 
     static func prepareQuickStartFrame(_ window: NSWindow, fillScreen: Bool = false) {

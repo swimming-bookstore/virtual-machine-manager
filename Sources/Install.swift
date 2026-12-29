@@ -251,8 +251,11 @@ struct MachineSettings: View {
     @State private var ignoreSlider = false
     @State private var readEpoch = 0
     @State private var settleReads = 0
+    @State private var refreshingEnds = false
     @State private var deleteProtected = false
     @State private var savingDeleteProtection = false
+    @State private var memoryBalloon = true
+    @State private var savingMemoryBalloon = false
     @State private var diskWatch = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
 
     private var maxCPU: Int { max(1, VZVirtualMachineConfiguration.maximumAllowedCPUCount) }
@@ -291,6 +294,27 @@ struct MachineSettings: View {
                 .animation(.easeInOut(duration: 0.18), value: locked)
 
                 VMMGroup {
+                    HStack(spacing: 10) {
+                        Text("Memory Balloon")
+                        Spacer()
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { memoryBalloon },
+                                set: { setMemoryBalloon($0) }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(disk.isEmpty || savingMemoryBalloon)
+                        .help("Reclaim unused guest memory when Mac memory is low")
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 42)
+
+                    VMMRowDivider()
+
                     HStack(spacing: 10) {
                         Text("Delete Protection")
                         Spacer()
@@ -365,6 +389,16 @@ struct MachineSettings: View {
         .onReceive(NotificationCenter.default.publisher(for: .vmmDeleteProtectionChanged)) { note in
             if note.object == nil || (note.object as? String) == disk, !disk.isEmpty {
                 deleteProtected = Worker.isDeleteProtected(disk: URL(fileURLWithPath: disk))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vmmMemoryBalloonChanged)) { note in
+            if note.object == nil || (note.object as? String) == disk, !disk.isEmpty {
+                memoryBalloon = Worker.isMemoryBalloonEnabled(disk: URL(fileURLWithPath: disk))
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vmmCheckpointsChanged)) { note in
+            if note.object == nil || (note.object as? String) == disk, !disk.isEmpty {
+                load(keepError: true)
             }
         }
     }
@@ -524,8 +558,33 @@ struct MachineSettings: View {
                 memory = hardware.memoryGB
                 savedCPU = cpu
                 savedMemory = memory
-                deleteProtected = status.deleteProtected
+                deleteProtected = path.isEmpty ? false : status.deleteProtected
+                memoryBalloon = path.isEmpty ? true : status.memoryBalloon
                 apply(status.diskBounds)
+            }
+        }
+    }
+
+    private func setMemoryBalloon(_ on: Bool) {
+        guard !disk.isEmpty, on != memoryBalloon else { return }
+        memoryBalloon = on
+        savingMemoryBalloon = true
+        let path = disk
+        DispatchQueue.global(qos: .userInitiated).async {
+            let err = Worker.setMemoryBalloonEnabled(disk: URL(fileURLWithPath: path), enabled: on)
+            DispatchQueue.main.async {
+                guard path == disk else { return }
+                savingMemoryBalloon = false
+                if let err {
+                    memoryBalloon = !on
+                    error = err
+                } else {
+                    NotificationCenter.default.post(
+                        name: .vmmMemoryBalloonChanged,
+                        object: path,
+                        userInfo: ["enabled": on]
+                    )
+                }
             }
         }
     }
@@ -555,15 +614,16 @@ struct MachineSettings: View {
     }
 
     private func refreshEnds() {
-        guard running, !resizing, !draggingDisk else { return }
-        readEpoch += 1
+        guard running, !resizing, !draggingDisk, !refreshingEnds, !disk.isEmpty else { return }
+        refreshingEnds = true
         let epoch = readEpoch
         let path = disk
         DispatchQueue.global(qos: .utility).async {
-            let status = Worker.status(disk: URL(fileURLWithPath: path))
+            let bounds = Worker.diskSize(disk: URL(fileURLWithPath: path))
             DispatchQueue.main.async {
+                refreshingEnds = false
                 guard epoch == readEpoch, path == disk, running, !resizing, !draggingDisk else { return }
-                applyEnds(status.diskBounds)
+                applyEnds(bounds)
             }
         }
     }

@@ -270,8 +270,9 @@ flowchart TD
      1. **CPU:** `cpu` icon + `CPU` + `"\(cpu) core(s)"` (`.secondary`, `.monospacedDigit()`), slider (`1...maxCPU`, no ticks), bounds `1 core` / `"\(maxCPU) cores"`.
      2. **Memory:** `memorychip` icon + `Memory` + `"\(memory) GB"`, slider (`1...maxMemory`, no ticks), bounds `1 GB` / `"\(maxMemory) GB"`.
      3. **Storage:** `internaldrive` icon + `Storage` + concentric numeric `TextField` (`GB`, clamp to `diskLower...diskUpper` + `NSSound.beep()` on out-of-range, revert + `NSSound.beep()` on non-numeric), slider (`0...diskUpper` track with locked `diskLower` floor), proportional bounds `"\(diskLower) GB"` / `"\(diskUpper) GB"`.
-  2. **Delete Protection Card** (single-row `VMMGroup`, always editable even while the VM is running, paused, or transitioning):
-     - `Delete Protection` + native `.switch` `Toggle` (persisted via `machines/<VM>/delete-protected`).
+  2. **Live Options Card** (2-row `VMMGroup`, always editable even while the VM is running, paused, or transitioning):
+     1. `Memory Balloon` + native `.switch` `Toggle` (on by default; opt-out persisted via `machines/<VM>/memory-balloon-off`; live-toggling Off immediately restores `targetVirtualMachineMemorySize` to 100% guest RAM, and toggling On dynamically reclaims idle guest memory under macOS `.warning` / `.critical` memory pressure).
+     2. `Delete Protection` + native `.switch` `Toggle` (persisted via `machines/<VM>/delete-protected`).
   3. **`Delete Virtual Machine…` Button** (full-width `.glass` capsule button, `.controlSize(.large)`, `.red` label, below the `Delete Protection` card):
      - Always clickable; presents the native `“<name>” Is Protected` alert when `Delete Protection` is enabled, or `Delete “<name>”?` when unlocked (matching the sidebar and menu bar `Delete…` action).
 

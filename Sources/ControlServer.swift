@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 
@@ -279,6 +280,19 @@ final class ControlServer {
         case "refresh":
             let disk = req.disk ?? ""
             library.refresh()
+            if !disk.isEmpty {
+                NotificationCenter.default.post(name: .vmmDeleteProtectionChanged, object: disk)
+            }
+            finish(ControlMachineReply(disk: disk, live: liveSnapshot(library: library, disk: disk)))
+
+        case "reload-balloon":
+            let disk = req.disk ?? ""
+            library.refresh()
+            if !disk.isEmpty {
+                let session = library.session(for: disk)
+                session.reloadMemoryBalloonSetting()
+                NotificationCenter.default.post(name: .vmmMemoryBalloonChanged, object: disk)
+            }
             finish(ControlMachineReply(disk: disk, live: liveSnapshot(library: library, disk: disk)))
 
         case "reload-shares":
@@ -295,8 +309,12 @@ final class ControlServer {
             library.refresh()
             if !disk.isEmpty {
                 let session = library.session(for: disk)
-                session.reconcilePortForwards()
+                let conflictErr = session.reconcilePortForwards()
                 NotificationCenter.default.post(name: .vmmPortsChanged, object: disk)
+                if let conflictErr {
+                    finishError(conflictErr)
+                    return
+                }
             }
             finish(ControlMachineReply(disk: disk, live: liveSnapshot(library: library, disk: disk)))
 
@@ -488,11 +506,33 @@ final class ControlServer {
         }
     }
 
+    private func presentAppForHumanStart(library: LibraryModel) {
+        guard let app = NSApp, app.activationPolicy() == .regular else { return }
+        if app.isHidden {
+            app.unhide(nil)
+        }
+        if library.openBrowserWindows.isEmpty {
+            library.openMainWindow?()
+        }
+        app.activate(ignoringOtherApps: true)
+        if let window = app.windows.first(where: { $0.canBecomeMain && !$0.isMiniaturized })
+            ?? app.windows.first(where: { $0.canBecomeMain }) {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
     private func startAndAwait(
         library: LibraryModel,
         disk: String,
         done: @escaping (String) -> Void
     ) {
+        if !disk.isEmpty {
+            library.selected = disk
+        }
+        presentAppForHumanStart(library: library)
         let session = library.session(for: disk)
         let currentState = library.machineState(for: disk)
         if currentState == "stopped" || currentState == "paused" {

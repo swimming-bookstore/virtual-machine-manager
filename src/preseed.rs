@@ -83,17 +83,25 @@ pub fn preseed_cfg(example: &str) -> Result<String> {
 /// `desktop` is never read. pkgsel/include installs openssh-server, spice-vdagent, and git.
 /// <https://www.debian.org/releases/trixie/example-preseed.txt>
 /// <https://www.debian.org/releases/stable/amd64/apbs05.en.html>
-pub fn debian_cfg() -> &'static str {
-    include_str!("../debian.cfg")
-}
-
-/// OpenSSH public key line. The matching private key stays on the host.
-pub fn authorized_keys(public_key: &str) -> String {
-    let key = public_key.trim();
-    if key.is_empty() {
-        String::new()
-    } else {
-        format!("{key}\n")
+pub fn debian_cfg() -> String {
+    let base = include_str!("../debian.cfg");
+    #[cfg(target_arch = "aarch64")]
+    {
+        let mut out = String::with_capacity(base.len() + 32);
+        for line in base.lines() {
+            if line.starts_with("d-i pkgsel/include string ") {
+                out.push_str(line);
+                out.push_str(" linux-image-arm64-16k\n");
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        base.to_string()
     }
 }
 
@@ -127,13 +135,10 @@ pub fn preseed_ready(support: &Path) -> bool {
 }
 
 pub fn boot_ready(support: &Path) -> bool {
-    let Ok(key) = read_key(&support.join("ssh").join(AUTHORIZED)) else {
-        return false;
-    };
     let Ok(example) = read_example(support) else {
         return false;
     };
-    already_patched(&support.join(DIR).join(BOOT), &key, &example)
+    already_patched(&support.join(DIR).join(BOOT), &example)
 }
 
 fn installer_dir(support: &Path) -> Result<PathBuf> {
@@ -171,9 +176,9 @@ pub fn prepare_installer(iso: &Path, support: &Path) -> Result<bool> {
     if !iso.is_file() {
         bail!("installer image is missing: {}", iso.display());
     }
-    let key = read_key(&support.join("ssh").join(AUTHORIZED))?;
+    let _ = read_key(&support.join("ssh").join(AUTHORIZED))?;
     let example = read_example(support)?;
-    write_boot(iso, &installer_dir(support)?.join(BOOT), &key, &example)
+    write_boot(iso, &installer_dir(support)?.join(BOOT), &example)
 }
 
 fn read_example(support: &Path) -> Result<String> {
@@ -221,8 +226,8 @@ fn read_key(path: &Path) -> Result<String> {
     Ok(text)
 }
 
-fn write_boot(iso: &Path, dest: &Path, public_key: &str, example: &str) -> Result<bool> {
-    if already_patched(dest, public_key, example) {
+fn write_boot(iso: &Path, dest: &Path, example: &str) -> Result<bool> {
+    if already_patched(dest, example) {
         return Ok(false);
     }
     let tmp = crate::partial_path(dest);
@@ -230,7 +235,7 @@ fn write_boot(iso: &Path, dest: &Path, public_key: &str, example: &str) -> Resul
         .map_err(|err| anyhow!("cannot copy installer: {err}"))
         .and_then(|_| {
             if is_eltorito(&tmp)? {
-                patch_installer(&tmp, public_key, example)?;
+                patch_installer(&tmp, example)?;
             }
             Ok(fs::rename(&tmp, dest)?)
         });
@@ -240,7 +245,7 @@ fn write_boot(iso: &Path, dest: &Path, public_key: &str, example: &str) -> Resul
     written.map(|()| true)
 }
 
-fn already_patched(dest: &Path, public_key: &str, example: &str) -> bool {
+fn already_patched(dest: &Path, example: &str) -> bool {
     let Ok(mut file) = File::open(dest) else {
         return false;
     };
@@ -260,14 +265,14 @@ fn already_patched(dest: &Path, public_key: &str, example: &str) -> bool {
         return false;
     }
     let mut body = vec![0u8; hit.size as usize];
-    // A menu-only copy is stale once the answers or the SSH key change.
+    // A menu-only copy is stale once the answers change.
     read_at(&mut file, hit.extent as u64 * SECTOR, &mut body).is_ok()
         && menu_ready(&body, &install)
-        && initrd_has_preseed(&mut file, &install, public_key, example)
+        && initrd_has_preseed(&mut file, &install, example)
 }
 
-fn initrd_has_preseed(file: &mut File, install: &str, public_key: &str, example: &str) -> bool {
-    let Ok(extra) = preseed_gzip(public_key, example) else {
+fn initrd_has_preseed(file: &mut File, install: &str, example: &str) -> bool {
+    let Ok(extra) = preseed_gzip(example) else {
         return false;
     };
     let Ok(hits) = walk_install(file, install) else {
@@ -301,10 +306,10 @@ fn is_eltorito(path: &Path) -> Result<bool> {
 
 /// The GRUB menu is `/boot/grub/grub.cfg`. The EFI stub only sources that file.
 /// Appending the preseed to the text initrd is the initrd method in the guide.
-fn patch_installer(path: &Path, public_key: &str, example: &str) -> Result<()> {
+fn patch_installer(path: &Path, example: &str) -> Result<()> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let install = install_dir(&mut file)?;
-    append_preseed(&mut file, &install, public_key, example)?;
+    append_preseed(&mut file, &install, example)?;
     patch_menu(&mut file, &install)?;
     file.sync_all()?;
     Ok(())
@@ -543,7 +548,7 @@ struct Hit {
 
 /// The preseed may not fit in the sector slack, so the initrd is copied to the
 /// end of the image and both directory records are pointed at that copy.
-fn append_preseed(file: &mut File, install: &str, public_key: &str, example: &str) -> Result<()> {
+fn append_preseed(file: &mut File, install: &str, example: &str) -> Result<()> {
     let hits = walk_install(file, install)?;
     let Some(initrd) = hits
         .iter()
@@ -556,7 +561,7 @@ fn append_preseed(file: &mut File, install: &str, public_key: &str, example: &st
     if old > 256 * 1024 * 1024 {
         bail!("installer initrd is unexpectedly large");
     }
-    let extra = preseed_gzip(public_key, example)?;
+    let extra = preseed_gzip(example)?;
     if (extra.len() as u32) <= sector_slack(old) {
         write_at(file, extent as u64 * SECTOR + old as u64, &extra)?;
         return write_size(
@@ -647,18 +652,17 @@ fn sector_slack(size: u32) -> u32 {
     }
 }
 
-fn preseed_gzip(public_key: &str, example: &str) -> Result<Vec<u8>> {
+fn preseed_gzip(example: &str) -> Result<Vec<u8>> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::new(9));
-    enc.write_all(&cpio_preseed(public_key, example)?)?;
+    enc.write_all(&cpio_preseed(example)?)?;
     enc.finish()
         .map_err(|err| anyhow!("cannot compress preseed: {err}"))
 }
 
-fn cpio_preseed(public_key: &str, example: &str) -> Result<Vec<u8>> {
+fn cpio_preseed(example: &str) -> Result<Vec<u8>> {
     let body = preseed_cfg(example)?;
     let mut archive = newc("preseed.cfg", body.as_bytes());
     archive.extend(newc("debian.cfg", debian_cfg().as_bytes()));
-    archive.extend(newc(AUTHORIZED, authorized_keys(public_key).as_bytes()));
     archive.extend(newc("TRAILER!!!", b""));
     Ok(archive)
 }
@@ -1112,13 +1116,18 @@ mod tests {
         assert!(answers
             .contains("d-i pkgsel/include string openssh-server spice-vdagent cloud-init git"));
         assert!(answers.contains("systemd-timesyncd"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            assert!(answers.contains("linux-image-arm64-16k"));
+            assert!(!answers.contains("base-installer/kernel/image"));
+        }
         assert!(answers.contains("cloud-init cloud-init/datasources multiselect NoCloud, None"));
         assert!(!answers.contains("apt-install"));
         assert!(!answers.contains("systemctl enable ssh"));
         assert!(!answers.contains("exit/poweroff"));
         assert!(!answers.contains('#'));
         assert!(!disk.windows(b"PRESEED/".len()).any(|w| w == b"PRESEED/"));
-        let gzip = preseed_gzip(PUB, &example())?;
+        let gzip = preseed_gzip(&example())?;
         assert!(
             gzip.len() < 16 * 1024,
             "preseed gzip is {} bytes",
@@ -1126,7 +1135,9 @@ mod tests {
         );
         let mut plain = Vec::new();
         GzDecoder::new(gzip.as_slice()).read_to_end(&mut plain)?;
-        assert!(plain.windows(PUB.len()).any(|word| word == PUB.as_bytes()));
+        assert!(plain
+            .windows(b"preseed.cfg".len())
+            .any(|word| word == b"preseed.cfg"));
         Ok(())
     }
 
@@ -1167,7 +1178,6 @@ mod tests {
         assert!(cpio
             .windows(debian_cfg().len())
             .any(|w| w == debian_cfg().as_bytes()));
-        assert!(cpio.windows(PUB.len()).any(|w| w == PUB.as_bytes()));
         let (_, again) = prepare(&iso, &dir)?;
         assert!(!again);
         assert_eq!(fs::read(dir.join(DIR).join(BOOT))?, boot);

@@ -41,6 +41,9 @@ const SIDECAR_FILES: &[&str] = &[
     crate::pause::PREVIEW,
     crate::share::MUX_MARKER,
     crate::console::MARKER,
+    crate::snapshot::BALLOON_DEVICE_MARKER,
+    crate::snapshot::BALLOON_OFF_MARKER,
+    crate::backup::CONFIG_CACHE_FILE,
     "vsock",
 ];
 
@@ -92,7 +95,12 @@ pub fn quiesce_live_guest(disk: &Path, ip: Option<&str>) {
     let Some(key) = crate::ssh::private_key(disk) else {
         return;
     };
-    let mut cmd = crate::ssh::isolated_ssh_command(&key, crate::ssh::ssh_port(), 3);
+    let mut cmd = crate::ssh::isolated_ssh_command_for_disk(
+        Some(disk),
+        &key,
+        crate::ssh::ssh_port(),
+        3,
+    );
     cmd.args(["--", &crate::ssh::target_user_host(clean_ip), "sync"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -47,6 +47,7 @@ struct Welcome: View {
         }
         .background(MainWindowChrome(splash: !showsLibrary, fitTrigger: setupInProgress ? wizard.visibleSteps.count + (wizard.downloading ? 10 : 0) + (wizard.machine != nil ? 100 : 0) : 0))
         .onAppear {
+            library.openMainWindow = { openWindow(id: "main") }
             wizard.bindSceneActions(
                 openMain: { openWindow(id: "main") },
                 dismissQuickStart: {
@@ -270,6 +271,7 @@ struct BrowserWindowContent: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .ignoresSafeArea(.container, edges: .top)
+        .vmmHiddenWindowToolbarBackground()
         .background(WindowWidthObserver(inspectorPresented: panel.isPresented) { windowWidth = $0 })
         .background(BrowserWindowRefObserver(
             onWindow: { win in
@@ -731,6 +733,9 @@ final class ChromeView: WindowLifecycleView {
     private weak var configuredWindow: NSWindow?
     private var configuredSplash: Bool?
     private var initialShowPending = false
+    private var transparentObserver: NSKeyValueObservation?
+    private var titleVisibilityObserver: NSKeyValueObservation?
+    private var occlusionObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -738,6 +743,58 @@ final class ChromeView: WindowLifecycleView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    deinit {
+        transparentObserver?.invalidate()
+        titleVisibilityObserver?.invalidate()
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        transparentObserver?.invalidate()
+        transparentObserver = nil
+        titleVisibilityObserver?.invalidate()
+        titleVisibilityObserver = nil
+        if let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        super.viewDidMoveToWindow()
+        if let window {
+            transparentObserver = window.observe(\.titlebarAppearsTransparent, options: [.new]) { [weak self, weak window] _, _ in
+                guard let self, let window, !self.splash, !window.titlebarAppearsTransparent else { return }
+                AppWindow.applyLibraryChrome(window)
+            }
+            titleVisibilityObserver = window.observe(\.titleVisibility, options: [.new]) { [weak self, weak window] _, _ in
+                guard let self, let window, !self.splash, window.titleVisibility != .hidden else { return }
+                AppWindow.applyLibraryChrome(window)
+            }
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self, weak window] _ in
+                guard let self, let window, !self.splash else { return }
+                AppWindow.applyLibraryChrome(window)
+            }
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if !splash, let window {
+            AppWindow.applyLibraryChrome(window)
+        }
+    }
+
+    override func enforceToolbar(_ window: NSWindow) {
+        if !splash {
+            AppWindow.applyLibraryChrome(window)
+        }
+        super.enforceToolbar(window)
+    }
 
     override func didAttachWindow() {
         apply()
@@ -752,9 +809,13 @@ final class ChromeView: WindowLifecycleView {
     override func windowDidBecomeKey(reopened: Bool) {
         if reopened {
             apply()
-        } else if initialShowPending, let window {
-            initialShowPending = false
-            applyModeFrame(window, force: true)
+        } else if let window {
+            if initialShowPending {
+                initialShowPending = false
+                applyModeFrame(window, force: true)
+            } else if !splash {
+                AppWindow.applyLibraryChrome(window)
+            }
         }
     }
 
@@ -773,8 +834,7 @@ final class ChromeView: WindowLifecycleView {
             window.titlebarAppearsTransparent = false
             window.toolbar = nil
         } else {
-            window.styleMask.insert(.fullSizeContentView)
-            window.titlebarAppearsTransparent = true
+            AppWindow.applyLibraryChrome(window)
         }
         enforceToolbar(window)
         let modeChanged = (configuredWindow !== window) || (configuredSplash != splash)

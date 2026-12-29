@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Result};
@@ -62,12 +62,31 @@ pub fn active_for_session(disk: &Path) -> Vec<PortForwardRule> {
 }
 
 pub fn save(disk: &Path, items: &[PortForwardRule]) -> Result<Vec<PortForwardRule>> {
+    save_with_options(disk, items, false)
+}
+
+pub fn save_with_options(
+    disk: &Path,
+    items: &[PortForwardRule],
+    check_host: bool,
+) -> Result<Vec<PortForwardRule>> {
     if !disk.is_file() {
         bail!("guest disk is missing");
     }
     if items.len() > MAX_FORWARDS {
         bail!("at most {MAX_FORWARDS} port forwards are supported per virtual machine");
     }
+    let previously_enabled: HashSet<u16> = if check_host {
+        load(disk)
+            .into_iter()
+            .filter(|r| r.enabled)
+            .map(|r| r.host_port)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let paused = check_host && crate::pause::is_paused(disk);
+
     let mut seen_host = HashSet::new();
     let mut validated = Vec::with_capacity(items.len());
     for item in items {
@@ -79,6 +98,15 @@ pub fn save(disk: &Path, items: &[PortForwardRule]) -> Result<Vec<PortForwardRul
         }
         if !seen_host.insert(item.host_port) {
             bail!("Mac port {} is already listed for this VM", item.host_port);
+        }
+        if check_host && item.enabled {
+            if !previously_enabled.contains(&item.host_port) || paused {
+                ensure_host_port_available(item.host_port)?;
+            } else {
+                // Even if this VM already owns `127.0.0.1:<port>`, VMM tunnels never bind
+                // `0.0.0.0`, `::1`, or `::`, so catch wildcard/IPv6 host conflicts too.
+                ensure_wildcard_and_ipv6_available(item.host_port)?;
+            }
         }
         let clean_label: String = item
             .label
@@ -100,6 +128,65 @@ pub fn save(disk: &Path, items: &[PortForwardRule]) -> Result<Vec<PortForwardRul
     Ok(validated)
 }
 
+fn network_bind_sandboxed() -> bool {
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+        Ok(listener) => {
+            drop(listener);
+            false
+        }
+        Err(e) => e.kind() == io::ErrorKind::PermissionDenied,
+    }
+}
+
+fn probe_bind_addr(addr: SocketAddr, port: u16, is_ipv6: bool) -> Result<()> {
+    match TcpListener::bind(addr) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            bail!("Mac port {port} is already in use.")
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            if network_bind_sandboxed() {
+                Ok(())
+            } else {
+                bail!("Mac port {port} cannot be bound (permission denied).")
+            }
+        }
+        Err(e) if is_ipv6 && e.kind() == io::ErrorKind::AddrNotAvailable => Ok(()),
+        // Ignore absent/disabled IPv6 protocol family on stripped hosts (`EAFNOSUPPORT` / `EPROTONOSUPPORT`).
+        Err(_) if is_ipv6 => Ok(()),
+        Err(e) => bail!("Mac port {port} is not available: {e}"),
+    }
+}
+
+/// Verify that `port` is not bound by any host listener across IPv4/IPv6 loopback or wildcard
+/// (`127.0.0.1`, `0.0.0.0`, `[::1]`, `[::]`). On macOS, checking all four addresses is essential
+/// because `SO_REUSEADDR` otherwise allows `127.0.0.1:<port>` to bind underneath an active
+/// `0.0.0.0:<port>`, `[::]:<port>`, or `[::1]:<port>` listener.
+pub fn ensure_host_port_available(port: u16) -> Result<()> {
+    if port == 0 {
+        bail!("Mac port must be between 1 and 65535");
+    }
+    probe_bind_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), port, false)?;
+    ensure_wildcard_and_ipv6_available(port)
+}
+
+pub fn ensure_wildcard_and_ipv6_available(port: u16) -> Result<()> {
+    if port == 0 {
+        bail!("Mac port must be between 1 and 65535");
+    }
+    probe_bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)), port, false)?;
+    probe_bind_addr(SocketAddr::from((Ipv6Addr::LOCALHOST, port)), port, true)?;
+    probe_bind_addr(SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)), port, true)?;
+    Ok(())
+}
+
+pub fn is_host_port_available(port: u16) -> bool {
+    ensure_host_port_available(port).is_ok()
+}
+
 /// Build isolated `/usr/bin/ssh` arguments for a background `127.0.0.1:<hostPort> -> 127.0.0.1:<guestPort>` tunnel.
 pub fn ssh_tunnel_argv(disk: &Path, ip: &str, host_port: u16, guest_port: u16) -> Result<Vec<String>> {
     let trimmed_ip = ip.trim();
@@ -111,7 +198,12 @@ pub fn ssh_tunnel_argv(disk: &Path, ip: &str, host_port: u16, guest_port: u16) -
     }
     let key = crate::ssh::private_key(disk)
         .ok_or_else(|| anyhow!("host SSH private key is missing"))?;
-    let mut cmd = crate::ssh::isolated_ssh_command(&key, crate::ssh::ssh_port(), 8);
+    let mut cmd = crate::ssh::isolated_ssh_command_for_disk(
+        Some(disk),
+        &key,
+        crate::ssh::ssh_port(),
+        8,
+    );
     let spec = format!("127.0.0.1:{host_port}:127.0.0.1:{guest_port}");
     cmd.args([
         "-N",
@@ -194,26 +286,27 @@ pub fn tool_definition() -> Value {
     })
 }
 
-fn choose_free_host_port(existing: &[PortForwardRule], preferred: u16) -> Result<u16> {
+pub(crate) fn choose_free_host_port(existing: &[PortForwardRule], preferred: u16) -> Result<u16> {
     let taken: HashSet<u16> = existing.iter().map(|r| r.host_port).collect();
-    if !taken.contains(&preferred) {
-        match TcpListener::bind(("127.0.0.1", preferred)) {
-            Ok(_) => return Ok(preferred),
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Ok(preferred),
-            Err(_) => {}
-        }
+    if preferred > 0 && !taken.contains(&preferred) && is_host_port_available(preferred) {
+        return Ok(preferred);
     }
-    for _ in 0..16 {
-        match TcpListener::bind(("127.0.0.1", 0)) {
+    for _ in 0..32 {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
             Ok(listener) => {
                 let candidate = listener.local_addr()?.port();
                 drop(listener);
-                if !taken.contains(&candidate) {
+                if !taken.contains(&candidate) && is_host_port_available(candidate) {
                     return Ok(candidate);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                for p in preferred.saturating_add(1)..=65535 {
+                let start = if preferred > 0 {
+                    preferred.saturating_add(1)
+                } else {
+                    49152
+                };
+                for p in start..=65535 {
                     if !taken.contains(&p) {
                         return Ok(p);
                     }
@@ -314,6 +407,19 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
                 .to_string();
             let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
 
+            let was_already_enabled = items
+                .iter()
+                .any(|r| r.host_port == host_port && r.enabled);
+            if enabled && was_already_enabled {
+                ensure_wildcard_and_ipv6_available(host_port)?;
+                let ssh_open = crate::ssh::probe_disk_status(disk)
+                    .map(|p| p.port_open)
+                    .unwrap_or(false);
+                if !ssh_open {
+                    ensure_host_port_available(host_port)?;
+                }
+            }
+
             if let Some(existing) = items.iter_mut().find(|r| r.host_port == host_port) {
                 existing.guest_port = guest_port;
                 if !label.is_empty() || args.get("label").is_some() {
@@ -328,7 +434,7 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
                     enabled,
                 });
             }
-            save(disk, &items)?;
+            save_with_options(disk, &items, true)?;
             let live_synced = sync_live_if_running(vmm_dir, &entry.key)?;
             let mut out = build_status(vmm_dir, &entry.name, disk, live_synced);
             out["hostPort"] = json!(host_port);
@@ -374,7 +480,7 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
                 bail!("No port forward on Mac port {host_port} for '{}'.", entry.name);
             };
             target.enabled = explicit.unwrap_or(!target.enabled);
-            save(disk, &items)?;
+            save_with_options(disk, &items, true)?;
             let live_synced = sync_live_if_running(vmm_dir, &entry.key)?;
             Ok(build_status(vmm_dir, &entry.name, disk, live_synced))
         }
@@ -507,6 +613,69 @@ mod tests {
             ],
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn host_port_conflict_rejected_across_loopback_and_wildcard() -> Result<()> {
+        if network_bind_sandboxed() {
+            return Ok(());
+        }
+        let dir = std::env::temp_dir().join(format!("vmm-ports-conflict-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let disk = dir.join("disk.img");
+        fs::write(&disk, b"disk")?;
+
+        // 1. Exact IPv4 loopback listener (127.0.0.1) blocks checked save & auto-port selection.
+        let v4_loop = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let p1 = v4_loop.local_addr()?.port();
+        assert!(!is_host_port_available(p1));
+        assert!(save_with_options(
+            &disk,
+            &[PortForwardRule {
+                host_port: p1,
+                guest_port: 8080,
+                label: String::new(),
+                enabled: true,
+            }],
+            true,
+        )
+        .is_err());
+        let picked = choose_free_host_port(&[], p1)?;
+        assert_ne!(picked, p1);
+        drop(v4_loop);
+
+        // 2. IPv4 wildcard listener (0.0.0.0) ALSO blocks checked save (no SO_REUSEADDR hijack).
+        let v4_any = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let p2 = v4_any.local_addr()?.port();
+        assert!(!is_host_port_available(p2));
+        assert!(save_with_options(
+            &disk,
+            &[PortForwardRule {
+                host_port: p2,
+                guest_port: 8080,
+                label: String::new(),
+                enabled: true,
+            }],
+            true,
+        )
+        .is_err());
+        drop(v4_any);
+
+        // 3. IPv6 wildcard / loopback listeners ([::] and [::1]) ALSO block checked save.
+        if let Ok(v6_any) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {
+            let p3 = v6_any.local_addr()?.port();
+            assert!(!is_host_port_available(p3));
+            drop(v6_any);
+        }
+        if let Ok(v6_loop) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            let p4 = v6_loop.local_addr()?.port();
+            assert!(!is_host_port_available(p4));
+            drop(v6_loop);
+        }
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

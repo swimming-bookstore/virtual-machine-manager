@@ -39,14 +39,14 @@ Before an agent creates its first VM, check `virtual_machine_list`:
 ## 3. Tool Reference (`virtual_machine_*`)
 
 ### Lifecycle & Cloning
-- **`virtual_machine_list`** — Returns `snapshotReady` and all registered VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `diskGB`, `sharedFolders`, `backup`, and per-VM `memory` status when present).
-- **`virtual_machine_create`** — Creates a VM in ~10ms from the golden Debian snapshot, or forks an existing stopped/paused VM via `cloneFrom`. Supports `cpu`, `memoryGB`, `diskGB` (auto-expands LVM root on boot), and `start: true`.
-- **`virtual_machine_control`** — Lifecycle, hardware, and delete-protection management: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU, RAM, disk size while stopped), `protect` / `unprotect`, and `delete`. (Use `virtual_machine_share` for folder sharing.)
+- **`virtual_machine_list`** — Returns `snapshotReady` and all registered VMs (`name`, `key`, `state`, `ip`, `cpu`, `memoryGB`, `memoryBalloon`, `diskGB`, `deleteProtected`, `sharedFolders`, `backup`, and per-VM `memory` status when present).
+- **`virtual_machine_create`** — Clones a VM disk in ~10ms via APFS copy-on-write from the shut-down golden Debian image (or forks an existing stopped/paused VM via `cloneFrom`) and cold-boots it cleanly. Supports any `cpu`, `memoryGB`, and `diskGB` (default `20` GiB; auto-expands LVM/`ext4` in early `bootcmd` before `waitForSsh` returns), `deleteProtected`, and `start: true`.
+- **`virtual_machine_control`** — Lifecycle, hardware, memory-balloon, and delete-protection management: `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU, RAM, disk size while stopped; `memoryBalloon` live-toggleable even while running or paused), `protect` / `unprotect`, and `delete`. (Use `virtual_machine_share` for folder sharing.)
 
 ### Execution, Files & Networking
 - **`virtual_machine_exec`** — Executes non-interactive commands over SSH (`command`, `cwd`, `env`, `stdin`, `timeoutMs`, or `background: true` returning a `pid`). Automatically attaches `"vmMemory"` (`SOUL.md`, `MEMORY.md`, `skills`) on the first command of a session if maintenance memory is enabled and not yet bootstrapped.
 - **`virtual_machine_process`** — Manages background commands started via `virtual_machine_exec`: check `status`, tail `logs`, or `kill` by `pid`.
-- **`virtual_machine_files`** — In-VM source authoring, refactoring, and transfer (`write`, `write_batch`, `edit`, `read`, `list` directly on guest `ext4`, plus explicit `upload` and `download` between macOS and Debian).
+- **`virtual_machine_files`** — In-VM source authoring, searching, refactoring, and transfer (`read` with optional `startLine`/`endLine`/`lineNumbers`, `grep` with regex/`contextLines`/`glob`/`maxMatches`, `write`, `write_batch`, `edit` with exact `target` or line-bounded `startLine`+`endLine`+optional `anchor`, `list` directly on guest `ext4`, plus explicit `upload` and `download` between macOS and Debian).
 - **`virtual_machine_port_forward`** — Manages persisted (`ports.json`, auto-reconnecting on VM boot/resume) or ephemeral (`persist: false`) `127.0.0.1:<hostPort> → <guestPort>` TCP tunnels (`list`, `add`/`open`, `remove`/`close`, `toggle`, `enable_vm`, `disable_vm`).
 - **`virtual_machine_console`** — Out-of-band VirtIO serial console (`/dev/hvc0`) that works without SSH, networking, or `cloud-init`. Ideal for inspecting early boot output or repairing broken network/SSH configuration.
 
@@ -56,7 +56,8 @@ Instead of fragile pixel-coordinate guessing, `virtual_machine_gui` exposes Linu
 1. **`snapshot`** — Captures a live PNG screenshot together with open window titles and interactive AT-SPI2 elements (buttons, inputs, links, menus).
 2. **`click_element`** — Locates an element by accessible `name` and/or `role`, scrolls it into view if needed, and clicks it.
 3. **`wait_for`** — Waits deterministically for a window `title`, element `name`, or completed `download: true` in `~/Downloads`.
-4. **Low-level actions** — `elements`, `screenshot`, `click`, `double_click`, `move`, `scroll`, `type`, `key`, `windows`, `focus`, `close`, and `open_url`.
+4. **`batch`** — Executes an ordered sequence of GUI steps (`click_element`, `wait_ms`, `type`, `key`, `wait_for`, `screenshot`, etc.) in a single tool call using exact AT-SPI2 coordinates.
+5. **Low-level actions** — `elements`, `screenshot`, `wait_ms`, `click`, `double_click`, `move`, `scroll`, `type`, `key`, `windows`, `focus`, `close`, and `open_url`.
 
 ### Encrypted App Backups (`virtual_machine_backup`)
 - **`virtual_machine_backup`** — `configure`, `create`, `restore`, `list`, `delete`, or `validate` SQLite-safe **Borg + borgmatic** archives inside the VM. See [`docs/backups.md`](backups.md) for best practices.

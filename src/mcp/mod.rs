@@ -1,7 +1,7 @@
 //! Model Context Protocol (MCP) stdio server exposing `virtual_machine_*` tools.
 //! Connects to `VirtualMachinesApp`'s loopback `ControlServer` (`control.json`) for live
-//! `VZVirtualMachine` lifecycle operations, auto-launching the `.app` in background when needed,
-//! and executes SSH commands, file transfers, and port forwards directly in Rust.
+//! `VZVirtualMachine` lifecycle operations, auto-launching the `.app` visibly like a manual start
+//! when needed, and executes SSH commands, file transfers, and port forwards directly in Rust.
 
 mod hook;
 mod rpc;
@@ -308,7 +308,8 @@ impl McpServer {
                 machine["deleteProtected"] = json!(true);
             }
             if start && wait_ssh {
-                let ip = remote::wait_for_ssh(Path::new(&disk_str), Duration::from_secs(60))?;
+                let ip =
+                    remote::wait_for_boot_ready(Path::new(&disk_str), Duration::from_secs(180))?;
                 machine["ip"] = json!(ip);
                 machine["sshReady"] = json!(true);
                 machine["state"] = json!("running");
@@ -324,6 +325,10 @@ impl McpServer {
         let cpu = opt_u32(args, "cpu");
         let memory_gb = opt_u32(args, "memoryGB").or_else(|| opt_u32(args, "memory_gb"));
         let disk_gb = opt_u64(args, "diskGB").or_else(|| opt_u64(args, "disk_gb"));
+        let memory_balloon = args
+            .get("memoryBalloon")
+            .or_else(|| args.get("memory_balloon"))
+            .and_then(Value::as_bool);
         let shares = parse_shares_arg(args)?;
         let wait_ssh = args
             .get("waitForSsh")
@@ -372,16 +377,26 @@ impl McpServer {
                     snapshot::resolve_machine(&self.support, &saved.disk.display().to_string())?
                 }
                 _ => {
-                    if pause::is_paused(&disk_path) {
-                        bail!("stop '{}' before changing configuration (currently paused)", entry.name);
+                    let balloon_only = cpu.is_none()
+                        && memory_gb.is_none()
+                        && disk_gb.is_none()
+                        && shares.is_none()
+                        && memory_balloon.is_some();
+                    if !balloon_only {
+                        if pause::is_paused(&disk_path) {
+                            bail!("stop '{}' before changing configuration (currently paused)", entry.name);
+                        }
+                        snapshot::configure_offline_machine(
+                            &disk_path,
+                            cpu,
+                            memory_gb,
+                            disk_gb,
+                            shares.as_deref(),
+                        )?;
                     }
-                    snapshot::configure_offline_machine(
-                        &disk_path,
-                        cpu,
-                        memory_gb,
-                        disk_gb,
-                        shares.as_deref(),
-                    )?;
+                    if let Some(enabled) = memory_balloon {
+                        snapshot::set_memory_balloon_enabled(&disk_path, enabled)?;
+                    }
                     snapshot::resolve_machine(&self.support, &entry.key)?
                 }
             };
@@ -405,6 +420,9 @@ impl McpServer {
         if let Some(d) = disk_gb {
             req["diskGB"] = json!(d);
         }
+        if let Some(on) = memory_balloon {
+            req["memoryBalloon"] = json!(on);
+        }
         if let Some(s) = &shares {
             req["shares"] = serde_json::to_value(s)?;
         }
@@ -413,7 +431,11 @@ impl McpServer {
         let mut machine = reply.get("machine").cloned().unwrap_or(reply);
         if matches!(action.as_str(), "start" | "resume") && wait_ssh {
             if let Some(disk_str) = machine.get("disk").and_then(Value::as_str) {
-                let ip = remote::wait_for_ssh(Path::new(disk_str), Duration::from_secs(60))?;
+                let ip = if action == "start" {
+                    remote::wait_for_boot_ready(Path::new(disk_str), Duration::from_secs(180))?
+                } else {
+                    remote::wait_for_ssh(Path::new(disk_str), Duration::from_secs(90))?
+                };
                 machine["ip"] = json!(ip);
                 machine["sshReady"] = json!(true);
                 machine["state"] = json!("running");
@@ -604,7 +626,18 @@ impl McpServer {
                                 .map(|p| p.verified)
                                 .unwrap_or(false)
                             {
-                                let _ = self.tunnels.open(&entry.key, disk_path, gp, Some(hp));
+                                if let Err(err) =
+                                    self.tunnels.open(&entry.key, disk_path, gp, Some(hp))
+                                {
+                                    let mut rollback = crate::ports::load(disk_path);
+                                    for rule in &mut rollback {
+                                        if rule.host_port == hp {
+                                            rule.enabled = false;
+                                        }
+                                    }
+                                    let _ = crate::ports::save(disk_path, &rollback);
+                                    return Err(err);
+                                }
                             }
                         }
                     }
@@ -1000,14 +1033,10 @@ impl McpServer {
                 "Virtual Machine Manager.app is not running and could not be found. Open virtual-machine-manager.app or set VMM_APP."
             )
         })?;
-        // Always pass our support dir so `mcp --dir` and the woken app agree on `control.json`.
-        let mut vmm_dir = std::ffi::OsString::from("VMM_DIR=");
-        vmm_dir.push(&self.support);
+        // Launch visibly in the foreground just like a human opening the app (no `-g`/`-j`),
+        // so macOS never relegates the woken hypervisor coalition to hidden/background memory pressure.
         let status = Command::new("open")
-            .args(["-g", "-j", "--env"])
-            .arg(vmm_dir)
-            .arg("-a")
-            .arg(&app)
+            .args(wake_app_open_args(&self.support, &app))
             .status()
             .map_err(|err| anyhow!("failed to launch {}: {err}", app.display()))?;
         if !status.success() {
@@ -1026,6 +1055,17 @@ impl McpServer {
             self.support.display()
         )
     }
+}
+
+fn wake_app_open_args(support: &Path, app: &Path) -> Vec<std::ffi::OsString> {
+    let mut vmm_dir = std::ffi::OsString::from("VMM_DIR=");
+    vmm_dir.push(support);
+    vec![
+        std::ffi::OsString::from("--env"),
+        vmm_dir,
+        std::ffi::OsString::from("-a"),
+        app.as_os_str().to_os_string(),
+    ]
 }
 
 fn locate_app_bundle() -> Option<PathBuf> {
@@ -1640,5 +1680,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn wake_app_launches_visibly_without_background_or_hidden_flags() {
+        let args = wake_app_open_args(
+            Path::new("/tmp/vmm-support"),
+            Path::new("/Applications/virtual-machine-manager.app"),
+        );
+        let strings: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!strings.contains(&"-g".to_string()));
+        assert!(!strings.contains(&"-j".to_string()));
+        assert_eq!(
+            strings,
+            vec![
+                "--env",
+                "VMM_DIR=/tmp/vmm-support",
+                "-a",
+                "/Applications/virtual-machine-manager.app",
+            ]
+        );
     }
 }

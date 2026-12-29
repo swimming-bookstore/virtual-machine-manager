@@ -4,6 +4,7 @@
 //! - `elements`: query interactive UI elements (buttons, links, inputs, tabs, menus) across Firefox & native apps
 //! - `click_element`: find any element by label/role, auto-scroll it into view via AT-SPI2 `scrollTo`, and click its exact center
 //! - `wait_for`: condition-based wait for a UI element, window title, or completed file in `~/Downloads`
+//! - `batch`: run a multi-step sequence (`click_element`, `wait_ms`, `type`, `key`, `screenshot`, etc.) in a single tool call
 //! - Plus low-level `screenshot`, `click`, `double_click`, `move`, `scroll`, `type`, `key`, `windows`, `focus`, `close`, `open_url`.
 
 use std::fs;
@@ -205,6 +206,8 @@ print(json.dumps({"error": f"unknown mode {MODE}"}))
 sys.exit(2)
 "#;
 
+const MAX_BATCH_STEPS: usize = 30;
+
 /// Execute a `virtual_machine_gui` action against a running Debian VM.
 pub fn execute(disk: &Path, args: &Value) -> Result<GuiOutcome> {
     let action = args
@@ -229,24 +232,62 @@ pub fn execute(disk: &Path, args: &Value) -> Result<GuiOutcome> {
     remote::wait_for_ssh(disk, Duration::from_secs(30))?;
     ensure_gui_tools(disk)?;
 
-    let data = match action.as_str() {
+    if action == "batch" {
+        return execute_batch(disk, args, save_path, screenshot_after);
+    }
+
+    let mut desktop_ready = false;
+    let outcome = execute_single_step(disk, &action, args, save_path, &mut desktop_ready)?;
+    if matches!(action.as_str(), "screenshot" | "snapshot") || !screenshot_after {
+        return Ok(outcome);
+    }
+    screenshot_after_action(disk, outcome.data, save_path, args)
+}
+
+fn ensure_desktop_once(disk: &Path, desktop_ready: &mut bool) -> Result<()> {
+    if !*desktop_ready {
+        ensure_desktop_session(disk)?;
+        *desktop_ready = true;
+    }
+    Ok(())
+}
+
+fn execute_single_step(
+    disk: &Path,
+    action: &str,
+    args: &Value,
+    save_path: Option<&str>,
+    desktop_ready: &mut bool,
+) -> Result<GuiOutcome> {
+    let data = match action {
         "screenshot" => return capture_screenshot(disk, save_path, false, args),
         "snapshot" => return capture_screenshot(disk, save_path, true, args),
         "elements" => {
-            ensure_desktop_session(disk)?;
+            ensure_desktop_once(disk, desktop_ready)?;
             return Ok(GuiOutcome {
                 data: query_elements(disk, args)?,
                 png_bytes: None,
-            })
+            });
         }
         "windows" => {
             return Ok(GuiOutcome {
                 data: json!({ "windows": list_windows(disk)? }),
                 png_bytes: None,
-            })
+            });
+        }
+        "wait_ms" | "wait" | "sleep" => {
+            let ms = args
+                .get("ms")
+                .or_else(|| args.get("waitMs"))
+                .or_else(|| args.get("wait_ms"))
+                .and_then(Value::as_u64)
+                .unwrap_or(300)
+                .clamp(10, 30_000);
+            std::thread::sleep(Duration::from_millis(ms));
+            json!({ "action": "wait_ms", "ms": ms })
         }
         "click_element" => {
-            ensure_desktop_session(disk)?;
+            ensure_desktop_once(disk, desktop_ready)?;
             click_element(disk, args)?
         }
         "wait_for" => wait_for_condition(disk, args)?,
@@ -380,7 +421,7 @@ pub fn execute(disk: &Path, args: &Value) -> Result<GuiOutcome> {
                 .map(str::trim)
                 .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
                 .ok_or_else(|| anyhow!("'url' (http:// or https://) is required for open_url"))?;
-            ensure_desktop_session(disk)?;
+            ensure_desktop_once(disk, desktop_ready)?;
             let cmd = format!(
                 "nohup env DISPLAY=:0 XAUTHORITY=/home/debian/.Xauthority GNOME_ACCESSIBILITY=1 ACCESSIBILITY_ENABLED=1 firefox-esr {} >/dev/null 2>&1 </dev/null &",
                 shell_quote(url)
@@ -404,16 +445,201 @@ pub fn execute(disk: &Path, args: &Value) -> Result<GuiOutcome> {
             }
         }
         other => bail!(
-            "unknown gui action '{other}' (expected snapshot, screenshot, elements, click_element, wait_for, click, double_click, move, scroll, type, key, windows, focus, close, or open_url)"
+            "unknown gui action '{other}' (expected snapshot, screenshot, elements, click_element, wait_for, wait_ms, batch, click, double_click, move, scroll, type, key, windows, focus, close, or open_url)"
         ),
     };
-    if !screenshot_after {
+    Ok(GuiOutcome {
+        data,
+        png_bytes: None,
+    })
+}
+
+/// Normalize one step in `batch.steps`, accepting either the canonical `{ "action": "...", ... }`
+/// object or a single-key shorthand like `{ "wait_ms": 300 }`, `{ "click_element": { "name": "OK" } }`,
+/// or `{ "screenshot": true }`.
+fn normalize_batch_step(step: &Value, index: usize) -> Result<(String, Value)> {
+    let Some(obj) = step.as_object() else {
+        bail!("batch step {index} must be a JSON object");
+    };
+    if let Some(raw_action) = obj.get("action").and_then(Value::as_str) {
+        let act = raw_action.trim().to_ascii_lowercase();
+        if act.is_empty() {
+            bail!("batch step {index} has empty 'action'");
+        }
+        if act == "batch" {
+            bail!("batch step {index} cannot nest 'batch'");
+        }
+        return Ok((act, step.clone()));
+    }
+    if obj.len() == 1 {
+        if let Some((k, v)) = obj.iter().next() {
+            let act = match k.trim().to_ascii_lowercase().as_str() {
+                "waitms" => "wait_ms".to_string(),
+                other => other.to_string(),
+            };
+            if act == "batch" {
+                bail!("batch step {index} cannot nest 'batch'");
+            }
+            let step_args = match v {
+                Value::Object(_) => v.clone(),
+                Value::Number(_) if matches!(act.as_str(), "wait_ms" | "wait" | "sleep") => {
+                    json!({ "ms": v })
+                }
+                Value::String(s) if act == "click_element" => json!({ "name": s }),
+                Value::String(s) if act == "type" => json!({ "text": s }),
+                Value::String(s) if act == "key" => json!({ "key": s }),
+                Value::String(s) if act == "open_url" => json!({ "url": s }),
+                Value::Bool(true) | Value::Null => json!({}),
+                _ => bail!("batch step {index} has invalid shorthand value for '{k}'"),
+            };
+            return Ok((act, step_args));
+        }
+    }
+    bail!("batch step {index} requires an 'action' string")
+}
+
+fn parse_batch_steps(args: &Value) -> Result<Vec<(String, Value)>> {
+    let arr = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| anyhow!("non-empty 'steps' array is required for 'batch'"))?;
+    if arr.len() > MAX_BATCH_STEPS {
+        bail!("'steps' cannot exceed {MAX_BATCH_STEPS} steps per batch call");
+    }
+    arr.iter()
+        .enumerate()
+        .map(|(i, s)| normalize_batch_step(s, i))
+        .collect()
+}
+
+fn execute_batch(
+    disk: &Path,
+    args: &Value,
+    top_save_path: Option<&str>,
+    screenshot_after: bool,
+) -> Result<GuiOutcome> {
+    let steps = parse_batch_steps(args)?;
+    let stop_on_error = args
+        .get("stopOnError")
+        .or_else(|| args.get("stop_on_error"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let step_delay_ms = args
+        .get("stepDelayMs")
+        .or_else(|| args.get("step_delay_ms"))
+        .and_then(Value::as_u64)
+        .unwrap_or(150)
+        .min(5_000);
+    let top_return_image = args
+        .get("returnImage")
+        .or_else(|| args.get("return_image"))
+        .and_then(Value::as_bool);
+
+    let total_steps = steps.len();
+    let mut desktop_ready = false;
+    let mut results = Vec::with_capacity(total_steps);
+    let mut last_png: Option<Vec<u8>> = None;
+    let mut last_step_was_shot = false;
+    let mut prev_was_wait = false;
+    let mut failed_step: Option<usize> = None;
+    let mut first_error: Option<String> = None;
+
+    for (idx, (step_action, mut step_args)) in steps.into_iter().enumerate() {
+        let is_wait = matches!(step_action.as_str(), "wait_ms" | "wait" | "sleep" | "wait_for");
+        if idx > 0 && step_delay_ms > 0 && !is_wait && !prev_was_wait {
+            std::thread::sleep(Duration::from_millis(step_delay_ms));
+        }
+
+        let is_shot = matches!(step_action.as_str(), "screenshot" | "snapshot");
+        if is_shot {
+            if let Some(obj) = step_args.as_object_mut() {
+                if !obj.contains_key("returnImage") && !obj.contains_key("return_image") {
+                    if let Some(ret) = top_return_image {
+                        obj.insert("returnImage".to_string(), json!(ret));
+                    }
+                }
+            }
+        }
+        let step_save = step_args
+            .get("savePath")
+            .or_else(|| step_args.get("save_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if is_shot && idx + 1 == total_steps {
+                    top_save_path
+                } else {
+                    None
+                }
+            });
+
+        match execute_single_step(disk, &step_action, &step_args, step_save, &mut desktop_ready) {
+            Ok(outcome) => {
+                if outcome.png_bytes.is_some() {
+                    last_png = outcome.png_bytes;
+                }
+                results.push(json!({
+                    "index": idx,
+                    "action": step_action,
+                    "ok": true,
+                    "result": outcome.data,
+                }));
+                last_step_was_shot = is_shot;
+                prev_was_wait = is_wait;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                results.push(json!({
+                    "index": idx,
+                    "action": step_action,
+                    "ok": false,
+                    "error": msg,
+                }));
+                if failed_step.is_none() {
+                    failed_step = Some(idx);
+                    first_error = Some(msg);
+                }
+                last_step_was_shot = false;
+                prev_was_wait = false;
+                if stop_on_error {
+                    break;
+                }
+            }
+        }
+    }
+
+    let completed = results
+        .iter()
+        .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+        .count();
+    let mut data = json!({
+        "action": "batch",
+        "ok": failed_step.is_none(),
+        "completedSteps": completed,
+        "totalSteps": total_steps,
+        "steps": results,
+    });
+    if let Some(idx) = failed_step {
+        data["failedStep"] = json!(idx);
+    }
+    if let Some(err) = first_error {
+        data["error"] = json!(err);
+    }
+
+    if screenshot_after && !last_step_was_shot {
+        let shot = screenshot_after_action(disk, data, top_save_path, args)?;
         return Ok(GuiOutcome {
-            data,
-            png_bytes: None,
+            data: shot.data,
+            png_bytes: shot.png_bytes.or(last_png),
         });
     }
-    screenshot_after_action(disk, data, save_path, args)
+
+    Ok(GuiOutcome {
+        data,
+        png_bytes: last_png,
+    })
 }
 
 /// Wraps an X11 command so it runs with the right `XAUTHORITY` (XFCE user session vs LightDM).
@@ -951,6 +1177,28 @@ mod tests {
         assert!(should_return_image(&json!({"returnImage": true})));
         assert!(!should_return_image(&json!({"returnImage": false})));
         assert!(!should_return_image(&json!({"return_image": false})));
+
+        // Batch step normalization supports both canonical {action, ...} and shorthands
+        let parsed = parse_batch_steps(&json!({
+            "steps": [
+                { "action": "click_element", "name": "Harness" },
+                { "click_element": { "name": "Profile" } },
+                { "wait_ms": 250 },
+                { "screenshot": true }
+            ]
+        }))?;
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].0, "click_element");
+        assert_eq!(parsed[0].1["name"], "Harness");
+        assert_eq!(parsed[1].0, "click_element");
+        assert_eq!(parsed[1].1["name"], "Profile");
+        assert_eq!(parsed[2].0, "wait_ms");
+        assert_eq!(parsed[2].1["ms"], 250);
+        assert_eq!(parsed[3].0, "screenshot");
+
+        // Rejects empty steps and nested batch
+        assert!(parse_batch_steps(&json!({ "steps": [] })).is_err());
+        assert!(parse_batch_steps(&json!({ "steps": [{ "action": "batch", "steps": [] }] })).is_err());
         Ok(())
     }
 }

@@ -149,7 +149,7 @@ impl SshFs {
         let key = ssh::private_key(&self.disk).ok_or_else(|| anyhow!("SSH private key not found"))?;
         // ssh joins its arguments into one remote shell command line, so quote every word.
         let remote = format!("python3 -c {} {} {start} {len}", shell_quote(SCRIPT), shell_quote(path));
-        let out = ssh::isolated_ssh_command(&key, ssh::ssh_port(), 10)
+        let out = ssh::isolated_ssh_command_for_disk(Some(&self.disk), &key, ssh::ssh_port(), 10)
             .args(["-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"])
             .args(["--", &ssh::target_user_host(&self.ip), &remote])
             .stdin(Stdio::null())

@@ -265,6 +265,10 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                     disk: PathBuf::from(disk),
                     protected,
                 },
+                FfiRequest::MemoryBalloon { disk, enabled } => Action::MemoryBalloon {
+                    disk: PathBuf::from(disk),
+                    enabled,
+                },
                 FfiRequest::Hardware {
                     disk,
                     cpu,
@@ -293,6 +297,8 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                     disk,
                     ports,
                     active_only,
+                    check_host,
+                    check_host_port,
                     tunnel_ip,
                     host_port,
                     guest_port,
@@ -300,6 +306,8 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                     disk: PathBuf::from(disk),
                     ports,
                     active_only,
+                    check_host,
+                    check_host_port,
                     tunnel_ip,
                     host_port,
                     guest_port,
@@ -1404,6 +1412,158 @@ pub unsafe extern "C" fn vmm_console_open(
     }
 }
 
+/// Read macOS XNU available-memory percentage (`kern.memorystatus_level`, `0..=100`, accounting for
+/// reclaimable file-backed cache, with a Mach `host_statistics64` fallback) and raw kernel VM
+/// pressure tier (`kern.memorystatus_vm_pressure_level`: `1` normal, `2` warning, `4` critical).
+///
+/// # Safety
+/// `out_available_pct` and `out_pressure_level` must each be non-null and valid for writing one `i32`.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_host_memory_status(
+    out_available_pct: *mut i32,
+    out_pressure_level: *mut i32,
+) -> bool {
+    if out_available_pct.is_null() || out_pressure_level.is_null() {
+        return false;
+    }
+    let (avail, pressure) = query_host_memory_status();
+    unsafe {
+        *out_available_pct = avail;
+        *out_pressure_level = pressure;
+    }
+    avail >= 0
+}
+
+#[cfg(target_os = "macos")]
+fn query_host_memory_status() -> (i32, i32) {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> i32;
+        fn mach_host_self() -> u32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info64_out: *mut i32,
+            host_info64_outCnt: *mut u32,
+        ) -> i32;
+        static vm_kernel_page_size: usize;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    fn read_sysctl_i32(name: &[u8]) -> Option<i32> {
+        let mut val: i32 = 0;
+        let mut len = std::mem::size_of::<i32>();
+        // SAFETY: `name` is NUL-terminated and `val`/`len` point to valid stack storage.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr().cast(),
+                (&mut val as *mut i32).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<i32>() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn read_sysctl_u64(name: &[u8]) -> Option<u64> {
+        let mut val: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: `name` is NUL-terminated and `val`/`len` point to valid stack storage.
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr().cast(),
+                (&mut val as *mut u64).cast(),
+                &mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if rc == 0 && len == std::mem::size_of::<u64>() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    let pressure = read_sysctl_i32(b"kern.memorystatus_vm_pressure_level\0").unwrap_or(1);
+    if let Some(level) = read_sysctl_i32(b"kern.memorystatus_level\0") {
+        if (0..=100).contains(&level) {
+            return (level, pressure);
+        }
+    }
+
+    // Fallback: compute true available percentage `(free + speculative + file-backed) / hw.memsize`
+    // directly via Mach `host_statistics64(HOST_VM_INFO64)`.
+    const HOST_VM_INFO64: i32 = 4;
+    let mut stats = VmStatistics64::default();
+    let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<i32>()) as u32;
+    // SAFETY: `stats` and `count` match `vm_statistics64_data_t` (`HOST_VM_INFO64_COUNT`).
+    let kr = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            (&mut stats as *mut VmStatistics64).cast(),
+            &mut count,
+        )
+    };
+    if kr == 0 {
+        if let Some(total_bytes) = read_sysctl_u64(b"hw.memsize\0").filter(|&b| b > 0) {
+            // SAFETY: `vm_kernel_page_size` is initialized by libsystem at process startup.
+            let page_bytes = unsafe { vm_kernel_page_size }.max(4096) as u64;
+            let reclaimable_pages = u64::from(stats.free_count)
+                .saturating_add(u64::from(stats.speculative_count))
+                .saturating_add(u64::from(stats.external_page_count));
+            let avail_bytes = reclaimable_pages.saturating_mul(page_bytes);
+            let pct = ((avail_bytes.saturating_mul(100)) / total_bytes).min(100) as i32;
+            return (pct, pressure);
+        }
+    }
+    (-1, pressure)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn query_host_memory_status() -> (i32, i32) {
+    (-1, 1)
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case")]
 enum FfiRequest {
@@ -1455,6 +1615,10 @@ enum FfiRequest {
         disk: String,
         protected: Option<bool>,
     },
+    MemoryBalloon {
+        disk: String,
+        enabled: Option<bool>,
+    },
     Hardware {
         disk: String,
         cpu: Option<u32>,
@@ -1473,10 +1637,15 @@ enum FfiRequest {
         ip: Option<String>,
     },
     Ports {
+        #[serde(default)]
         disk: String,
         ports: Option<Vec<crate::ports::PortForwardRule>>,
         #[serde(default, rename = "activeOnly")]
         active_only: bool,
+        #[serde(default, rename = "checkHost")]
+        check_host: bool,
+        #[serde(rename = "checkHostPort")]
+        check_host_port: Option<u16>,
         #[serde(rename = "tunnelIP")]
         tunnel_ip: Option<String>,
         #[serde(rename = "hostPort")]
@@ -1677,5 +1846,27 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn host_memory_status_reports_valid_macos_available_percentage() {
+        unsafe {
+            assert!(!vmm_host_memory_status(
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ));
+            let mut avail: i32 = -1;
+            let mut pressure: i32 = 0;
+            let ok = vmm_host_memory_status(&mut avail, &mut pressure);
+            #[cfg(target_os = "macos")]
+            {
+                assert!(ok, "vmm_host_memory_status must succeed on macOS");
+                assert!(
+                    (0..=100).contains(&avail),
+                    "expected 0..=100 available memory percentage, got {avail}"
+                );
+                assert!(pressure >= 1, "expected pressure >= 1, got {pressure}");
+            }
+        }
     }
 }

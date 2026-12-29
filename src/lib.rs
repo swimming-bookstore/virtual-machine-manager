@@ -274,6 +274,8 @@ pub struct Event<'a> {
     pub paused: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "deleteProtected")]
     pub delete_protected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "memoryBalloon")]
+    pub memory_balloon: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "machineID")]

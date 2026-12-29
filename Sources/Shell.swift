@@ -182,132 +182,12 @@ final class TerminalBuffer {
     }
 }
 
-// MARK: - Direct VirtIO Vsock Shell Channel (AsyncStream-Driven, Zero Locks)
-
-private final class VsockShellChannel {
-    private let writeFD: Int32
-    private let outbox: AsyncStream<Data>.Continuation
-
-    init(connection: VZVirtioSocketConnection) {
-        let fd = connection.fileDescriptor
-        self.writeFD = fd
-        var noSigPipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-
-        let (stream, continuation) = AsyncStream<Data>.makeStream()
-        self.outbox = continuation
-
-        Task.detached(priority: .userInitiated) {
-            for await frame in stream {
-                if !Self.writeAll(fd: fd, frame) { break }
-            }
-            var bye: UInt8 = 0x02
-            _ = Darwin.write(fd, &bye, 1)
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            await MainActor.run {
-                connection.close()
-            }
-        }
-    }
-
-    func startReading(onData: @escaping (String) -> Void, onEOF: @escaping () -> Void) {
-        let readFD = Darwin.dup(self.writeFD)
-        guard readFD >= 0 else {
-            DispatchQueue.main.async { onEOF() }
-            return
-        }
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { _ = Darwin.close(readFD) }
-            var buf = [UInt8](repeating: 0, count: 8192)
-            var pending = Data()
-            while true {
-                let n = Darwin.read(readFD, &buf, buf.count)
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    break
-                }
-                pending.append(contentsOf: buf[0..<n])
-                let (decoded, remainder) = Self.decodeUTF8Prefix(pending)
-                pending = remainder
-                if !decoded.isEmpty {
-                    DispatchQueue.main.async { onData(decoded) }
-                }
-            }
-            if !pending.isEmpty {
-                let tail = String(decoding: pending, as: UTF8.self)
-                DispatchQueue.main.async { onData(tail) }
-            }
-            DispatchQueue.main.async { onEOF() }
-        }
-    }
-
-    func sendInput(_ data: Data) {
-        guard !data.isEmpty else { return }
-        var frame = Data(capacity: 5 + data.count)
-        frame.append(0x00)
-        var lenBE = UInt32(data.count).bigEndian
-        withUnsafeBytes(of: &lenBE) { frame.append(contentsOf: $0) }
-        frame.append(data)
-        outbox.yield(frame)
-    }
-
-    func sendResize(cols: Int, rows: Int) {
-        var frame = Data(capacity: 5)
-        frame.append(0x01)
-        var colsBE = UInt16(clamping: max(10, cols)).bigEndian
-        var rowsBE = UInt16(clamping: max(2, rows)).bigEndian
-        withUnsafeBytes(of: &colsBE) { frame.append(contentsOf: $0) }
-        withUnsafeBytes(of: &rowsBE) { frame.append(contentsOf: $0) }
-        outbox.yield(frame)
-    }
-
-    func close() {
-        outbox.finish()
-    }
-
-    private static func writeAll(fd: Int32, _ frame: Data) -> Bool {
-        frame.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return true }
-            var offset = 0
-            while offset < frame.count {
-                let n = Darwin.write(fd, base.advanced(by: offset), frame.count - offset)
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    return false
-                }
-                offset += n
-            }
-            return true
-        }
-    }
-
-    private static func decodeUTF8Prefix(_ data: Data) -> (String, Data) {
-        if let str = String(data: data, encoding: .utf8) {
-            return (str, Data())
-        }
-        let maxTrim = min(3, data.count)
-        for trim in 1...maxTrim {
-            let prefix = data.prefix(data.count - trim)
-            if let str = String(data: prefix, encoding: .utf8) {
-                return (str, Data(data.suffix(trim)))
-            }
-        }
-        return (String(decoding: data, as: UTF8.self), Data())
-    }
-}
-
-// MARK: - Persistent Per-Machine Shell Session (VirtIO Vsock Direct + SSH Fallback)
+// MARK: - Persistent Per-Machine Shell Session (OpenSSH over VirtIO Vsock Port 22 + TCP Fallback)
 
 final class ShellSession: ObservableObject {
-    enum Transport: Equatable {
-        case ssh
-        case vsock
-    }
-
     @Published private(set) var connected = false
     @Published private(set) var connecting = false
     @Published private(set) var exitedRemotely = false
-    @Published private(set) var transport: Transport = .ssh
     @Published private(set) var ip: String?
     @Published private(set) var sshReady = false
     @Published private(set) var remoteTitle = ""
@@ -319,7 +199,6 @@ final class ShellSession: ObservableObject {
 
     private var diskPath: String
     private var shellHandle: OpaquePointer?
-    private var vsockChannel: VsockShellChannel?
     private var callbackID: UInt64 = 0
     private var sessionEpoch = 0
     private enum GuestLifecycleNotice { case none, paused, stopped }
@@ -338,9 +217,7 @@ final class ShellSession: ObservableObject {
     deinit {
         let cb = callbackID
         let handle = shellHandle
-        let vsock = vsockChannel
         RustBridge.unregisterCallback(cb)
-        vsock?.close()
         if let handle {
             vmm_shell_free(handle)
         }
@@ -403,73 +280,7 @@ final class ShellSession: ObservableObject {
         let initialSize = (terminal.cols, terminal.rows)
         lastSentSize = initialSize
 
-        if let socketDevice = GuestVsockRegistry.socketDevice(for: targetDisk) {
-            socketDevice.connect(toPort: GuestVsockRegistry.shellPort) { [weak self] result in
-                DispatchQueue.main.async {
-                    guard let self, self.sessionEpoch == epoch else {
-                        if case .success(let conn) = result { conn.close() }
-                        return
-                    }
-                    switch result {
-                    case .success(let conn):
-                        self.attachVsockConnection(conn, epoch: epoch, initialSize: initialSize)
-                    case .failure:
-                        // Guest vsock shell daemon not installed/ready yet; fall back seamlessly to SSH.
-                        self.connectSSH(targetDisk: targetDisk, activeIP: activeIP, epoch: epoch, initialSize: initialSize)
-                    }
-                }
-            }
-            return
-        }
-
         connectSSH(targetDisk: targetDisk, activeIP: activeIP, epoch: epoch, initialSize: initialSize)
-    }
-
-    private func attachVsockConnection(
-        _ conn: VZVirtioSocketConnection,
-        epoch: Int,
-        initialSize: (Int, Int)
-    ) {
-        let channel = VsockShellChannel(connection: conn)
-        vsockChannel = channel
-        transport = .vsock
-        connecting = false
-        connected = true
-        exitedRemotely = false
-        error = nil
-        noteRunningIfNeeded()
-        terminal.prepareForNewSession()
-        revision = terminal.renderRevision
-        channel.sendResize(cols: initialSize.0, rows: initialSize.1)
-        lastSentSize = initialSize
-
-        channel.startReading(
-            onData: { [weak self] chunk in
-                guard let self, self.sessionEpoch == epoch else { return }
-                self.terminal.feed(chunk)
-                self.revision = self.terminal.renderRevision
-                let title = self.terminal.windowTitle
-                if !title.isEmpty, self.remoteTitle != title {
-                    self.remoteTitle = title
-                }
-                let announced = self.terminal.shellName
-                // Older guest daemons don't announce the shell; they always exec the debian user's
-                // login shell, which the Debian installer sets to bash.
-                let name = announced.isEmpty ? "bash" : announced
-                if self.shellName != name {
-                    self.shellName = name
-                }
-            },
-            onEOF: { [weak self] in
-                guard let self, self.sessionEpoch == epoch else { return }
-                self.vsockChannel?.close()
-                self.vsockChannel = nil
-                self.connecting = false
-                self.connected = false
-                self.shellName = ""
-                self.exitedRemotely = true
-            }
-        )
     }
 
     private func connectSSH(
@@ -478,7 +289,6 @@ final class ShellSession: ObservableObject {
         epoch: Int,
         initialSize: (Int, Int)
     ) {
-        transport = .ssh
         let cb = RustBridge.registerCallback { [weak self] in
             self?.drainEvents(epoch: epoch)
         }
@@ -524,11 +334,6 @@ final class ShellSession: ObservableObject {
             revision = terminal.renderRevision
         }
         guard connected || connecting, lastSentSize != (c, r) else { return }
-        if let vsock = vsockChannel {
-            lastSentSize = (c, r)
-            vsock.sendResize(cols: c, rows: r)
-            return
-        }
         guard let handle = shellHandle else { return }
         lastSentSize = (c, r)
         vmm_shell_resize(handle, UInt16(clamping: c), UInt16(clamping: r))
@@ -579,12 +384,9 @@ final class ShellSession: ObservableObject {
         sessionEpoch += 1
         let cb = callbackID
         let handle = shellHandle
-        let vsock = vsockChannel
         callbackID = 0
         shellHandle = nil
-        vsockChannel = nil
         RustBridge.unregisterCallback(cb)
-        vsock?.close()
         if let handle {
             vmm_shell_free(handle)
         }
@@ -596,10 +398,6 @@ final class ShellSession: ObservableObject {
 
     private func writeRawInput(_ text: String) {
         guard !text.isEmpty else { return }
-        if let vsock = vsockChannel {
-            vsock.sendInput(Data(text.utf8))
-            return
-        }
         guard let handle = shellHandle else { return }
         RustBridge.withBytes(text) { ptr, len in
             vmm_shell_input(handle, ptr, len)

@@ -33,7 +33,7 @@
 
 Most macOS Linux setups force a trade-off between headless CLI containers without a real desktop and heavy cross-platform emulators. **Virtual Machine Manager** pairs a **native macOS SwiftUI app** and a **Rust systems engine** to run real, OpenPGP-verified **Debian 13** desktop VMs with built-in **MCP** control for AI agents.
 
-- 🍎 **100% Native macOS (`Virtualization.framework`)** — Pure `SwiftUI` + `AppKit` built directly on Apple's hypervisor framework for Apple Silicon and Intel Macs. Zero Electron, zero QEMU emulation overhead, zero background daemon bloat.
+- 🍎 **100% Native macOS (`Virtualization.framework`)** — Pure `SwiftUI` + `AppKit` built directly on Apple's hypervisor framework for Apple Silicon and Intel Macs, with automatic `virtio-balloon` memory reclaim under macOS memory pressure. Zero Electron, zero QEMU emulation overhead, zero background daemon bloat.
 - 🦀 **Rust Core Engine** — A static Rust library (`libvirtual_machine_worker.a`) and bundled CLI/MCP worker handle OpenPGP Debian signature verification, APFS copy-on-write cloning and VM forking, SSH/VT terminal emulation, VirtIO serial console, and Borg backups.
 - 🌀 **OpenPGP-Verified Debian 13 (Trixie) Desktops** — Real Debian 13 XFCE desktops preconfigured with `sudo`, SSH, `python3`, `git`, and full Linux GUI app support (Anki, GnuCash, Vaultwarden, Firefox, Docker), isolated per app on native `ext4`.
 - 🤖 **First-Class MCP Server for AI Agents** — Point Claude Code, Claude Desktop, Cursor, Codex, or Antigravity at `virtual-machine-worker mcp` to give agents **13 native tools** including **AT-SPI2 semantic Linux GUI control** (`snapshot` → `click_element` → `wait_for`), SSH execution, in-VM source editing, localhost port forwarding, per-VM memory, and out-of-band VirtIO serial recovery.
@@ -145,9 +145,9 @@ Or point **Claude Desktop**, **Cursor**, **Codex**, or **Antigravity** at the wo
 
 | Tool | Capability |
 | :--- | :--- |
-| `virtual_machine_list` | Inspect golden snapshot readiness and all VMs (state, IP, CPU/RAM/disk, shares, backup & memory summary). |
+| `virtual_machine_list` | Inspect golden snapshot readiness and all VMs (state, IP, CPU/RAM/disk, `memoryBalloon`, shares, backup & memory summary). |
 | `virtual_machine_create` | Clone a fresh Debian 13 VM in `~10ms` via APFS copy-on-write or fork an existing VM (`cloneFrom`). |
-| `virtual_machine_control` | `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk), `protect`/`unprotect`, or `delete`. |
+| `virtual_machine_control` | `start`, `pause`, `resume`, `stop`, `rename`, `configure` (CPU/RAM/disk + live `memoryBalloon`), `protect`/`unprotect`, or `delete`. |
 | `virtual_machine_gui` | Semantic AT-SPI2 desktop & browser automation (`snapshot`, `click_element`, `wait_for`, keyboard/mouse, window focus, URL launch). |
 | `virtual_machine_exec` | Non-interactive SSH command execution with `cwd`, `env`, `stdin`, timeouts, or `background: true`. |
 | `virtual_machine_process` | Inspect `status`, tail `logs`, or `kill` background guest processes by PID. |

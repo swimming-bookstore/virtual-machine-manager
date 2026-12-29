@@ -52,19 +52,19 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_create",
-            "description": "Create an isolated Debian 13 Linux virtual machine using instant APFS copy-on-write cloning (from the verified Debian golden snapshot or forked via cloneFrom). Omit sharedFolders by default so code, builds, and tests stay sandboxed inside guest ext4 (/home/debian/<project>) isolated from the Mac host.",
+            "description": "Create an isolated Debian 13 Linux virtual machine using ~10ms APFS copy-on-write disk cloning from the shut-down golden Debian image (or forked via cloneFrom) and cold-boot it cleanly with any cpu, memoryGB, and diskGB (auto-expanding the LVM/ext4 root volume before waitForSsh returns; live RAM state belongs to per-VM pause/resume and virtual_machine_checkpoint). Omit sharedFolders by default so code, builds, and tests stay sandboxed inside guest ext4 (/home/debian/<project>) isolated from the Mac host.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Display name for the virtual machine (optional; auto-generated if omitted)." },
                     "cloneFrom": { "type": "string", "description": "Optional name or key of an existing stopped/paused VM to fork instead of the golden Debian snapshot." },
-                    "cpu": { "type": "integer", "description": "CPU core count (default: 2)." },
-                    "memoryGB": { "type": "integer", "description": "Memory in GiB (default: 2)." },
-                    "diskGB": { "type": "integer", "description": "Disk size in GiB (default: 20 for fresh Debian clones; sparse APFS image uses zero extra host storage until written)." },
+                    "cpu": { "type": "integer", "description": "CPU core count (default: 2; any supported core count cold-boots cleanly)." },
+                    "memoryGB": { "type": "integer", "description": "Memory in GiB (default: 2; any supported size cold-boots cleanly)." },
+                    "diskGB": { "type": "integer", "description": "Disk size in GiB (default: 20 for fresh Debian clones; sparse APFS image uses zero extra host storage until written and expands LVM/ext4 on boot before waitForSsh completes)." },
                     "sharedFolders": share_schema,
                     "deleteProtected": { "type": "boolean", "description": "Enable delete protection on the created VM so accidental 'delete' calls are blocked (default: true; pass false for disposable test VMs)." },
-                    "start": { "type": "boolean", "description": "Boot immediately in the background without opening a window (default: true)." },
-                    "waitForSsh": { "type": "boolean", "description": "When starting, wait until SSH is authenticated and return the guest IP (default: true)." }
+                    "start": { "type": "boolean", "description": "Boot immediately in Virtual Machine Manager just like a manual start (default: true)." },
+                    "waitForSsh": { "type": "boolean", "description": "When starting, wait until SSH is authenticated and first-boot cloud-init/root expansion has settled, then return the guest IP (default: true)." }
                 }
             }
         }),
@@ -84,6 +84,7 @@ pub(super) fn tool_definitions() -> Vec<Value> {
                     "cpu": { "type": "integer", "description": "CPU cores when action is 'configure' (requires stopped VM)." },
                     "memoryGB": { "type": "integer", "description": "Memory in GiB when action is 'configure' (requires stopped VM)." },
                     "diskGB": { "type": "integer", "description": "Disk size in GiB when action is 'configure' (requires stopped VM)." },
+                    "memoryBalloon": { "type": "boolean", "description": "Enable or disable dynamic VirtIO memory ballooning when action is 'configure' (live-toggleable while running, paused, or stopped)." },
                     "waitForSsh": { "type": "boolean", "description": "When starting or resuming, wait until SSH is ready (default: true)." }
                 },
                 "required": ["vm", "action"]
@@ -144,28 +145,41 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_files",
-            "description": "Write, batch-write, surgically edit, read, or list source files directly inside a running Debian VM's native ext4 disk (/home/debian/<project>) for isolated in-VM development, or explicitly upload/download files between macOS and Debian.",
+            "description": "Write, batch-write, surgically edit (exact target or line-bounded startLine..=endLine with optional anchor), read (full or startLine..=endLine with optional lineNumbers), grep, or list source files directly inside a running Debian VM's native ext4 disk (/home/debian/<project>) for isolated in-VM development, or explicitly upload/download files between macOS and Debian.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "vm": { "type": "string", "description": "Virtual machine name, key, or disk path." },
                     "action": {
                         "type": "string",
-                        "enum": ["read", "write", "write_batch", "edit", "list", "upload", "download"],
-                        "description": "File operation: 'write' (create/overwrite one guest file), 'write_batch' (atomically write multiple guest files in one SSH call), 'edit' (exact target->replacement edit in place on guest ext4), 'read' (read guest file), 'list' (list guest directory), 'upload' (Mac -> VM), or 'download' (VM -> Mac when user explicitly asks to export)."
+                        "enum": ["read", "grep", "write", "write_batch", "edit", "list", "upload", "download"],
+                        "description": "File operation: 'read' (read full guest file or 1-indexed startLine..=endLine slice with optional lineNumbers), 'grep' (search file or directory by regex/literal pattern with optional contextLines/glob/maxMatches), 'write' (create/overwrite one guest file), 'write_batch' (atomically write multiple guest files in one SSH call), 'edit' (exact target->replacement or line-bounded startLine+endLine+optional anchor edit in place on guest ext4), 'list' (list guest directory), 'upload' (Mac -> VM), or 'download' (VM -> Mac when user explicitly asks to export)."
                     },
-                    "guestPath": { "type": "string", "description": "Absolute path inside Debian (required for read/write/edit/upload/download; defaults to '/home/debian' on 'list'; omitted on 'write_batch')." },
+                    "guestPath": { "type": "string", "description": "Absolute path inside Debian (required for read/write/edit/upload/download; defaults to '/home/debian' on 'list' and 'grep'; omitted on 'write_batch')." },
+                    "startLine": { "type": "integer", "description": "1-indexed inclusive start line for 'read' or line-bounded 'edit'." },
+                    "endLine": { "type": "integer", "description": "1-indexed inclusive end line for 'read' or line-bounded 'edit'." },
+                    "lineNumbers": { "type": "boolean", "description": "Prefix each returned line with '<n>: ' on 'read' (default: false)." },
+                    "pattern": { "type": "string", "description": "Regex (or literal when fixedStrings=true) search pattern for 'grep'." },
+                    "fixedStrings": { "type": "boolean", "description": "Treat 'pattern' as a literal string instead of a regex on 'grep' (default: false)." },
+                    "ignoreCase": { "type": "boolean", "description": "Case-insensitive matching on 'grep' (default: false)." },
+                    "contextLines": { "type": "integer", "description": "Lines of before/after context per match on 'grep' (default: 0, max: 20)." },
+                    "maxMatches": { "type": "integer", "description": "Maximum matches returned by 'grep' (default: 50, max: 500)." },
+                    "glob": { "type": "string", "description": "Optional filename glob filter for directory 'grep' (e.g. '*.rs', '*.ts')." },
                     "content": { "type": "string", "description": "UTF-8 file content (required for 'write')." },
-                    "target": { "type": "string", "description": "Exact existing string to replace inside guestPath (for 'edit' when 'edits' is not used)." },
-                    "replacement": { "type": "string", "description": "Replacement string for 'target' (for 'edit')." },
+                    "target": { "type": "string", "description": "Exact existing string to replace inside guestPath (for 'edit' when 'startLine'/'endLine' and 'edits' are not used)." },
+                    "anchor": { "type": "string", "description": "Optional safety substring that must appear inside startLine..=endLine for line-bounded 'edit'." },
+                    "replacement": { "type": "string", "description": "Replacement string for 'target' or 'startLine'..'endLine' (for 'edit')." },
                     "edits": {
                         "type": "array",
-                        "description": "Multiple non-overlapping {target, replacement} edits to apply atomically to guestPath (for 'edit').",
+                        "description": "Multiple non-overlapping edits to apply atomically to guestPath (for 'edit'): each item uses either {target, replacement} or {startLine, endLine, replacement, anchor?}.",
                         "items": {
                             "type": "object",
-                            "required": ["target", "replacement"],
+                            "required": ["replacement"],
                             "properties": {
                                 "target": { "type": "string" },
+                                "startLine": { "type": "integer" },
+                                "endLine": { "type": "integer" },
+                                "anchor": { "type": "string" },
                                 "replacement": { "type": "string" }
                             }
                         }
@@ -270,16 +284,24 @@ pub(super) fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "virtual_machine_gui",
-            "description": "Browser-tool-style semantic GUI control for any website or Linux desktop app inside a running Debian VM: 'snapshot' returns a live PNG screenshot + AT-SPI2 interactive element tree + open windows; 'click_element' finds any button/link/input by label & role, auto-scrolls it into view, and clicks it; 'wait_for' waits for a window title, UI element, or completed download in ~/Downloads; plus low-level click/double_click/move/scroll/type/key/windows/focus/close/open_url.",
+            "description": "Browser-tool-style semantic GUI control for any website or Linux desktop app inside a running Debian VM: 'snapshot' returns a live PNG screenshot + AT-SPI2 interactive element tree + open windows; 'click_element' finds any button/link/input by label & role, auto-scrolls it into view, and clicks it; 'wait_for' waits for a window title, UI element, or completed download in ~/Downloads; 'batch' executes a multi-step sequence (click_element, wait_ms, type, key, screenshot, etc.) in one tool call; plus low-level click/double_click/move/scroll/type/key/windows/focus/close/open_url.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "vm": { "type": "string", "description": "Virtual machine name, key, or disk path." },
                     "action": {
                         "type": "string",
-                        "enum": ["snapshot", "screenshot", "elements", "click_element", "wait_for", "click", "double_click", "move", "scroll", "type", "key", "windows", "focus", "close", "open_url"],
+                        "enum": ["snapshot", "screenshot", "elements", "click_element", "wait_for", "wait_ms", "batch", "click", "double_click", "move", "scroll", "type", "key", "windows", "focus", "close", "open_url"],
                         "description": "GUI action to perform inside the VM."
                     },
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered sequence of GUI step objects for 'batch' (max 30). Each step uses {action, ...} (e.g. {action:'click_element', name:'Save'}, {action:'wait_ms', ms:300}, {action:'screenshot'}) or single-key shorthand ({click_element:{name:'Save'}}, {wait_ms:300}, {screenshot:true}).",
+                        "items": { "type": "object" }
+                    },
+                    "stopOnError": { "type": "boolean", "description": "Stop executing remaining 'batch' steps on the first error (default: true)." },
+                    "stepDelayMs": { "type": "integer", "description": "Default pause in ms between consecutive non-wait 'batch' steps (default: 150, max: 5000)." },
+                    "ms": { "type": "integer", "description": "Sleep duration in ms for 'wait_ms' (default: 300, range: 10..30000)." },
                     "name": { "type": "string", "description": "Element label/text to match for 'click_element' or 'wait_for' (exact match preferred over substring)." },
                     "role": { "type": "string", "description": "Optional element role filter (e.g. 'button', 'link', 'input', 'tab', 'menu', 'heading')." },
                     "app": { "type": "string", "description": "Optional application name filter (e.g. 'Firefox', 'Anki')." },

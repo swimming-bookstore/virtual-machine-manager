@@ -32,7 +32,15 @@ if [ -x /usr/libexec/PlistBuddy ] && [ -f "$APP/Contents/Info.plist" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
   if [ -z "${APPLE_SIGN_IDENTITY:-}" ]; then
-    codesign --force --deep --sign - --entitlements virtual-machine-manager.entitlements "$APP"
+    for nested_bin in \
+      "$APP"/Contents/Resources/plugins/*/bin/* \
+      "$APP/Contents/Resources/antigravity/virtual-machine-manager/bin/virtual-machine-worker" \
+      "$APP/Contents/MacOS/virtual-machine-worker"; do
+      if [ -f "$nested_bin" ]; then
+        codesign --force --sign - "$nested_bin"
+      fi
+    done
+    codesign --force --sign - --entitlements virtual-machine-manager.entitlements "$APP"
   fi
 fi
 

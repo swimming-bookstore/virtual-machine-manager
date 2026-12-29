@@ -460,20 +460,59 @@ fn handle_control(inner: &Inner, req: &Value) -> Result<Value> {
             let cpu = opt_u32(req, "cpu");
             let memory_gb = opt_u32(req, "memoryGB").or_else(|| opt_u32(req, "memory_gb"));
             let disk_gb = opt_u64(req, "diskGB").or_else(|| opt_u64(req, "disk_gb"));
+            let memory_balloon = req
+                .get("memoryBalloon")
+                .or_else(|| req.get("memory_balloon"))
+                .and_then(Value::as_bool);
             let shares = match parse_shares(req) {
                 Ok(s) => s,
                 Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
             };
-            let shares_only =
-                cpu.is_none() && memory_gb.is_none() && disk_gb.is_none() && shares.is_some();
+            let offline_hw = cpu.is_some() || memory_gb.is_some() || disk_gb.is_some();
 
-            if shares_only && crate::share::has_mux_marker(Path::new(&entry.disk)) {
-                if let Some(items) = shares.as_deref() {
-                    if let Err(err) = crate::share::save(Path::new(&entry.disk), items) {
-                        return Ok(json!({"ok": false, "error": err.to_string()}));
+            if !offline_hw && (shares.is_some() || memory_balloon.is_some()) {
+                if shares.is_none() {
+                    if let Some(enabled) = memory_balloon {
+                        if let Err(err) =
+                            snapshot::set_memory_balloon_enabled(Path::new(&entry.disk), enabled)
+                        {
+                            return Ok(json!({"ok": false, "error": err.to_string()}));
+                        }
                     }
+                    let post = ask_host(
+                        inner,
+                        json!({
+                            "op": "reload-balloon",
+                            "disk": entry.disk,
+                        }),
+                    )?;
+                    if !host_ok(&post) {
+                        return Ok(post);
+                    }
+                    return Ok(attach_machine_to_reply(&inner.support, &entry.disk, &post));
                 }
-                return sync_shares_with_host(inner, &entry.disk);
+                if crate::share::has_mux_marker(Path::new(&entry.disk)) {
+                    if let Some(enabled) = memory_balloon {
+                        if let Err(err) =
+                            snapshot::set_memory_balloon_enabled(Path::new(&entry.disk), enabled)
+                        {
+                            return Ok(json!({"ok": false, "error": err.to_string()}));
+                        }
+                        let _ = ask_host(
+                            inner,
+                            json!({
+                                "op": "reload-balloon",
+                                "disk": entry.disk,
+                            }),
+                        );
+                    }
+                    if let Some(items) = shares.as_deref() {
+                        if let Err(err) = crate::share::save(Path::new(&entry.disk), items) {
+                            return Ok(json!({"ok": false, "error": err.to_string()}));
+                        }
+                    }
+                    return sync_shares_with_host(inner, &entry.disk);
+                }
             }
 
             let pre = ask_host(
@@ -502,10 +541,17 @@ fn handle_control(inner: &Inner, req: &Value) -> Result<Value> {
             ) {
                 return Ok(json!({"ok": false, "error": err.to_string()}));
             }
+            if let Some(enabled) = memory_balloon {
+                if let Err(err) =
+                    snapshot::set_memory_balloon_enabled(Path::new(&entry.disk), enabled)
+                {
+                    return Ok(json!({"ok": false, "error": err.to_string()}));
+                }
+            }
             let post = ask_host(
                 inner,
                 json!({
-                    "op": "refresh",
+                    "op": if memory_balloon.is_some() { "reload-balloon" } else { "refresh" },
                     "disk": entry.disk,
                 }),
             )?;
