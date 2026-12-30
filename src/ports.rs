@@ -3,11 +3,12 @@
 //! Supervised live by `GuestSession` on macOS whenever the VM is running and SSH-ready,
 //! and exposed over MCP by the bundled `vmm-ports` plugin (`virtual_machine_port_forward`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand};
@@ -30,6 +31,134 @@ pub struct PortForwardRule {
     pub label: String,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PortForwardConflictOwner {
+    pub disk: String,
+    #[serde(rename = "machineName")]
+    pub machine_name: String,
+    #[serde(rename = "hostPort")]
+    pub host_port: u16,
+    #[serde(rename = "guestPort")]
+    pub guest_port: u16,
+}
+
+/// Returns another VM in `vmm_dir` that currently has `host_port` enabled
+/// (with both global and per-VM `vmm-ports` plugin enabled), if any.
+pub fn active_owner(
+    vmm_dir: &Path,
+    host_port: u16,
+    excluding_disk: &Path,
+) -> Option<PortForwardConflictOwner> {
+    if host_port == 0 {
+        return None;
+    }
+    let machines = crate::snapshot::list_machines(vmm_dir);
+    for machine in machines {
+        let machine_disk = Path::new(&machine.disk);
+        if machine_disk == excluding_disk {
+            continue;
+        }
+        if !crate::plugin::is_enabled_or_default(vmm_dir, machine_disk, PLUGIN_ID) {
+            continue;
+        }
+        if let Some(rule) = load(machine_disk)
+            .into_iter()
+            .find(|r| r.host_port == host_port && r.enabled)
+        {
+            return Some(PortForwardConflictOwner {
+                disk: machine.disk,
+                machine_name: machine.name,
+                host_port: rule.host_port,
+                guest_port: rule.guest_port,
+            });
+        }
+    }
+    None
+}
+
+/// Pauses any enabled rules on `disk` whose Mac port is already enabled on another VM
+/// in `vmm_dir` before re-enabling the per-VM `vmm-ports` plugin on `disk`.
+/// Returns `(saved_rules, changed)`.
+pub fn pause_conflicting_rules_before_plugin_enable(
+    vmm_dir: &Path,
+    disk: &Path,
+) -> Result<(Vec<PortForwardRule>, bool)> {
+    if disk.as_os_str().is_empty() || !disk.is_file() {
+        return Ok((Vec::new(), false));
+    }
+    let mut rules = load(disk);
+    let mut changed = false;
+    for rule in &mut rules {
+        if rule.enabled && active_owner(vmm_dir, rule.host_port, disk).is_some() {
+            rule.enabled = false;
+            changed = true;
+        }
+    }
+    if changed {
+        let saved = save_with_options(disk, &rules, false)?;
+        return Ok((saved, true));
+    }
+    Ok((rules, false))
+}
+
+/// Parse listening TCP ports (state `0A`) from Linux `/proc/net/tcp` and `/proc/net/tcp6` text,
+/// excluding SSH port 22, sorted ascending with duplicates removed.
+pub fn parse_proc_net_listening_ports(content: &str) -> Vec<u16> {
+    let mut found = BTreeSet::new();
+    for line in content.lines() {
+        let mut cols = line.split_whitespace();
+        let _sl = cols.next();
+        let Some(local_addr) = cols.next() else {
+            continue;
+        };
+        let _rem_addr = cols.next();
+        let Some(state) = cols.next() else {
+            continue;
+        };
+        if !state.eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some((_, hex_port)) = local_addr.rsplit_once(':') else {
+            continue;
+        };
+        if let Ok(port) = u16::from_str_radix(hex_port, 16) {
+            if port > 0 && port != 22 {
+                found.insert(port);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Read listening guest TCP ports from `/proc/net/tcp` and `/proc/net/tcp6` over the VM's
+/// isolated SSH key.
+pub fn probe_listening_guest_ports(disk: &Path, ip: &str) -> Vec<u16> {
+    let trimmed_ip = ip.trim();
+    if disk.as_os_str().is_empty() || trimmed_ip.is_empty() {
+        return Vec::new();
+    }
+    let Some(key) = crate::ssh::private_key(disk) else {
+        return Vec::new();
+    };
+    let mut cmd =
+        crate::ssh::isolated_ssh_command_for_disk(Some(disk), &key, crate::ssh::ssh_port(), 8);
+    cmd.args([
+        "--",
+        &crate::ssh::target_user_host(trimmed_ip),
+        "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null",
+    ])
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_proc_net_listening_ports(&text)
 }
 
 fn default_enabled() -> bool {
@@ -369,6 +498,9 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
         "list" => Ok(build_status(vmm_dir, &entry.name, disk, false)),
         "enable_vm" | "disable_vm" => {
             let turn_on = action == "enable_vm";
+            if turn_on {
+                let _ = pause_conflicting_rules_before_plugin_enable(vmm_dir, disk);
+            }
             crate::plugin::set_machine_enabled(vmm_dir, disk, PLUGIN_ID, turn_on)?;
             let live_synced = sync_live_if_running(vmm_dir, &entry.key)?;
             Ok(build_status(vmm_dir, &entry.name, disk, live_synced))
@@ -676,6 +808,87 @@ mod tests {
             assert!(!is_host_port_available(p4));
             drop(v6_loop);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_proc_net_listening_ports_filters_listen_and_excludes_ssh() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100
+   1: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000  1000        0 101
+   2: 00000000:1F90 00000000:0000 01 00000000:00000000 00:00000000  1000        0 102
+   3: 00000000000000000000000000000000:1538 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000 1000 0 103
+   4: 0100007F:0BB8 00000000:0000 0A 00000000:00000000 00:00000000  1000        0 104
+";
+        assert_eq!(parse_proc_net_listening_ports(sample), vec![3000, 5432]);
+    }
+
+    #[test]
+    fn cross_vm_active_owner_and_pause_conflicts() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vmm-ports-xvm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vm_a_dir = dir.join("machines").join("alpha");
+        let vm_b_dir = dir.join("machines").join("beta");
+        fs::create_dir_all(&vm_a_dir)?;
+        fs::create_dir_all(&vm_b_dir)?;
+        let disk_a = vm_a_dir.join("disk.img");
+        let disk_b = vm_b_dir.join("disk.img");
+        fs::write(&disk_a, b"disk-a")?;
+        fs::write(&disk_b, b"disk-b")?;
+
+        save(
+            &disk_a,
+            &[
+                PortForwardRule {
+                    host_port: 8080,
+                    guest_port: 3000,
+                    label: String::new(),
+                    enabled: true,
+                },
+                PortForwardRule {
+                    host_port: 5432,
+                    guest_port: 5432,
+                    label: String::new(),
+                    enabled: true,
+                },
+            ],
+        )?;
+        save(
+            &disk_b,
+            &[
+                PortForwardRule {
+                    host_port: 8080,
+                    guest_port: 8000,
+                    label: String::new(),
+                    enabled: true,
+                },
+                PortForwardRule {
+                    host_port: 9000,
+                    guest_port: 9000,
+                    label: String::new(),
+                    enabled: true,
+                },
+            ],
+        )?;
+
+        let owner = active_owner(&dir, 8080, &disk_b).expect("alpha owns 8080");
+        assert_eq!(owner.disk, disk_a.display().to_string());
+        assert_eq!(owner.host_port, 8080);
+        assert_eq!(owner.guest_port, 3000);
+        assert!(active_owner(&dir, 9000, &disk_b).is_none());
+
+        let (saved_b, changed) = pause_conflicting_rules_before_plugin_enable(&dir, &disk_b)?;
+        assert!(changed);
+        assert_eq!(saved_b.len(), 2);
+        assert!(!saved_b.iter().find(|r| r.host_port == 8080).unwrap().enabled);
+        assert!(saved_b.iter().find(|r| r.host_port == 9000).unwrap().enabled);
+
+        // Second call is a no-op.
+        let (_, changed_again) = pause_conflicting_rules_before_plugin_enable(&dir, &disk_b)?;
+        assert!(!changed_again);
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

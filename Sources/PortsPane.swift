@@ -4,7 +4,7 @@ import AppKit
 
 // MARK: - Cross-VM Port Forward Conflict Coordinator (Strict Non-Mutating Block)
 
-struct PortForwardConflictOwner: Equatable {
+struct PortForwardConflictOwner: Equatable, Decodable {
     let disk: String
     let machineName: String
     let hostPort: Int
@@ -24,38 +24,14 @@ enum PortForwardConflict {
         excludingDisk: String,
         in dir: URL = SupportDir.url
     ) -> PortForwardConflictOwner? {
-        guard VMMPluginsBridge.isToolInstalledGlobally(.ports) else { return nil }
-        let machines = Worker.status(dir: dir).machines
-        for machine in machines where machine.disk != excludingDisk {
-            guard VMMPluginsBridge.isToolEnabled(.ports, for: machine.disk) else { continue }
-            let items = Worker.ports(disk: URL(fileURLWithPath: machine.disk))
-            if let rule = items.first(where: { $0.hostPort == hostPort && $0.enabled }) {
-                return PortForwardConflictOwner(
-                    disk: machine.disk,
-                    machineName: machine.name,
-                    hostPort: rule.hostPort,
-                    guestPort: rule.guestPort
-                )
-            }
-        }
-        return nil
+        Worker.portConflictOwner(hostPort: hostPort, excludingDisk: excludingDisk, dir: dir)
     }
 
     /// Pauses any enabled rules on `disk` whose Mac port is already enabled on another VM
     /// before re-enabling the per-VM `Port Forwards` plugin on `disk`.
     static func pauseConflictingRulesBeforePluginEnable(on disk: String, in dir: URL = SupportDir.url) {
         guard !disk.isEmpty else { return }
-        let url = URL(fileURLWithPath: disk)
-        var rules = Worker.ports(disk: url)
-        var changed = false
-        for idx in rules.indices where rules[idx].enabled {
-            if activeOwner(of: rules[idx].hostPort, excludingDisk: disk, in: dir) != nil {
-                rules[idx].enabled = false
-                changed = true
-            }
-        }
-        if changed {
-            _ = Worker.savePorts(disk: url, items: rules, checkHost: false)
+        if Worker.pauseConflictingPorts(disk: URL(fileURLWithPath: disk), dir: dir) {
             NotificationCenter.default.post(name: .vmmPortsChanged, object: disk)
         }
     }
@@ -454,58 +430,20 @@ struct MachinePortsView: View {
         _ = commit(updated)
     }
 
-    /// Reads listening guest TCP ports from `/proc/net/tcp` and `/proc/net/tcp6` over the VM's isolated SSH key.
+    /// Reads listening guest TCP ports from `/proc/net/tcp` and `/proc/net/tcp6` over the VM's isolated SSH key via Rust.
     static func probeListeningGuestPorts(
         disk: String,
         ip: String,
         completion: @escaping ([Int]) -> Void
     ) {
         let trimmedIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !disk.isEmpty,
-              !trimmedIP.isEmpty,
-              let tunnelArgv = Worker.sshTunnelArgv(
-                  disk: URL(fileURLWithPath: disk),
-                  ip: trimmedIP,
-                  hostPort: 65535,
-                  guestPort: 65535
-              ) else {
+        guard !disk.isEmpty, !trimmedIP.isEmpty else {
             DispatchQueue.main.async { completion([]) }
             return
         }
-
-        // Strip `-N` and `-L <spec>` from tunnel argv and run `cat /proc/net/tcp /proc/net/tcp6`.
-        var sshArgs: [String] = []
-        var skipNext = false
-        for tok in tunnelArgv {
-            if skipNext {
-                skipNext = false
-                continue
-            }
-            if tok == "-N" { continue }
-            if tok == "-L" {
-                skipNext = true
-                continue
-            }
-            sshArgs.append(tok)
-        }
-        sshArgs.append("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null")
-
+        let diskURL = URL(fileURLWithPath: disk)
         DispatchQueue.global(qos: .utility).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            proc.arguments = sshArgs
-            let outPipe = Pipe()
-            proc.standardInput = FileHandle.nullDevice
-            proc.standardOutput = outPipe
-            proc.standardError = FileHandle.nullDevice
-            var parsedPorts: [Int] = []
-            if (try? proc.run()) != nil {
-                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                if proc.terminationStatus == 0, let text = String(data: data, encoding: .utf8) {
-                    parsedPorts = Self.parseProcNetListeningPorts(text)
-                }
-            }
+            let parsedPorts = Worker.probeListeningGuestPorts(disk: diskURL, ip: trimmedIP)
             DispatchQueue.main.async {
                 completion(parsedPorts)
             }
@@ -535,18 +473,7 @@ struct MachinePortsView: View {
     }
 
     static func parseProcNetListeningPorts(_ content: String) -> [Int] {
-        var found: Set<Int> = []
-        for line in content.split(separator: "\n") {
-            let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            // Format: sl local_address rem_address st ...
-            guard cols.count >= 4, cols[3].uppercased() == "0A" else { continue }
-            let localParts = cols[1].split(separator: ":")
-            guard localParts.count == 2,
-                  let port = Int(localParts[1], radix: 16),
-                  port > 0, port <= 65535, port != 22 else { continue }
-            found.insert(port)
-        }
-        return found.sorted()
+        RustBridge.parseProcNetListeningPorts(content)
     }
 
     private func openInBrowser(hostPort: Int) {

@@ -84,6 +84,9 @@ vmm_str64_t vmm_step_status(vmm_str64_t id, vmm_str64_t state);
 vmm_str64_t vmm_format_bytes(double bytes);
 double vmm_storage_min_center_x(double width, int64_t minimum, int64_t maximum, double min_width, double max_width, double knob_inset, double min_gap);
 double vmm_clamped_panel_width(double width, double container_width, double min_width, double max_width, double min_main_width);
+vmm_str64_t vmm_settings_tab_load(const uint8_t *dir_ptr, size_t dir_len);
+bool vmm_settings_tab_save(const uint8_t *dir_ptr, size_t dir_len, const uint8_t *tab_ptr, size_t tab_len);
+vmm_buf_t vmm_parse_proc_net_ports(const uint8_t *text_ptr, size_t text_len);
 
 VmmDownload *vmm_download_start(const uint8_t *dir_ptr, size_t dir_len, bool rebuild, vmm_notify_fn notify, uint64_t ctx);
 vmm_buf_t vmm_download_poll(VmmDownload *dl, bool *out_done, int32_t *out_status);

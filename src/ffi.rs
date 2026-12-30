@@ -294,20 +294,28 @@ pub unsafe extern "C" fn vmm_call(req_ptr: *const u8, req_len: usize) -> VmmBuf 
                     ip,
                 },
                 FfiRequest::Ports {
+                    dir,
                     disk,
                     ports,
                     active_only,
                     check_host,
                     check_host_port,
+                    conflict_host_port,
+                    pause_conflicts,
+                    probe_guest_ip,
                     tunnel_ip,
                     host_port,
                     guest_port,
                 } => Action::Ports {
+                    dir: dir.filter(|s| !s.is_empty()).map(PathBuf::from),
                     disk: PathBuf::from(disk),
                     ports,
                     active_only,
                     check_host,
                     check_host_port,
+                    conflict_host_port,
+                    pause_conflicts,
+                    probe_guest_ip,
                     tunnel_ip,
                     host_port,
                     guest_port,
@@ -695,6 +703,46 @@ pub extern "C" fn vmm_clamped_panel_width(
     min_main_width: f64,
 ) -> f64 {
     ui::clamped_side_panel_width(width, container_width, min_width, max_width, min_main_width)
+}
+
+/// Load persisted App Settings tab (`"ports"` or `"plugins"`) from `<dir>/settings-ui.json`.
+///
+/// # Safety
+/// `dir_ptr` must be valid for reads of `dir_len` bytes when `dir_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_settings_tab_load(dir_ptr: *const u8, dir_len: usize) -> VmmStr64 {
+    let dir = unsafe { borrow_str(dir_ptr, dir_len) };
+    VmmStr64::new(ui::load_settings_tab(Path::new(dir.as_ref())))
+}
+
+/// Persist App Settings tab (`"ports"` or `"plugins"`) atomically to `<dir>/settings-ui.json`.
+///
+/// # Safety
+/// `dir_ptr`/`tab_ptr` must be valid for reads of `dir_len`/`tab_len` bytes when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_settings_tab_save(
+    dir_ptr: *const u8,
+    dir_len: usize,
+    tab_ptr: *const u8,
+    tab_len: usize,
+) -> bool {
+    let dir = unsafe { borrow_str(dir_ptr, dir_len) };
+    let tab = unsafe { borrow_str(tab_ptr, tab_len) };
+    ui::save_settings_tab(Path::new(dir.as_ref()), tab.as_ref()).is_ok()
+}
+
+/// Parse listening TCP ports from `/proc/net/tcp{,6}` text, returning a JSON array of port numbers.
+///
+/// # Safety
+/// `text_ptr` must be valid for reads of `text_len` bytes when `text_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn vmm_parse_proc_net_ports(text_ptr: *const u8, text_len: usize) -> VmmBuf {
+    let text = unsafe { borrow_str(text_ptr, text_len) };
+    let ports = crate::ports::parse_proc_net_listening_ports(text.as_ref());
+    VmmBuf::from_string(
+        0,
+        serde_json::to_string(&ports).unwrap_or_else(|_| "[]".to_string()),
+    )
 }
 
 // MARK: - Channel-Driven Async Download, Interactive Shell PTY, and ControlServer Handles
@@ -1637,6 +1685,7 @@ enum FfiRequest {
         ip: Option<String>,
     },
     Ports {
+        dir: Option<String>,
         #[serde(default)]
         disk: String,
         ports: Option<Vec<crate::ports::PortForwardRule>>,
@@ -1646,6 +1695,12 @@ enum FfiRequest {
         check_host: bool,
         #[serde(rename = "checkHostPort")]
         check_host_port: Option<u16>,
+        #[serde(rename = "conflictHostPort")]
+        conflict_host_port: Option<u16>,
+        #[serde(default, rename = "pauseConflicts")]
+        pause_conflicts: bool,
+        #[serde(rename = "probeGuestIP")]
+        probe_guest_ip: Option<String>,
         #[serde(rename = "tunnelIP")]
         tunnel_ip: Option<String>,
         #[serde(rename = "hostPort")]

@@ -17,35 +17,12 @@ enum AppSettingsTab: String, CaseIterable, Identifiable {
         }
     }
 
-    private static let configFilename = "settings-ui.json"
-
-    private static func configURL(in dir: URL = SupportDir.url) -> URL {
-        dir.appendingPathComponent(configFilename)
-    }
-
     static func loadPersisted(in dir: URL = SupportDir.url) -> AppSettingsTab {
-        let url = configURL(in: dir)
-        guard let data = try? Data(contentsOf: url),
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
-              let raw = dict["selectedTab"],
-              let tab = AppSettingsTab(rawValue: raw) else {
-            return .ports
-        }
-        return tab
+        AppSettingsTab(rawValue: RustBridge.loadSettingsTab(dir: dir)) ?? .ports
     }
 
     static func savePersisted(_ tab: AppSettingsTab, in dir: URL = SupportDir.url) {
-        let url = configURL(in: dir)
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let data = try JSONSerialization.data(
-                withJSONObject: ["selectedTab": tab.rawValue],
-                options: [.sortedKeys]
-            )
-            try data.write(to: url, options: .atomic)
-        } catch {
-            // Non-fatal UI preference write failure.
-        }
+        _ = RustBridge.saveSettingsTab(tab.rawValue, dir: dir)
     }
 }
 
@@ -1169,19 +1146,7 @@ struct AppSettingsPortsPane: View {
     }
 
     private func activeOwnerInLibrary(of hostPort: Int, excludingDisk: String) -> PortForwardConflictOwner? {
-        guard globalPortsEnabled else { return nil }
-        for machine in library.machines where machine.disk != excludingDisk {
-            guard machinePluginByDisk[machine.disk] ?? true else { continue }
-            if let rule = (rulesByDisk[machine.disk] ?? []).first(where: { $0.hostPort == hostPort && $0.enabled }) {
-                return PortForwardConflictOwner(
-                    disk: machine.disk,
-                    machineName: machine.name,
-                    hostPort: rule.hostPort,
-                    guestPort: rule.guestPort
-                )
-            }
-        }
-        return PortForwardConflict.activeOwner(of: hostPort, excludingDisk: excludingDisk)
+        PortForwardConflict.activeOwner(of: hostPort, excludingDisk: excludingDisk)
     }
 
     private func addForward() {
