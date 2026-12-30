@@ -2044,12 +2044,29 @@ func testSidePanelStateAndSharedShellSlot() throws {
             "pauseConflictingRulesBeforePluginEnable preserves non-conflicting 3000 on anki"
         )
 
-        // Close and reopen Settings (verifies isReleasedWhenClosed == false and zoom button across reopen).
+        // Close and reopen Settings (verifies isReleasedWhenClosed == false, hidden-window state on close,
+        // tab persistence even when first opened via `All…` (`show(tab: .ports)`), and zoom button across reopen).
+        try clickProbe("settings-tab-plugins", in: prodWin)
+        pumpMainRunLoop(0.08)
+        try checkEqual(
+            AppSettingsTab.loadPersisted(),
+            .plugins,
+            "Clicking Plugins in Settings persists selection even when first opened via All… (tab: .ports)"
+        )
+        try clickProbe("settings-tab-ports", in: prodWin)
+        pumpMainRunLoop(0.08)
+        try checkEqual(
+            AppSettingsTab.loadPersisted(),
+            .ports,
+            "Clicking Port Forwards in Settings persists selection back to .ports"
+        )
         controller.close()
         pumpMainRunLoop(0.05)
+        try check(!prodWin.isVisible, "Closing Settings window sets isVisible == false so background SSH timer stops")
         guard let reopenedWin = controller.show(library: e2eLib, tab: .ports, activateApp: false) else {
             throw CheckError(description: "AppSettingsWindowController failed to reopen Settings window")
         }
+        try check(reopenedWin.isVisible, "Reopening Settings window restores isVisible == true")
         try check(reopenedWin === prodWin, "Settings window reuses single AppSettingsWindow instance across close/reopen")
         try clickProbe("settings-ports-filter-active", in: reopenedWin)
         try pumpAndAssertEveryFrame(reopenedWin, duration: 0.24, context: "Reopened SettingsWindow: All -> Active")

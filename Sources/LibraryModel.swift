@@ -14,6 +14,8 @@ extension Notification.Name {
     static let vmmSelectInspectorTool = Notification.Name("VMMSelectInspectorTool")
     /// App Settings (`⌘,`): select a specific settings tab (`AppSettingsTab.rawValue`).
     static let vmmSelectSettingsTab = Notification.Name("VMMSelectSettingsTab")
+    /// App Settings (`⌘,`): broadcast whenever the Settings window is presented or re-shown.
+    static let vmmSettingsWindowDidShow = Notification.Name("VMMSettingsWindowDidShow")
     /// Menu bar / Top bar: ask the visible guest pane for `object` (disk path) to confirm Stop.
     static let vmmRequestStop = Notification.Name("VMMRequestStop")
     /// Broadcast when global or per-VM plugin enablement or installation changes.

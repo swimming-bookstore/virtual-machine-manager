@@ -44,6 +44,27 @@ pub struct PortForwardConflictOwner {
     pub guest_port: u16,
 }
 
+/// Returns all Mac ports currently enabled on other VMs in `vmm_dir`
+/// (whose global and per-VM `vmm-ports` plugin is enabled).
+pub fn active_host_ports_on_other_vms(vmm_dir: &Path, excluding_disk: &Path) -> HashSet<u16> {
+    let mut active = HashSet::new();
+    for machine in crate::snapshot::list_machines(vmm_dir) {
+        let machine_disk = Path::new(&machine.disk);
+        if machine_disk == excluding_disk {
+            continue;
+        }
+        if !crate::plugin::is_enabled_or_default(vmm_dir, machine_disk, PLUGIN_ID) {
+            continue;
+        }
+        for rule in load(machine_disk) {
+            if rule.enabled && rule.host_port > 0 {
+                active.insert(rule.host_port);
+            }
+        }
+    }
+    active
+}
+
 /// Returns another VM in `vmm_dir` that currently has `host_port` enabled
 /// (with both global and per-VM `vmm-ports` plugin enabled), if any.
 pub fn active_owner(
@@ -368,6 +389,9 @@ fn normalize_loaded(items: Vec<PortForwardRule>) -> Vec<PortForwardRule> {
 
 pub fn clone_vm_ports(vmm_dir: &Path, from_vm: &str, to_vm: &str) {
     crate::plugin::clone_sidecar_file(vmm_dir, FILE, from_vm, to_vm);
+    if let Ok(dst_m) = crate::snapshot::resolve_machine(vmm_dir, to_vm) {
+        let _ = pause_conflicting_rules_before_plugin_enable(vmm_dir, Path::new(&dst_m.disk));
+    }
 }
 
 pub fn tool_definition() -> Value {
@@ -415,8 +439,21 @@ pub fn tool_definition() -> Value {
     })
 }
 
+#[cfg(test)]
 pub(crate) fn choose_free_host_port(existing: &[PortForwardRule], preferred: u16) -> Result<u16> {
-    let taken: HashSet<u16> = existing.iter().map(|r| r.host_port).collect();
+    choose_free_host_port_in(None, None, existing, preferred)
+}
+
+pub(crate) fn choose_free_host_port_in(
+    vmm_dir: Option<&Path>,
+    excluding_disk: Option<&Path>,
+    existing: &[PortForwardRule],
+    preferred: u16,
+) -> Result<u16> {
+    let mut taken: HashSet<u16> = existing.iter().map(|r| r.host_port).collect();
+    if let (Some(dir), Some(excl)) = (vmm_dir, excluding_disk) {
+        taken.extend(active_host_ports_on_other_vms(dir, excl));
+    }
     if preferred > 0 && !taken.contains(&preferred) && is_host_port_available(preferred) {
         return Ok(preferred);
     }
@@ -514,21 +551,39 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
             }
             let explicit_host = parse_port_arg(args, "hostPort", "host_port")?;
             let explicit_guest = parse_port_arg(args, "guestPort", "guest_port")?;
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             let mut items = load(disk);
             let (host_port, guest_port) = match (explicit_host, explicit_guest) {
                 (Some(h), Some(g)) => (h, g),
                 (Some(h), None) => (h, h),
                 (None, Some(g)) => {
-                    if let Some(existing) = items.iter().find(|r| r.guest_port == g) {
+                    if let Some(existing) = items.iter().find(|r| {
+                        r.guest_port == g
+                            && (!enabled
+                                || r.enabled
+                                || active_owner(vmm_dir, r.host_port, disk).is_none())
+                    }) {
                         (existing.host_port, g)
                     } else {
-                        (choose_free_host_port(&items, g)?, g)
+                        (
+                            choose_free_host_port_in(Some(vmm_dir), Some(disk), &items, g)?,
+                            g,
+                        )
                     }
                 }
                 (None, None) => {
                     bail!("Provide 'guestPort' and/or 'hostPort' (1..65535) for '{action}'")
                 }
             };
+            if enabled {
+                if let Some(owner) = active_owner(vmm_dir, host_port, disk) {
+                    bail!(
+                        "Mac port {host_port} is already enabled on '{}'. Omit 'hostPort' to auto-assign a free Mac port, pass 'enabled': false to save it paused, or turn off port {host_port} on '{}' first.",
+                        owner.machine_name,
+                        owner.machine_name
+                    );
+                }
+            }
             let label = args
                 .get("label")
                 .or_else(|| args.get("note"))
@@ -537,7 +592,6 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
 
             let was_already_enabled = items
                 .iter()
@@ -611,7 +665,17 @@ pub fn dispatch_tool(vmm_dir: &Path, args: &Value) -> Result<Value> {
             let Some(target) = items.iter_mut().find(|r| r.host_port == host_port) else {
                 bail!("No port forward on Mac port {host_port} for '{}'.", entry.name);
             };
-            target.enabled = explicit.unwrap_or(!target.enabled);
+            let next_enabled = explicit.unwrap_or(!target.enabled);
+            if next_enabled {
+                if let Some(owner) = active_owner(vmm_dir, host_port, disk) {
+                    bail!(
+                        "Mac port {host_port} is already enabled on '{}'. Turn off port {host_port} on '{}' first.",
+                        owner.machine_name,
+                        owner.machine_name
+                    );
+                }
+            }
+            target.enabled = next_enabled;
             save_with_options(disk, &items, true)?;
             let live_synced = sync_live_if_running(vmm_dir, &entry.key)?;
             Ok(build_status(vmm_dir, &entry.name, disk, live_synced))
@@ -889,6 +953,44 @@ mod tests {
         // Second call is a no-op.
         let (_, changed_again) = pause_conflicting_rules_before_plugin_enable(&dir, &disk_b)?;
         assert!(!changed_again);
+
+        // MCP `add`/`open` and `toggle` respect cross-VM active_owner even when the owner VM is offline:
+        // 1. Explicit conflicting `hostPort: 8080` with `enabled: true` is rejected.
+        assert!(dispatch_tool(
+            &dir,
+            &json!({ "action": "add", "vm": "beta", "hostPort": 8080, "guestPort": 8000 }),
+        )
+        .is_err());
+        assert!(dispatch_tool(
+            &dir,
+            &json!({ "action": "toggle", "vm": "beta", "hostPort": 8080, "enabled": true }),
+        )
+        .is_err());
+        // 2. Explicit conflicting `hostPort: 8080` with `enabled: false` saves paused cleanly.
+        let paused_add = dispatch_tool(
+            &dir,
+            &json!({ "action": "add", "vm": "beta", "hostPort": 8080, "guestPort": 8081, "enabled": false }),
+        )?;
+        assert_eq!(paused_add["hostPort"], 8080);
+        // 3. Auto-assigned `hostPort` (`hostPort` omitted) skips port 5432 owned by stopped `alpha`.
+        let auto_assigned = dispatch_tool(
+            &dir,
+            &json!({ "action": "open", "vm": "beta", "guestPort": 5432 }),
+        )?;
+        assert_ne!(auto_assigned["hostPort"], 5432);
+        assert_eq!(auto_assigned["guestPort"], 5432);
+
+        // 4. Forking `alpha` -> `gamma` copies `ports.json` with conflicting rules paused on `gamma`.
+        let vm_c_dir = dir.join("machines").join("gamma");
+        fs::create_dir_all(&vm_c_dir)?;
+        let disk_c = vm_c_dir.join("disk.img");
+        fs::write(&disk_c, b"disk-c")?;
+        clone_vm_ports(&dir, "alpha", "gamma");
+        let cloned_c = load(&disk_c);
+        assert_eq!(cloned_c.len(), 2);
+        assert!(cloned_c.iter().all(|r| !r.enabled));
+        // `alpha` retains ownership of both 8080 and 5432.
+        assert!(load(&disk_a).iter().all(|r| r.enabled));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

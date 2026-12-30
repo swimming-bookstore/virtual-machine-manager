@@ -125,9 +125,24 @@ impl TunnelManager {
         let mut ip = wait_for_ssh(disk, Duration::from_secs(30))?;
         let key = ssh::private_key(disk)
             .ok_or_else(|| anyhow!("SSH private key not found beside support directory"))?;
+        let support = ssh::support_dir_for_disk(disk);
         let host_port = match requested_host_port {
-            Some(0) | None => crate::ports::choose_free_host_port(&[], 0)?,
+            Some(0) | None => crate::ports::choose_free_host_port_in(
+                support.as_deref(),
+                Some(disk),
+                &crate::ports::load(disk),
+                0,
+            )?,
             Some(p) => {
+                if let Some(dir) = support.as_deref() {
+                    if let Some(owner) = crate::ports::active_owner(dir, p, disk) {
+                        bail!(
+                            "Mac port {p} is already enabled on '{}'. Turn off port {p} on '{}' first.",
+                            owner.machine_name,
+                            owner.machine_name
+                        );
+                    }
+                }
                 crate::ports::ensure_host_port_available(p)?;
                 p
             }

@@ -43,7 +43,7 @@ Authoritative references:
    | Non-numeric / empty numeric input | Revert to last saved value + `NSSound.beep()` on commit | Floating toast banner or modal `.alert` |
    | Form text validation inside a sheet (e.g. VM name) | Inline `.red` text directly beneath the `TextField` | Separate modal alert on top of the sheet |
    | Backend / system failure (resize, backup, update, port, share, checkpoint) | Native macOS `.alert("<Title>", ...)` with an `"OK"` button | Web-style floating top/bottom toast banner |
-   | Destructive confirmation (Delete VM, Stop VM, Restore, Delete Backup/Checkpoint) | Native macOS `.alert(...)` with `.cancel` + `.destructive` roles | Custom hand-rolled confirmation `.sheet` |
+   | Destructive confirmation (Delete VM, Stop VM, Restore, Delete Backup/Checkpoint, Remove Port, Uninstall Plugin) | Iconless `VMMConfirmationSheet` (`~272pt` modal sheet with `Cancel` `.cancelAction` + prominent action `.defaultAction`, §3.15) | Floating toast banner or icon-heavy custom dialog |
 7. **Sibling symmetry.** Controls in the same group share one visual rhythm. `CPU`, `Memory`, and `Storage` (both in `Settings` and when expanded in `New Virtual Machine`) all show icon, label, value with units (`.monospacedDigit()`), slider without tick marks, and `.caption` `.secondary` `.monospacedDigit()` min/max bounds.
 8. **Keyboard & Typography.**
    - Every sheet binds `.keyboardShortcut(.cancelAction)` to `Cancel` and `.keyboardShortcut(.defaultAction)` to the primary action.

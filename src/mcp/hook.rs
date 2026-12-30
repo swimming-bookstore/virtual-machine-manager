@@ -98,6 +98,16 @@ fn is_destructive_guest_command_depth(cmd: &str, depth: usize) -> bool {
     if depth > 4 {
         return true;
     }
+    match extract_active_substitutions(cmd) {
+        Ok(subs) => {
+            for sub in subs {
+                if is_destructive_guest_command_depth(&sub, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        Err(()) => return true,
+    }
     for stmt in split_unquoted_shell_statements(cmd) {
         let tokens = tokenize_shell_words(&stmt);
         if tokens.is_empty() {
@@ -112,6 +122,7 @@ fn is_destructive_guest_command_depth(cmd: &str, depth: usize) -> bool {
 
 fn statement_tokens_are_destructive(tokens: &[String], depth: usize) -> bool {
     let mut i = 0;
+    let mut via_xargs = false;
     while i < tokens.len() {
         let t = tokens[i].as_str();
         // Skip leading VAR=val assignments.
@@ -166,6 +177,46 @@ fn statement_tokens_are_destructive(tokens: &[String], depth: usize) -> bool {
                 }
                 continue;
             }
+            "xargs" => {
+                via_xargs = true;
+                i += 1;
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    let f = tokens[i].as_str();
+                    i += 1;
+                    if f == "--" {
+                        break;
+                    }
+                    if matches!(
+                        f,
+                        "-a"
+                            | "-d"
+                            | "-E"
+                            | "-e"
+                            | "-I"
+                            | "-i"
+                            | "-L"
+                            | "-l"
+                            | "-n"
+                            | "-P"
+                            | "-s"
+                            | "-J"
+                            | "-R"
+                            | "-S"
+                            | "--arg-file"
+                            | "--delimiter"
+                            | "--eof"
+                            | "--replace"
+                            | "--max-lines"
+                            | "--max-args"
+                            | "--max-procs"
+                            | "--max-chars"
+                    ) && i < tokens.len()
+                    {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
             _ => break,
         }
     }
@@ -176,6 +227,18 @@ fn statement_tokens_are_destructive(tokens: &[String], depth: usize) -> bool {
 
     let prog = tokens[i].rsplit('/').next().unwrap_or(tokens[i].as_str());
     let args = &tokens[i + 1..];
+
+    if prog == "eval" {
+        let eval_args = if args.first().map(String::as_str) == Some("--") {
+            &args[1..]
+        } else {
+            args
+        };
+        if eval_args.is_empty() {
+            return false;
+        }
+        return is_destructive_guest_command_depth(&eval_args.join(" "), depth + 1);
+    }
 
     // Recurse into `sh -c "..."` / `bash -c "..."` / `zsh -c "..."`.
     if matches!(prog, "sh" | "bash" | "dash" | "zsh") {
@@ -234,6 +297,63 @@ fn statement_tokens_are_destructive(tokens: &[String], depth: usize) -> bool {
         return false;
     }
 
+    if prog == "find" {
+        let mut j = 0;
+        while j < args.len() {
+            let a = args[j].as_str();
+            if matches!(a, "-H" | "-L" | "-P") || a.starts_with("-O") {
+                j += 1;
+            } else if a == "-D" && j + 1 < args.len() {
+                j += 2;
+            } else {
+                break;
+            }
+        }
+        let mut roots: Vec<&str> = Vec::new();
+        while j < args.len() {
+            let a = args[j].as_str();
+            if a.starts_with('-') || matches!(a, "(" | ")" | "!" | ",") {
+                break;
+            }
+            roots.push(a);
+            j += 1;
+        }
+        let roots_all_safe =
+            !roots.is_empty() && roots.iter().all(|p| is_safe_ephemeral_rm_target(p));
+        let mut k = j;
+        while k < args.len() {
+            let a = args[k].as_str();
+            if a == "-delete" && !roots_all_safe {
+                return true;
+            }
+            if matches!(a, "-exec" | "-execdir" | "-ok" | "-okdir") {
+                k += 1;
+                let start = k;
+                while k < args.len() && !matches!(args[k].as_str(), ";" | "+") {
+                    k += 1;
+                }
+                let exec_slice = &args[start..k];
+                if !exec_slice.is_empty() {
+                    let mapped: Vec<String> = exec_slice
+                        .iter()
+                        .map(|tok| {
+                            if roots_all_safe && tok == "{}" {
+                                roots[0].to_string()
+                            } else {
+                                tok.clone()
+                            }
+                        })
+                        .collect();
+                    if statement_tokens_are_destructive(&mapped, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            k += 1;
+        }
+        return false;
+    }
+
     if prog == "rm" {
         let mut recursive = false;
         let mut end_of_flags = false;
@@ -253,8 +373,11 @@ fn statement_tokens_are_destructive(tokens: &[String], depth: usize) -> bool {
             }
             targets.push(a.as_str());
         }
-        if !recursive || targets.is_empty() {
+        if !recursive {
             return false;
+        }
+        if targets.is_empty() {
+            return via_xargs;
         }
         return !targets.iter().all(|p| is_safe_ephemeral_rm_target(p));
     }
@@ -264,7 +387,11 @@ fn statement_tokens_are_destructive(tokens: &[String], depth: usize) -> bool {
 
 fn is_safe_ephemeral_rm_target(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('`') {
+    if trimmed.is_empty()
+        || trimmed.contains('`')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+    {
         return false;
     }
 
@@ -342,6 +469,149 @@ fn is_safe_ephemeral_rm_target(raw: &str) -> bool {
     }
 
     false
+}
+
+/// Extracts active shell command substitutions (`$(...)` and `` `...` ``) that are not inside
+/// single quotes (`'...'`) or comments, including substitutions inside double-quoted strings.
+/// Returns `Err(())` when an active substitution is left unclosed so the caller fails closed.
+fn extract_active_substitutions(cmd: &str) -> std::result::Result<Vec<String>, ()> {
+    let mut subs = Vec::new();
+    let mut chars = cmd.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut at_word_boundary = true;
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            at_word_boundary = false;
+            continue;
+        }
+
+        if !in_double && c == '#' && at_word_boundary {
+            for nxt in chars.by_ref() {
+                if nxt == '\n' {
+                    break;
+                }
+            }
+            at_word_boundary = true;
+            continue;
+        }
+
+        if c == '\\' {
+            if in_double {
+                if let Some(&nxt) = chars.peek() {
+                    if matches!(nxt, '"' | '\\' | '$' | '`') {
+                        let _ = chars.next();
+                    }
+                }
+            } else {
+                let _ = chars.next();
+            }
+            at_word_boundary = false;
+            continue;
+        }
+
+        if !in_double && c == '\'' {
+            in_single = true;
+            at_word_boundary = false;
+            continue;
+        }
+
+        if c == '"' {
+            in_double = !in_double;
+            at_word_boundary = false;
+            continue;
+        }
+
+        if c == '`' {
+            let mut body = String::new();
+            let mut closed = false;
+            while let Some(bc) = chars.next() {
+                if bc == '\\' {
+                    if let Some(&nxt) = chars.peek() {
+                        if matches!(nxt, '`' | '$' | '\\') {
+                            body.push(chars.next().unwrap());
+                            continue;
+                        }
+                    }
+                    body.push(bc);
+                    continue;
+                }
+                if bc == '`' {
+                    closed = true;
+                    break;
+                }
+                body.push(bc);
+            }
+            if !closed {
+                return Err(());
+            }
+            subs.push(body);
+            at_word_boundary = false;
+            continue;
+        }
+
+        if c == '$' && chars.peek() == Some(&'(') {
+            let _ = chars.next(); // consume '('
+            let mut body = String::new();
+            let mut paren_depth = 1usize;
+            let mut sub_single = false;
+            let mut sub_double = false;
+            while let Some(sc) = chars.next() {
+                if sub_single {
+                    if sc == '\'' {
+                        sub_single = false;
+                    }
+                    body.push(sc);
+                    continue;
+                }
+                if sc == '\\' {
+                    body.push(sc);
+                    if let Some(nxt) = chars.next() {
+                        body.push(nxt);
+                    }
+                    continue;
+                }
+                if !sub_double && sc == '\'' {
+                    sub_single = true;
+                    body.push(sc);
+                    continue;
+                }
+                if sc == '"' {
+                    sub_double = !sub_double;
+                    body.push(sc);
+                    continue;
+                }
+                if !sub_double && sc == '(' {
+                    paren_depth += 1;
+                    body.push(sc);
+                    continue;
+                }
+                if !sub_double && sc == ')' {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        break;
+                    }
+                    body.push(sc);
+                    continue;
+                }
+                body.push(sc);
+            }
+            if paren_depth != 0 {
+                return Err(());
+            }
+            subs.push(body);
+            at_word_boundary = false;
+            continue;
+        }
+
+        at_word_boundary = c.is_ascii_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')');
+    }
+
+    Ok(subs)
 }
 
 fn split_unquoted_shell_statements(cmd: &str) -> Vec<String> {

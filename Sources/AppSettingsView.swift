@@ -37,10 +37,11 @@ struct AppSettingsView: View {
     init(
         library: LibraryModel,
         initialTab: AppSettingsTab? = nil,
-        selectedTab: Binding<AppSettingsTab>? = nil
+        selectedTab: Binding<AppSettingsTab>? = nil,
+        persistsSelection: Bool? = nil
     ) {
         self.library = library
-        self.persistsSelection = (initialTab == nil && selectedTab == nil)
+        self.persistsSelection = persistsSelection ?? (initialTab == nil && selectedTab == nil)
         self.externalTab = selectedTab
         _internalSelectedTab = State(
             initialValue: selectedTab?.wrappedValue ?? initialTab ?? AppSettingsTab.loadPersisted()
@@ -263,14 +264,26 @@ final class AppSettingsWindowController {
         if let existing = window {
             win = existing
             if hostedLibrary !== resolvedLibrary {
-                let hc = NSHostingController(rootView: AppSettingsView(library: resolvedLibrary, initialTab: tab))
+                let hc = NSHostingController(
+                    rootView: AppSettingsView(
+                        library: resolvedLibrary,
+                        initialTab: tab,
+                        persistsSelection: true
+                    )
+                )
                 hc.sizingOptions = []
                 hostingController = hc
                 hostedLibrary = resolvedLibrary
                 win.contentViewController = hc
             }
         } else {
-            let hc = NSHostingController(rootView: AppSettingsView(library: resolvedLibrary, initialTab: tab))
+            let hc = NSHostingController(
+                rootView: AppSettingsView(
+                    library: resolvedLibrary,
+                    initialTab: tab,
+                    persistsSelection: true
+                )
+            )
             hc.sizingOptions = []
             let created = AppSettingsWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 600, height: 468),
@@ -315,6 +328,7 @@ final class AppSettingsWindowController {
         }
         win.makeKeyAndOrderFront(nil)
         AppWindow.applySettingsChrome(win)
+        NotificationCenter.default.post(name: .vmmSettingsWindowDidShow, object: win)
         return win
     }
 
@@ -450,6 +464,38 @@ private struct SettingsWindowChrome: NSViewRepresentable {
 
 // MARK: - Centralized Cross-VM Port Forwards Pane (`Settings → Port Forwards`)
 
+private final class SettingsWeakWindowBox {
+    weak var window: NSWindow?
+}
+
+private struct SettingsHostingWindowReader: NSViewRepresentable {
+    let box: SettingsWeakWindowBox
+
+    func makeNSView(context: Context) -> ReaderView {
+        let view = ReaderView()
+        view.box = box
+        return view
+    }
+
+    func updateNSView(_ nsView: ReaderView, context: Context) {
+        nsView.box = box
+        if nsView.window != nil {
+            box.window = nsView.window
+        }
+    }
+
+    final class ReaderView: NSView {
+        var box: SettingsWeakWindowBox?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            box?.window = window
+        }
+    }
+}
+
 enum AppPortForwardsFilter: String, CaseIterable, Identifiable {
     case all = "All"
     case active = "Active"
@@ -491,6 +537,7 @@ struct AppSettingsPortsPane: View {
 
     @ObservedObject var library: LibraryModel
 
+    @State private var windowBox = SettingsWeakWindowBox()
     @State private var globalPortsEnabled: Bool = true
     @State private var rulesByDisk: [String: [PortForwardItem]] = [:]
     @State private var machinePluginByDisk: [String: Bool] = [:]
@@ -669,6 +716,7 @@ struct AppSettingsPortsPane: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .background(SettingsHostingWindowReader(box: windowBox))
         .onAppear {
             library.appear()
             ensureValidTargetMachine()
@@ -677,6 +725,10 @@ struct AppSettingsPortsPane: View {
         }
         .onChange(of: library.machines) { _, _ in
             ensureValidTargetMachine()
+            reloadAll()
+            probeAllRunningMachines()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .vmmSettingsWindowDidShow)) { _ in
             reloadAll()
             probeAllRunningMachines()
         }
@@ -690,6 +742,7 @@ struct AppSettingsPortsPane: View {
             reloadAll()
         }
         .onReceive(refreshTimer) { _ in
+            guard windowBox.window?.isVisible == true else { return }
             sessionTick &+= 1
             probeAllRunningMachines()
         }
@@ -1103,7 +1156,7 @@ struct AppSettingsPortsPane: View {
     }
 
     private func probeAllRunningMachines() {
-        guard globalPortsEnabled else { return }
+        guard globalPortsEnabled, (windowBox.window?.isVisible ?? true) else { return }
         for m in library.machines {
             let s = library.session(for: m.disk)
             let isRunning = !s.stopped && !s.paused && !s.starting && !s.stopping

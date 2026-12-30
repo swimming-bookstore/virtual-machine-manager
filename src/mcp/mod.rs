@@ -1554,7 +1554,10 @@ mod tests {
             "rm -rf /home/debian/.config/chromium-headless/* /home/debian/.cargo/registry/cache/*",
             "rm -rf ~/.cache/pip /home/debian/coding-agent/target/debug/incremental",
             "git commit -m \"fix rm -rf and git reset --hard hook\"",
-            "python3 -c 'blocked = [\"rm -rf /\", \"git reset --hard\"]'",
+            "git commit -m \"escaped \\$(rm -rf /) and \\`rm -rf /\\`\"",
+            "python3 -c 'blocked = [\"rm -rf /\", \"$(rm -rf /)\", \"`rm -rf /`\", \"git reset --hard\"]'",
+            "find /tmp/chr-cdp -delete",
+            "find /tmp/chr-cdp -exec rm -rf {} +",
         ] {
             let res = evaluate_antigravity_hook_json(
                 &dir,
@@ -1573,13 +1576,22 @@ mod tests {
             assert_eq!(res, json!({}), "expected no force_ask for safe cmd: {safe_cmd}");
         }
 
-        // Unsafe rm -rf targets (traversal, /tmp root itself, mixed safe + project dir, sh -c) and git/disk wipes still force_ask.
+        // Unsafe rm -rf targets (traversal, /tmp root itself, mixed safe + project dir, sh -c,
+        // double-quoted $(...), backticks, eval, xargs, find -delete/-exec) and git/disk wipes still force_ask.
         for unsafe_cmd in [
             "rm -rf /tmp",
             "rm -rf /tmp/*",
             "rm -rf /tmp/../home/debian/ai-manager",
             "rm -rf /tmp/chr-cdp /home/debian/ai-manager",
             "sudo sh -c 'rm -rf /home/debian/ai-manager'",
+            "echo \"$(rm -rf /home/debian/ai-manager)\"",
+            "echo `rm -rf /home/debian/ai-manager`",
+            "echo \"`git reset --hard`\"",
+            "eval \"rm -rf /home/debian/ai-manager\"",
+            "find /home/debian/ai-manager -name '*.tmp' | xargs rm -rf",
+            "xargs -I{} rm -rf /tmp/{}",
+            "find /home/debian/ai-manager -delete",
+            "find /home/debian/ai-manager -exec rm -rf {} +",
             "git reset --hard HEAD~1",
             "git clean -xfd",
             "mkfs.ext4 /dev/vdb",

@@ -30,7 +30,7 @@ Follow Apple's official [Human Interface Guidelines — Patterns](https://develo
   - **Field/range input errors**: Clamp out-of-range numeric values to the nearest bound (or revert non-numeric text) on commit (`onSubmit` / focus lost) and play `NSSound.beep()`. Never show an alert or banner for simple range typos.
   - **Form-sheet validation errors** (e.g. invalid VM name in `NameMachine`): Show concise inline `.red` caption/callout text directly beneath the field.
   - **Real operation/backend failures** (disk resize failure, backup failure, update failure): Present a native macOS `.alert(..., isPresented:)` with an `"OK"` button.
-  - **Destructive / confirmation actions** (Delete VM, Stop VM, Restore Backup, Delete Backup): Present a native macOS `.alert(...)` with `.cancel` and `.destructive` button roles.
+  - **Destructive / confirmation actions** (Delete VM, Stop VM, Restore/Delete Backup, Restore/Delete Checkpoint, Remove Port Forward, Uninstall Plugin): Present the shared iconless `VMMConfirmationSheet` (`~272pt` modal sheet with `.cancelAction` and `.defaultAction`, per `docs/ui-spec.md` §3.15).
 - **Visual symmetry**: Sibling controls in the same card/section (e.g., CPU, Memory, Storage in `MachineSettings`) must share the same visual rhythm (labels, fonts, spacing, endpoint bounds).
 - **Keyboard shortcuts**: Every modal sheet must bind `.keyboardShortcut(.cancelAction)` to Cancel and `.keyboardShortcut(.defaultAction)` to the primary action.
 - **Semantic styling**: Use system materials, semantic colors (`.primary`, `.secondary`, `.red`), and `.monospacedDigit()` for numeric readouts. Never hardcode arbitrary hex colors for standard controls.
