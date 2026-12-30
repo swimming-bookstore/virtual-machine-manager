@@ -13,7 +13,7 @@ Follow these rules whenever designing, prototyping, or implementing UI for Virtu
 ## 1. Simple UX != Cutting Features (100% Functional Completeness)
 
 - **Never delete or cripple existing features in the name of simplicity:** Every redesign option MUST keep **100% of existing product capabilities** accessible and operable inside the app (never punt core actions to Finder or omit supported modes/controls).
-  - **Window & VM management:** Multi-window (`Open in New Window`, `⌘N`), fuzzy search (`↩` to open or create), live `16:10` previews, `Rename…`, `Delete…`, `+ New` (including `Start automatically` and `CPU`/`Memory`/`Storage`), and `Plugins` management (`⌘,`, install/uninstall/toggle user & bundled plugins).
+  - **Window & VM management:** Multi-window (`Open in New Window`, `⌘N`), fuzzy search (`↩` to open or create), live `16:10` previews, `Rename…`, `Delete…`, `+ New` (including `Start automatically` and `CPU`/`Memory`/`Storage`), and 2-column App `Settings` (`⌘,`: centralized cross-VM `Port Forwards` + `Plugins` management to install/uninstall/toggle user & bundled plugins).
   - **Terminal:** Multiple shell tabs (`+` / `×`), live shell name (`bash`, `zsh`), `Open in Terminal.app`, and `Reconnect` when disconnected.
   - **Backups (Borgmatic):** Setup/Install & `Borg`/`Borgmatic` tool updates, `Back Up Now`, `History` (`Show All (n)`, `Restore`, `Delete`), both `Source Directories` and `Patterns` (`R`, `+`, `-`, `!`), `Exclude Patterns`, and `SQLite Databases` (`name` + `path` + `Choose…`).
   - **Checkpoints:** Instant 1-click & named checkpoints, `History` (`Restore`, `Delete`), and per-VM enable/disable.

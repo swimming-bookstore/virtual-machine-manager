@@ -111,6 +111,35 @@ enum RustBridge {
         unpackOptionalShort(vmm_format_bytes(n)) ?? fallback
     }
 
+    /// Load persisted App Settings tab (`"ports"` or `"plugins"`) via Rust (`vmm_settings_tab_load`).
+    static func loadSettingsTab(dir: URL) -> String {
+        let raw = withBytes(dir.path) { ptr, len in vmm_settings_tab_load(ptr, len) }
+        return unpackOptionalShort(raw) ?? "ports"
+    }
+
+    /// Persist App Settings tab atomically via Rust (`vmm_settings_tab_save`).
+    @discardableResult
+    static func saveSettingsTab(_ tab: String, dir: URL) -> Bool {
+        withBytes(dir.path) { dPtr, dLen in
+            withBytes(tab) { tPtr, tLen in
+                vmm_settings_tab_save(dPtr, dLen, tPtr, tLen)
+            }
+        }
+    }
+
+    /// Parse `/proc/net/tcp{,6}` listening ports via Rust (`vmm_parse_proc_net_ports`).
+    static func parseProcNetListeningPorts(_ content: String) -> [Int] {
+        let raw = withBytes(content) { ptr, len in vmm_parse_proc_net_ports(ptr, len) }
+        let (code, text) = unpackOptional(raw)
+        guard code == 0,
+              let json = text,
+              let data = json.data(using: .utf8),
+              let ports = try? JSONDecoder().decode([Int].self, from: data) else {
+            return []
+        }
+        return ports
+    }
+
     /// "Today, 18:02", "Yesterday, 18:00", "Dec 9, 18:01", or "Dec 9, 2025" for older years.
     static func formatRelativeDate(_ epochSec: UInt64) -> String {
         let date = Date(timeIntervalSince1970: TimeInterval(epochSec))

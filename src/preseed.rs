@@ -1104,6 +1104,7 @@ mod tests {
         assert_eq!(boot_args(), "auto=true priority=critical");
         assert!(answers.contains("partman-auto/disk string /dev/vda"));
         assert!(answers.contains("grub-installer/bootdev string /dev/vda"));
+        assert!(answers.contains("grub-installer/force-efi-extra-removable boolean true"));
         assert!(answers.contains("deb.debian.org"));
         assert!(!answers.contains("time/zone"));
         assert!(!answers.contains("netcfg/get_hostname"));

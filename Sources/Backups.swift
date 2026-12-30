@@ -602,38 +602,30 @@ struct MachineBackupsView: View {
         } message: { message in
             Text(message)
         }
-        .alert(
-            "Restore Backup?",
-            isPresented: Binding(
-                get: { pendingRestore != nil },
-                set: { if !$0 { pendingRestore = nil } }
-            ),
-            presenting: pendingRestore
-        ) { snap in
-            Button("Cancel", role: .cancel) { pendingRestore = nil }
-            Button("Restore", role: .destructive) {
-                pendingRestore = nil
+        .vmmConfirmationSheet(
+            presenting: $pendingRestore,
+            title: { _ in "Restore Backup?" },
+            message: { snap in
+                "Files in this virtual machine will be restored from \(formatDate(snap.createdAtEpochSec)). A safety backup is saved first."
+            },
+            confirmTitle: "Restore",
+            destructive: true,
+            onConfirm: { snap in
                 runOrStart(.restore(snap.id))
             }
-        } message: { snap in
-            Text("Restore files from \(formatDate(snap.createdAtEpochSec)) into this VM? A safety backup is saved first.")
-        }
-        .alert(
-            "Delete Backup?",
-            isPresented: Binding(
-                get: { pendingDelete != nil },
-                set: { if !$0 { pendingDelete = nil } }
-            ),
-            presenting: pendingDelete
-        ) { snap in
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
-            Button("Delete", role: .destructive) {
-                pendingDelete = nil
+        )
+        .vmmConfirmationSheet(
+            presenting: $pendingDelete,
+            title: { _ in "Delete Backup?" },
+            message: { snap in
+                "The backup from \(formatDate(snap.createdAtEpochSec)) will be deleted. This can’t be undone."
+            },
+            confirmTitle: "Delete",
+            destructive: true,
+            onConfirm: { snap in
                 runOrStart(.delete(snap.id))
             }
-        } message: { snap in
-            Text("Delete the backup from \(formatDate(snap.createdAtEpochSec))?")
-        }
+        )
         .onAppear {
             store.attach(disk: disk)
         }

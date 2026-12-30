@@ -56,6 +56,12 @@ struct VirtualMachinesApp: App {
             height: (library.snapshotReady || !library.machines.isEmpty) ? WindowMetrics.library.height : 280
         )
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    _ = AppSettingsWindowController.shared.show(library: library)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Virtual Machine…") { library.cloneNew() }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
@@ -171,8 +177,5 @@ struct VirtualMachinesApp: App {
         }
         .windowResizability(.automatic)
         .defaultSize(width: WindowMetrics.library.width, height: WindowMetrics.library.height)
-        Settings {
-            PluginsSettingsView()
-        }
     }
 }

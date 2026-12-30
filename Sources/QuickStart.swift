@@ -157,6 +157,9 @@ struct WorkerEvent: Decodable {
     var shares: [SharedFolderItem]?
     var ports: [PortForwardItem]?
     var tunnelArgv: [String]?
+    var conflictOwner: PortForwardConflictOwner?
+    var detectedPorts: [Int]?
+    var changed: Bool?
     var checkpoints: [CheckpointItem]?
     var backupCount: Int?
     var backupConfigured: Bool?
@@ -1302,6 +1305,52 @@ enum Worker {
         let (code, text) = RustBridge.call(req)
         guard code == 0, let argv = firstEvent(text)?.tunnelArgv, !argv.isEmpty else { return nil }
         return argv
+    }
+
+    static func portConflictOwner(
+        hostPort: Int,
+        excludingDisk: String,
+        dir: URL = SupportDir.url
+    ) -> PortForwardConflictOwner? {
+        guard (1...65535).contains(hostPort) else { return nil }
+        let req: [String: Any] = [
+            "cmd": "ports",
+            "dir": dir.path,
+            "disk": excludingDisk,
+            "conflictHostPort": hostPort,
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0 else { return nil }
+        return firstEvent(text)?.conflictOwner
+    }
+
+    @discardableResult
+    static func pauseConflictingPorts(
+        disk: URL,
+        dir: URL = SupportDir.url
+    ) -> Bool {
+        let req: [String: Any] = [
+            "cmd": "ports",
+            "dir": dir.path,
+            "disk": disk.path,
+            "pauseConflicts": true,
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0 else { return false }
+        return firstEvent(text)?.changed ?? false
+    }
+
+    static func probeListeningGuestPorts(disk: URL, ip: String) -> [Int] {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !disk.path.isEmpty, !trimmed.isEmpty else { return [] }
+        let req: [String: Any] = [
+            "cmd": "ports",
+            "disk": disk.path,
+            "probeGuestIP": trimmed,
+        ]
+        let (code, text) = RustBridge.call(req)
+        guard code == 0 else { return [] }
+        return firstEvent(text)?.detectedPorts ?? []
     }
 
     static func checkpoints(

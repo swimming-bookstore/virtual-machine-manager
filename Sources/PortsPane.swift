@@ -2,6 +2,41 @@ import SwiftUI
 import Combine
 import AppKit
 
+// MARK: - Cross-VM Port Forward Conflict Coordinator (Strict Non-Mutating Block)
+
+struct PortForwardConflictOwner: Equatable, Decodable {
+    let disk: String
+    let machineName: String
+    let hostPort: Int
+    let guestPort: Int
+}
+
+struct PortForwardInUseNotice: Equatable {
+    let hostPort: Int
+    let ownerMachineName: String
+    let targetMachineName: String?
+}
+
+enum PortForwardConflict {
+    /// Returns another VM in `dir` that currently has `hostPort` enabled (with its per-VM `Port Forwards` plugin enabled), if any.
+    static func activeOwner(
+        of hostPort: Int,
+        excludingDisk: String,
+        in dir: URL = SupportDir.url
+    ) -> PortForwardConflictOwner? {
+        Worker.portConflictOwner(hostPort: hostPort, excludingDisk: excludingDisk, dir: dir)
+    }
+
+    /// Pauses any enabled rules on `disk` whose Mac port is already enabled on another VM
+    /// before re-enabling the per-VM `Port Forwards` plugin on `disk`.
+    static func pauseConflictingRulesBeforePluginEnable(on disk: String, in dir: URL = SupportDir.url) {
+        guard !disk.isEmpty else { return }
+        if Worker.pauseConflictingPorts(disk: URL(fileURLWithPath: disk), dir: dir) {
+            NotificationCenter.default.post(name: .vmmPortsChanged, object: disk)
+        }
+    }
+}
+
 // MARK: - Port Forwards Pane (`Forwards` with Direct-Click Port Chips + `Detected` Listening Guest Ports)
 
 struct MachinePortsView: View {
@@ -15,6 +50,8 @@ struct MachinePortsView: View {
     var paused: Bool = false
     var ip: String? = nil
     var sshReady: Bool = false
+
+    @State private var allPortsHovered = false
 
     @State private var rules: [PortForwardItem] = []
     @State private var detectedGuestPorts: [Int] = []
@@ -32,6 +69,8 @@ struct MachinePortsView: View {
     @State private var inlinePortDraft: String = ""
     @FocusState private var inlinePortFocused: Bool
 
+    @State private var pendingRemove: PortForwardItem? = nil
+    @State private var inUseNotice: PortForwardInUseNotice? = nil
     @State private var errorMessage: String? = nil
 
     private var unforwardedDetectedPorts: [Int] {
@@ -91,6 +130,25 @@ struct MachinePortsView: View {
                 reloadPorts()
             }
         }
+        .vmmConfirmationSheet(
+            presenting: $pendingRemove,
+            title: { item in "Remove “\(item.hostPort) → \(item.guestPort)”?" },
+            message: { _ in
+                "This port forward will be removed from this virtual machine."
+            },
+            confirmTitle: "Remove",
+            destructive: true,
+            onConfirm: { item in
+                removeRule(hostPort: item.hostPort)
+            }
+        )
+        .vmmNoticeSheet(
+            presenting: $inUseNotice,
+            title: { notice in "Port \(notice.hostPort) Is in Use" },
+            message: { notice in
+                "Turn off port \(notice.hostPort) on “\(notice.ownerMachineName)” to enable it on this virtual machine."
+            }
+        )
         .alert(
             "Couldn’t Update Port Forwards",
             isPresented: Binding(
@@ -110,17 +168,39 @@ struct MachinePortsView: View {
         VMMSection(
             "Forwards",
             trailing: {
-                VMMHeaderAddButton(help: "Add Port Forward", active: addingForward) {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        addingForward.toggle()
-                        if addingForward {
-                            cancelInlineEdit()
-                        } else {
-                            resetComposer()
-                        }
+                HStack(spacing: 6) {
+                    Button {
+                        _ = AppSettingsWindowController.shared.show(tab: .ports)
+                    } label: {
+                        Text("All…")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(allPortsHovered ? .primary : .secondary)
+                            .padding(.horizontal, 6)
+                            .frame(height: 24)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(allPortsHovered ? Color(nsColor: .quaternarySystemFill) : Color.clear)
+                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
-                    if addingForward {
-                        DispatchQueue.main.async { hostPortFocused = true }
+                    .buttonStyle(.plain)
+                    .onHover { inside in
+                        withAnimation(.easeOut(duration: 0.12)) { allPortsHovered = inside }
+                    }
+                    .help("All Port Forwards (⌘,)")
+
+                    VMMHeaderAddButton(help: "Add Port Forward", active: addingForward) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            addingForward.toggle()
+                            if addingForward {
+                                cancelInlineEdit()
+                            } else {
+                                resetComposer()
+                            }
+                        }
+                        if addingForward {
+                            DispatchQueue.main.async { hostPortFocused = true }
+                        }
                     }
                 }
             }
@@ -185,10 +265,7 @@ struct MachinePortsView: View {
     @ViewBuilder
     private func portRow(_ item: PortForwardItem) -> some View {
         HStack(spacing: 6) {
-            HStack(spacing: 4) {
-                Text("127.0.0.1:")
-                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-
+            HStack(spacing: 5) {
                 if editingRuleHostPort == item.hostPort && editingSide == .mac {
                     inlinePortField(originalHostPort: item.hostPort, side: .mac)
                 } else {
@@ -230,7 +307,7 @@ struct MachinePortsView: View {
             .controlSize(.small)
 
             VMMRowIconButton(systemImage: "minus", help: "Remove", destructive: true) {
-                removeRule(hostPort: item.hostPort)
+                pendingRemove = item
             }
         }
         .padding(.horizontal, 12)
@@ -244,8 +321,8 @@ struct MachinePortsView: View {
                 NSPasteboard.general.setString("http://127.0.0.1:\(item.hostPort)", forType: .string)
             }
             Divider()
-            Button("Remove", role: .destructive) {
-                removeRule(hostPort: item.hostPort)
+            Button("Remove…", role: .destructive) {
+                pendingRemove = item
             }
         }
     }
@@ -319,6 +396,18 @@ struct MachinePortsView: View {
                 return
             }
             updated[idx].hostPort = parsed
+            if updated[idx].enabled,
+               let owner = PortForwardConflict.activeOwner(of: parsed, excludingDisk: disk) {
+                updated[idx].enabled = false
+                if commit(updated) {
+                    inUseNotice = PortForwardInUseNotice(
+                        hostPort: parsed,
+                        ownerMachineName: owner.machineName,
+                        targetMachineName: nil
+                    )
+                }
+                return
+            }
         } else {
             if parsed == updated[idx].guestPort { return }
             updated[idx].guestPort = parsed
@@ -331,12 +420,36 @@ struct MachinePortsView: View {
     }
 
     private func quickForwardDetected(port: Int) {
+        if rules.contains(where: { $0.hostPort == port }) {
+            NSSound.beep()
+            return
+        }
+        let shouldEnable = (PortForwardConflict.activeOwner(of: port, excludingDisk: disk) == nil)
         var updated = rules
-        updated.append(PortForwardItem(hostPort: port, guestPort: port, label: "", enabled: true))
+        updated.append(PortForwardItem(hostPort: port, guestPort: port, label: "", enabled: shouldEnable))
         _ = commit(updated)
     }
 
-    /// Reads listening guest TCP ports from `/proc/net/tcp` and `/proc/net/tcp6` over the VM's isolated SSH key.
+    /// Reads listening guest TCP ports from `/proc/net/tcp` and `/proc/net/tcp6` over the VM's isolated SSH key via Rust.
+    static func probeListeningGuestPorts(
+        disk: String,
+        ip: String,
+        completion: @escaping ([Int]) -> Void
+    ) {
+        let trimmedIP = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !disk.isEmpty, !trimmedIP.isEmpty else {
+            DispatchQueue.main.async { completion([]) }
+            return
+        }
+        let diskURL = URL(fileURLWithPath: disk)
+        DispatchQueue.global(qos: .utility).async {
+            let parsedPorts = Worker.probeListeningGuestPorts(disk: diskURL, ip: trimmedIP)
+            DispatchQueue.main.async {
+                completion(parsedPorts)
+            }
+        }
+    }
+
     private func refreshDetectedPorts() {
         guard running, !paused, sshReady,
               !probingPorts,
@@ -349,70 +462,18 @@ struct MachinePortsView: View {
             return
         }
         let targetDisk = disk
-        guard let tunnelArgv = Worker.sshTunnelArgv(
-            disk: URL(fileURLWithPath: targetDisk),
-            ip: guestIP,
-            hostPort: 65535,
-            guestPort: 65535
-        ) else { return }
-
-        // Strip `-N` and `-L <spec>` from tunnel argv and run `cat /proc/net/tcp /proc/net/tcp6`.
-        var sshArgs: [String] = []
-        var skipNext = false
-        for tok in tunnelArgv {
-            if skipNext {
-                skipNext = false
-                continue
-            }
-            if tok == "-N" { continue }
-            if tok == "-L" {
-                skipNext = true
-                continue
-            }
-            sshArgs.append(tok)
-        }
-        sshArgs.append("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null")
-
         probingPorts = true
-        DispatchQueue.global(qos: .utility).async {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            proc.arguments = sshArgs
-            let outPipe = Pipe()
-            proc.standardInput = FileHandle.nullDevice
-            proc.standardOutput = outPipe
-            proc.standardError = FileHandle.nullDevice
-            var parsedPorts: [Int] = []
-            if (try? proc.run()) != nil {
-                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                proc.waitUntilExit()
-                if proc.terminationStatus == 0, let text = String(data: data, encoding: .utf8) {
-                    parsedPorts = Self.parseProcNetListeningPorts(text)
-                }
-            }
-            DispatchQueue.main.async {
-                self.probingPorts = false
-                guard self.disk == targetDisk, self.running, !self.paused else { return }
-                if self.detectedGuestPorts != parsedPorts {
-                    self.detectedGuestPorts = parsedPorts
-                }
+        Self.probeListeningGuestPorts(disk: targetDisk, ip: guestIP) { parsedPorts in
+            self.probingPorts = false
+            guard self.disk == targetDisk, self.running, !self.paused else { return }
+            if self.detectedGuestPorts != parsedPorts {
+                self.detectedGuestPorts = parsedPorts
             }
         }
     }
 
     static func parseProcNetListeningPorts(_ content: String) -> [Int] {
-        var found: Set<Int> = []
-        for line in content.split(separator: "\n") {
-            let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-            // Format: sl local_address rem_address st ...
-            guard cols.count >= 4, cols[3].uppercased() == "0A" else { continue }
-            let localParts = cols[1].split(separator: ":")
-            guard localParts.count == 2,
-                  let port = Int(localParts[1], radix: 16),
-                  port > 0, port <= 65535, port != 22 else { continue }
-            found.insert(port)
-        }
-        return found.sorted()
+        RustBridge.parseProcNetListeningPorts(content)
     }
 
     private func openInBrowser(hostPort: Int) {
@@ -440,7 +501,11 @@ struct MachinePortsView: View {
     private func commit(_ updated: [PortForwardItem]) -> Bool {
         guard !disk.isEmpty else { return false }
         let url = URL(fileURLWithPath: disk)
-        let (saved, err) = Worker.savePorts(disk: url, items: updated)
+        let (saved, err) = Worker.savePorts(
+            disk: url,
+            items: updated,
+            checkHost: running && !paused
+        )
         if let err {
             errorMessage = err
             return false
@@ -466,13 +531,18 @@ struct MachinePortsView: View {
             NSSound.beep()
             return
         }
+        if rules.contains(where: { $0.hostPort == hp }) {
+            NSSound.beep()
+            return
+        }
+        let shouldEnable = (PortForwardConflict.activeOwner(of: hp, excludingDisk: disk) == nil)
         var updated = rules
         updated.append(
             PortForwardItem(
                 hostPort: hp,
                 guestPort: gp,
                 label: "",
-                enabled: true
+                enabled: shouldEnable
             )
         )
         if commit(updated) {
@@ -482,6 +552,14 @@ struct MachinePortsView: View {
     }
 
     private func setRuleEnabled(hostPort: Int, enabled: Bool) {
+        if enabled, let owner = PortForwardConflict.activeOwner(of: hostPort, excludingDisk: disk) {
+            inUseNotice = PortForwardInUseNotice(
+                hostPort: hostPort,
+                ownerMachineName: owner.machineName,
+                targetMachineName: nil
+            )
+            return
+        }
         var updated = rules
         guard let idx = updated.firstIndex(where: { $0.hostPort == hostPort }) else { return }
         updated[idx].enabled = enabled

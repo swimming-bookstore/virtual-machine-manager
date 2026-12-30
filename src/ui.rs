@@ -1,4 +1,49 @@
-//! Pure-Rust UI logic for Wizard steps, byte formatting, storage scale layout, and side panel bounds.
+//! Pure-Rust UI logic for Wizard steps, byte formatting, storage scale layout, side panel bounds,
+//! and Settings window tab persistence (`settings-ui.json`).
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+
+pub const SETTINGS_UI_FILE: &str = "settings-ui.json";
+pub const DEFAULT_SETTINGS_TAB: &str = "ports";
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SettingsUiState {
+    #[serde(rename = "selectedTab")]
+    selected_tab: String,
+}
+
+fn normalize_settings_tab(raw: &str) -> &'static str {
+    match raw.trim() {
+        "plugins" => "plugins",
+        _ => DEFAULT_SETTINGS_TAB,
+    }
+}
+
+pub fn load_settings_tab(dir: &Path) -> &'static str {
+    let path = dir.join(SETTINGS_UI_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return DEFAULT_SETTINGS_TAB;
+    };
+    let Ok(state) = serde_json::from_str::<SettingsUiState>(&text) else {
+        return DEFAULT_SETTINGS_TAB;
+    };
+    normalize_settings_tab(&state.selected_tab)
+}
+
+pub fn save_settings_tab(dir: &Path, tab: &str) -> Result<()> {
+    let normalized = normalize_settings_tab(tab);
+    fs::create_dir_all(dir)?;
+    let path = dir.join(SETTINGS_UI_FILE);
+    let body = serde_json::to_vec(&SettingsUiState {
+        selected_tab: normalized.to_string(),
+    })?;
+    crate::write_atomic(&path, &body)?;
+    Ok(())
+}
 
 pub const SHOWN_STEPS: [&str; 3] = ["download", "partition", "snapshot"];
 
@@ -154,5 +199,19 @@ mod tests {
             clamped_side_panel_width(480.0, 660.0, 320.0, 820.0, 320.0),
             340.0
         );
+    }
+
+    #[test]
+    fn settings_tab_persistence_round_trips_and_defaults_safely() {
+        let dir = std::env::temp_dir().join(format!("vmm-ui-settings-tab-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(load_settings_tab(&dir), "ports");
+        save_settings_tab(&dir, "plugins").unwrap();
+        assert_eq!(load_settings_tab(&dir), "plugins");
+        save_settings_tab(&dir, "ports").unwrap();
+        assert_eq!(load_settings_tab(&dir), "ports");
+        save_settings_tab(&dir, "unknown-tab").unwrap();
+        assert_eq!(load_settings_tab(&dir), "ports");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

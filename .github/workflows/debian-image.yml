@@ -1,0 +1,135 @@
+name: Daily Debian Image (arm64)
+
+on:
+  schedule:
+    # Build and publish a fresh preseeded Debian 13 (arm64) image daily at 04:00 UTC.
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish built image to GitHub Releases"
+        type: boolean
+        required: false
+        default: true
+      retention_count:
+        description: "Number of recent daily debian-13-arm64-* releases to keep"
+        type: string
+        required: false
+        default: "14"
+
+concurrency:
+  group: debian-image-arm64
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-arm64:
+    name: Build & Release Preseed Debian 13 (arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install System Dependencies (QEMU + AAVMF + SQLite)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            libsqlite3-dev \
+            openssh-client \
+            python3 \
+            qemu-efi-aarch64 \
+            qemu-system-arm \
+            qemu-utils \
+            xz-utils
+
+      - name: Install Rust Stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo Build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build, Boot-Verify & Package Preseed Debian 13 (arm64)
+        run: |
+          chmod +x ./scripts/build-debian-arm64.sh
+          ./scripts/build-debian-arm64.sh
+
+      - name: Prepare Release Metadata & Notes
+        id: meta
+        run: |
+          DATE_TAG="$(date -u +%Y%m%d)"
+          DATE_HUMAN="$(date -u +%Y-%m-%d)"
+          TAG_NAME="debian-13-arm64-${DATE_TAG}"
+          DEBIAN_VER="$(python3 -c 'import json; print(json.load(open("dist/debian-13-arm64-manifest.json"))["version"])')"
+          KERNEL_VER="$(python3 -c 'import json; print(json.load(open("dist/debian-13-arm64-manifest.json"))["kernel"])')"
+          SHA256="$(awk '{print $1}' dist/debian-13-arm64.tar.xz.sha256)"
+
+          {
+            echo "tag_name=${TAG_NAME}"
+            echo "release_name=Debian ${DEBIAN_VER} Preseed Image (arm64) — ${DATE_HUMAN}"
+          } >> "$GITHUB_OUTPUT"
+
+          cat > dist/release-notes.md <<EOF
+          Automated daily preseeded **Debian ${DEBIAN_VER} (\`arm64\`)** golden disk image built from [\`debian.cfg\`](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/debian.cfg) with OpenPGP-verified Debian installer media.
+
+          - **Architecture:** \`arm64\` (includes \`linux-image-arm64-16k\` for Apple Silicon \`Virtualization.framework\` and removable UEFI fallback \`EFI/BOOT/BOOTAA64.EFI\`)
+          - **Verified Kernel:** \`${KERNEL_VER}\`
+          - **Logical Disk Size:** \`8 GiB\` sparse raw GPT + EFI + LVM2 + ext4 (\`disk.img\`)
+          - **SHA-256 (\`debian-13-arm64.tar.xz\`):** \`${SHA256}\`
+
+          ### Extract on macOS (preserves APFS sparse blocks)
+          \`\`\`sh
+          shasum -a 256 -c debian-13-arm64.tar.xz.sha256
+          tar -xf debian-13-arm64.tar.xz
+          \`\`\`
+          EOF
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-13-arm64
+          path: |
+            dist/debian-13-arm64.tar.xz
+            dist/debian-13-arm64.tar.xz.sha256
+            dist/debian-13-arm64-manifest.json
+          retention-days: 7
+
+      - name: Publish Daily GitHub Release
+        if: github.event_name == 'schedule' || inputs.publish_release != false
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: ${{ steps.meta.outputs.release_name }}
+          body_path: dist/release-notes.md
+          # Keep the latest v* macOS DMG release as the repository's primary "Latest" release.
+          make_latest: false
+          prerelease: false
+          files: |
+            dist/debian-13-arm64.tar.xz
+            dist/debian-13-arm64.tar.xz.sha256
+            dist/debian-13-arm64-manifest.json
+
+      - name: Prune Old Daily Image Releases
+        if: github.event_name == 'schedule' || inputs.publish_release != false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_COUNT: ${{ inputs.retention_count || '14' }}
+        run: |
+          case "$KEEP_COUNT" in
+            ''|*[!0-9]*) KEEP_COUNT=14 ;;
+          esac
+          if [ "$KEEP_COUNT" -lt 1 ]; then
+            KEEP_COUNT=1
+          fi
+          gh release list --limit 200 --json tagName \
+            --jq '.[].tagName | select(test("^debian-13-arm64-[0-9]{8}$"))' \
+            | sort -r \
+            | tail -n +"$((KEEP_COUNT + 1))" \
+            | while IFS= read -r old_tag; do
+                [ -n "$old_tag" ] || continue
+                echo "Pruning old daily image release: $old_tag"
+                gh release delete "$old_tag" --cleanup-tag --yes || true
+              done

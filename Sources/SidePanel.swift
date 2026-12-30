@@ -433,6 +433,9 @@ private struct MachineSidePanelContent: View {
             if let custom = activeCustomPlugin {
                 _ = try VMMPluginsBridge.setEnabled(id: custom.id, enabled: on, disk: disk.isEmpty ? nil : disk)
             } else if tabs.selectedTool.isPluginTool {
+                if on && tabs.selectedTool == .ports && !disk.isEmpty {
+                    PortForwardConflict.pauseConflictingRulesBeforePluginEnable(on: disk)
+                }
                 try VMMPluginsBridge.setToolEnabled(tabs.selectedTool, enabled: on, disk: disk.isEmpty ? nil : disk)
                 if !on {
                     switch tabs.selectedTool {
@@ -1356,22 +1359,20 @@ struct PluginsSettingsView: View {
             .padding(16)
         }
         .vmmSoftScrollEdge()
-        .frame(minWidth: 384, idealWidth: 400, minHeight: 340, idealHeight: 420)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear { reloadAll() }
         .onReceive(NotificationCenter.default.publisher(for: .vmmPluginsChanged)) { _ in
             reloadAll()
         }
-        .alert(
-            pendingUninstall.map { "Uninstall “\($0.name)”?" } ?? "Uninstall Plugin?",
-            isPresented: Binding(
-                get: { pendingUninstall != nil },
-                set: { if !$0 { pendingUninstall = nil } }
-            ),
-            presenting: pendingUninstall
-        ) { target in
-            Button("Cancel", role: .cancel) { pendingUninstall = nil }
-            Button("Uninstall", role: .destructive) {
-                pendingUninstall = nil
+        .vmmConfirmationSheet(
+            presenting: $pendingUninstall,
+            title: { target in "Uninstall “\(target.name)”?" },
+            message: { _ in
+                "This plugin will be removed from Virtual Machine Manager."
+            },
+            confirmTitle: "Uninstall",
+            destructive: true,
+            onConfirm: { target in
                 do {
                     _ = try VMMPluginsBridge.uninstall(id: target.id)
                     reloadAll()
@@ -1379,9 +1380,7 @@ struct PluginsSettingsView: View {
                     errorMessage = error.localizedDescription
                 }
             }
-        } message: { _ in
-            Text("Remove this plugin from Virtual Machine Manager?")
-        }
+        )
         .alert(
             "Plugin Error",
             isPresented: Binding(

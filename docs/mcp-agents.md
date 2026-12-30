@@ -88,7 +88,7 @@ Bundled out of the box, **`vmm-share`** adds **`virtual_machine_share`** (`list`
 ### Official Plugin: Persisted & Ephemeral Port Forwards (`plugins/vmm-ports`)
 Bundled out of the box, **`vmm-ports`** exposes **`virtual_machine_port_forward`** (`list`, `add`/`open`, `remove`/`close`, `toggle`, `enable_vm`, `disable_vm`) storing persisted `127.0.0.1:<hostPort> → <guestPort>` rules in `machines/<VM>/ports.json` (or session-only tunnels when `persist: false`) and supervising background SSH tunnels automatically whenever the VM is running inside Virtual Machine Manager:
 
-- **Global & per-VM toggle:** Toggle globally in **Virtual Machine Manager ▸ Settings… (`⌘,`)** or per VM in **Inspector ▸ Port Forwards (`⌥⌘5`)** (with one-click **Open in Browser**). See [`plugins/vmm-ports/README.md`](../plugins/vmm-ports/README.md).
+- **Global & per-VM toggle:** View and edit all machines' forwards centrally in **Virtual Machine Manager ▸ Settings… (`⌘,`) ▸ Port Forwards**, toggle globally in **Settings… (`⌘,`) ▸ Plugins**, or manage per VM in **Inspector ▸ Port Forwards (`⌥⌘5`)** (with one-click **Open in Browser**). See [`plugins/vmm-ports/README.md`](../plugins/vmm-ports/README.md).
 
 ### Official Plugin: Instant APFS Checkpoints (`plugins/vmm-checkpoints`)
 Bundled out of the box, **`vmm-checkpoints`** adds **`virtual_machine_checkpoint`** (`list`, `create`, `restore`, `delete`, `enable_vm`, `disable_vm`) for `~10ms` zero-copy APFS `clonefile(2)` full-VM snapshots (`disk.img`, `nvram.bin`, `machine-id`, hardware/share/port sidecars, and live/paused `.vzvmsave` RAM state) and in-place rollback:

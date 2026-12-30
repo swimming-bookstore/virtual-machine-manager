@@ -292,6 +292,12 @@ pub struct Event<'a> {
     pub ports: Option<Vec<ports::PortForwardRule>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "tunnelArgv")]
     pub tunnel_argv: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "conflictOwner")]
+    pub conflict_owner: Option<ports::PortForwardConflictOwner>,
+    #[serde(skip_serializing_if = "Option::is_none", rename = "detectedPorts")]
+    pub detected_ports: Option<Vec<u16>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoints: Option<Vec<checkpoint::CheckpointEntry>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "backupCount")]

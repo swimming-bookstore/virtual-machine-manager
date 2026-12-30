@@ -351,6 +351,17 @@ enum UISnapshotTests {
                 )
             }
 
+            try verifySnapshot(
+                name: "app_settings_ports",
+                size: CGSize(width: 600, height: 468),
+                record: record,
+                snapshotDir: snapshotDir,
+                diffDir: diffDir
+            ) {
+                let lib = LibraryModel()
+                return AppSettingsView(library: lib, initialTab: .ports)
+            }
+
             print("UI_SNAPSHOT_TESTS_OK")
         } catch {
             FileHandle.standardError.write(Data("UI snapshot test failed: \(error)\n".utf8))

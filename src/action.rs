@@ -69,11 +69,15 @@ pub enum Action {
         ip: Option<String>,
     },
     Ports {
+        dir: Option<PathBuf>,
         disk: PathBuf,
         ports: Option<Vec<ports::PortForwardRule>>,
         active_only: bool,
         check_host: bool,
         check_host_port: Option<u16>,
+        conflict_host_port: Option<u16>,
+        pause_conflicts: bool,
+        probe_guest_ip: Option<String>,
         tunnel_ip: Option<String>,
         host_port: Option<u16>,
         guest_port: Option<u16>,
@@ -359,20 +363,61 @@ pub fn exec_action(action: Action) -> (i32, String) {
             }
         }
         Action::Ports {
+            dir,
             disk,
             ports: items,
             active_only,
             check_host,
             check_host_port,
+            conflict_host_port,
+            pause_conflicts,
+            probe_guest_ip,
             tunnel_ip,
             host_port,
             guest_port,
         } => {
+            let resolve_support = || {
+                dir.clone()
+                    .or_else(|| {
+                        if disk.as_os_str().is_empty() {
+                            None
+                        } else {
+                            ssh::support_dir_for_disk(&disk)
+                        }
+                    })
+                    .unwrap_or_else(support_dir)
+            };
             if let Some(hp) = check_host_port {
                 return match ports::ensure_host_port_available(hp) {
                     Ok(()) => ok_json(ev("ports", None, Some("done"))),
                     Err(err) => err_json(err),
                 };
+            }
+            if let Some(hp) = conflict_host_port {
+                let support = resolve_support();
+                let mut event = ev("ports", None, Some("done"));
+                event.disk = Some(disk.display().to_string());
+                event.conflict_owner = ports::active_owner(&support, hp, &disk);
+                return ok_json(event);
+            }
+            if pause_conflicts {
+                let support = resolve_support();
+                return match ports::pause_conflicting_rules_before_plugin_enable(&support, &disk) {
+                    Ok((saved, changed)) => {
+                        let mut event = ev("ports", None, Some("done"));
+                        event.disk = Some(disk.display().to_string());
+                        event.ports = Some(saved);
+                        event.changed = Some(changed);
+                        ok_json(event)
+                    }
+                    Err(err) => err_json(err),
+                };
+            }
+            if let Some(ip) = probe_guest_ip.as_deref() {
+                let mut event = ev("ports", None, Some("done"));
+                event.disk = Some(disk.display().to_string());
+                event.detected_ports = Some(ports::probe_listening_guest_ports(&disk, ip));
+                return ok_json(event);
             }
             if let (Some(ip), Some(hp), Some(gp)) = (tunnel_ip.as_deref(), host_port, guest_port) {
                 match ports::ssh_tunnel_argv(&disk, ip, hp, gp) {

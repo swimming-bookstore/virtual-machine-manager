@@ -816,7 +816,14 @@ enum GenerateGalleryAssets {
         _ = Worker.checkpoints(disk: sandboxDisk, op: "create", name: "Zola 0.23 + Python 3.13 env")
         _ = Worker.checkpoints(disk: sandboxDisk, op: "create", name: "Before apt dist-upgrade")
 
-        // Seed Port Forwards on `research-sandbox`
+        // Seed Port Forwards on `My Debian Anki` and `research-sandbox`
+        _ = Worker.savePorts(
+            disk: ankiDisk,
+            items: [
+                PortForwardItem(hostPort: 8765, guestPort: 8765, label: "AnkiConnect", enabled: true),
+            ],
+            checkHost: false
+        )
         _ = Worker.savePorts(
             disk: sandboxDisk,
             items: [
@@ -1190,8 +1197,8 @@ enum GenerateGalleryAssets {
             settingsTabs.disconnectAll()
         }
 
-        // --- SHOT 10: Dual Close-Up — Unified `Plugins` Window (`⌘,`) & `Set Up Debian 13` OpenPGP Checklist ---
-        let setupDualSize = CGSize(width: 920, height: 520)
+        // --- SHOT 10: Dual Close-Up — 2-Column `Settings` Window (`⌘,`, `Port Forwards` + `Plugins`) & `Set Up Debian 13` OpenPGP Checklist ---
+        let setupDualSize = CGSize(width: 1080, height: 520)
         let wizard = Wizard()
         wizard.autoBootVM = false
         let wizardEvents = [
@@ -1206,12 +1213,41 @@ enum GenerateGalleryAssets {
         wizard.phase = .downloading
 
         for isDark in [false, true] {
+            let settingsLib = LibraryModel()
+            retainedLibraries.append(settingsLib)
+            settingsLib.snapshotReady = true
+            settingsLib.refresh()
+            if let ankiM = settingsLib.machines.first(where: { $0.name == "My Debian Anki" }) {
+                let s = settingsLib.session(for: ankiM.disk)
+                s.stopped = false
+                s.paused = false
+            }
+            if let sbM = settingsLib.machines.first(where: { $0.name == "research-sandbox" }) {
+                let s = settingsLib.session(for: sbM.disk)
+                s.stopped = false
+                s.paused = false
+            }
+
+            let settingsCard = ZStack(alignment: .topLeading) {
+                AppSettingsView(library: settingsLib, initialTab: .ports)
+                    .background(Color(nsColor: .windowBackgroundColor))
+
+                MacTrafficLights()
+                    .padding(.leading, 14)
+                    .padding(.top, 16)
+                    .allowsHitTesting(false)
+            }
+            .frame(width: 560, height: 456)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.13), lineWidth: 0.75)
+            )
+            .shadow(color: .black.opacity(isDark ? 0.42 : 0.12), radius: 18, x: 0, y: 8)
+
             let dualView = DualShowcaseStage(dark: isDark) {
                 HStack(alignment: .center, spacing: 24) {
-                    TitledUtilityWindow(title: "Plugins", dark: isDark, showTitlebar: true) {
-                        PluginsSettingsView()
-                    }
-                    .frame(width: 400, height: 456)
+                    settingsCard
 
                     TitledUtilityWindow(title: "Set Up Debian 13", dark: isDark, showTitlebar: true) {
                         QuickStartChecklistView(wizard: wizard, compactWindow: true)

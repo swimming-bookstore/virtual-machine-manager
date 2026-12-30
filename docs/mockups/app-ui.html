@@ -422,7 +422,7 @@
           Scene: Main Workspace
         </button>
         <button id="pluginsJumpBtn" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)] font-medium transition">
-          Plugins Window (⌘,)
+          Settings Window (⌘,)
         </button>
         <button id="newVmJumpBtn" class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--background)] hover:bg-[var(--accent)] font-medium transition">
           + New VM Sheet
@@ -450,7 +450,7 @@
     </div>
     <div>
       <div class="font-semibold text-[var(--foreground)] mb-1">Unified Plugin Architecture</div>
-      <p class="text-[var(--muted-foreground)]">Only <code>Settings</code> is built-in; all 7 tools (<code>Terminal</code>, <code>Backups</code>, <code>Checkpoints</code>, <code>Updates</code>, <code>Port Forwards</code>, <code>Shared Folders</code>, <code>Memory</code>) + user plugins share the <code>[ Tool ▾ ]</code> Jump-Bar, stationary per-VM bar switch, 1-click <code>[&gt;_]</code> return, and <code>⌘,</code> Plugins window.</p>
+      <p class="text-[var(--muted-foreground)]">Only <code>Settings</code> is built-in; all 7 tools (<code>Terminal</code>, <code>Backups</code>, <code>Checkpoints</code>, <code>Updates</code>, <code>Port Forwards</code>, <code>Shared Folders</code>, <code>Memory</code>) + user plugins share the <code>[ Tool ▾ ]</code> Jump-Bar, stationary per-VM bar switch, and 2-column <code>⌘,</code> App Settings window (<code>Port Forwards</code> + <code>Plugins</code>).</p>
     </div>
     <div>
       <div class="font-semibold text-[var(--foreground)] mb-1">Consistent Embedded Forms</div>
@@ -538,6 +538,18 @@ const state = {
   globalPlugins: { shell: true, backups: true, checkpoints: true, updates: true, ports: true, shares: true, memory: true },
   vmPlugins:     { shell: true, backups: true, checkpoints: true, updates: true, ports: true, shares: true, memory: true },
   pluginsWindowOpen: false,
+  appSettingsTab: "ports",
+  appPfSearch: "",
+  appPfFilter: "all",
+  appPfAdding: false,
+  appPfTargetVm: "anki",
+  appPfMacDraft: "",
+  appPfVmDraft: "",
+  extraVmPorts: {
+    vault: [{ id: 201, mac: 8080, vm: 80, enabled: true }],
+    gnucash: [{ id: 301, mac: 8080, vm: 8080, enabled: false }],
+    calibre: [{ id: 401, mac: 8083, vm: 8083, enabled: true }]
+  },
 
   // Create / Rename / Alert Modals
   createOpen: false,
@@ -1074,7 +1086,10 @@ function renderPortsPane() {
       <div>
         <div class="vmm-sec-title">
           <span>Forwards</span>
-          <button id="ptTogAddBtn" class="row-ibtn">${state.ptAdding ? IC.x : IC.plus}</button>
+          <div class="flex items-center gap-1.5">
+            <button id="ptOpenAllBtn" class="text-[11.5px] font-medium px-1.5 py-0.5 rounded-md hover:bg-black/5 cursor-pointer" style="color: var(--ink-2);" title="All Port Forwards (⌘,)">All…</button>
+            <button id="ptTogAddBtn" class="row-ibtn">${state.ptAdding ? IC.x : IC.plus}</button>
+          </div>
         </div>
         <div class="vmm-group">
           ${state.ptAdding ? `
@@ -1089,8 +1104,7 @@ function renderPortsPane() {
             <div class="vmm-row text-[12.5px]" style="color: var(--ink-2);">None</div>
           ` : state.ports.map(r => `
             <div class="vmm-row justify-between">
-              <div class="flex items-center gap-1 mono num text-[12px] font-medium min-w-0 ${r.enabled ? "" : "opacity-45"}">
-                <span>127.0.0.1:</span>
+              <div class="flex items-center gap-1.5 mono num text-[12px] font-medium min-w-0 ${r.enabled ? "" : "opacity-45"}">
                 ${state.ptEditId === r.id && state.ptEditSide === "mac" ? `
                   <input id="ptInlineIn" value="${r.mac}" class="vmm-field mono num" style="width:54px;height:22px;padding:0 5px;" />
                 ` : `
@@ -1491,8 +1505,8 @@ function renderConfirmAlert() {
         <div class="font-semibold text-[13.5px]">${escapeHtml(a.title)}</div>
         <div class="text-[12px] leading-relaxed" style="color: var(--ink-2);">${escapeHtml(a.body)}</div>
         <div class="flex gap-2 pt-1">
-          <button id="alCancelBtn" class="gbtn glass flex-1">Cancel</button>
-          <button id="alConfirmBtn" class="gbtn destructive flex-1">${escapeHtml(a.cta)}</button>
+          ${a.singleOk ? `` : `<button id="alCancelBtn" class="gbtn glass flex-1">Cancel</button>`}
+          <button id="alConfirmBtn" class="gbtn ${a.nonDestructive || a.singleOk ? "prominent" : "destructive"} flex-1">${escapeHtml(a.cta)}</button>
         </div>
       </div>
     </div>
@@ -1522,30 +1536,137 @@ function renderPluginsWindow() {
     `;
   };
 
+  const isPortsTab = state.appSettingsTab !== "plugins";
+  const allRules = [];
+  for (const v of state.vms) {
+    const list = v.key === "anki" ? state.ports : (state.extraVmPorts[v.key] || []);
+    for (const r of list) allRules.push({ vm: v, r });
+  }
+  allRules.sort((a, b) => (a.r.mac - b.r.mac) || a.vm.name.localeCompare(b.vm.name));
+  const macCounts = {};
+  for (const { r } of allRules) {
+    macCounts[r.mac] = (macCounts[r.mac] || 0) + 1;
+  }
+  const hasAnyConf = Object.values(macCounts).some(c => c > 1);
+  const q = (state.appPfSearch || "").trim().toLowerCase();
+  const visRules = allRules.filter(({ vm, r }) => {
+    if (q && !vm.name.toLowerCase().includes(q) && !String(r.mac).includes(q) && !String(r.vm).includes(q)) return false;
+    if (state.appPfFilter === "active") return vm.status === "running" && r.enabled;
+    if (state.appPfFilter === "conflicts") return macCounts[r.mac] > 1;
+    return true;
+  });
+
   return `
     <div class="absolute inset-0 z-50 flex items-center justify-center p-4" style="background: rgba(0,0,0,0.26);" onclick="event.stopPropagation()">
-      <div class="mac-float-win w-[384px]">
-        <div class="h-[42px] px-3.5 border-b flex items-center justify-between" style="border-color: var(--sep);">
-          <div class="lights"><span id="closePlugWinDot" class="cursor-pointer"></span><span></span><span></span></div>
-          <span class="font-semibold text-[13px]">Plugins</span>
-          <button id="closePlugWinBtn" class="gbtn sm glass">Done</button>
+      <div class="mac-float-win w-[600px] h-[456px] flex overflow-hidden">
+        <div class="w-[152px] shrink-0 border-r flex flex-col" style="border-color: var(--sep); background: var(--sidebar-bg);">
+          <div class="h-[44px] px-3.5 flex items-center shrink-0">
+            <div class="lights"><span id="closePlugWinDot" class="cursor-pointer"></span><span></span><span></span></div>
+          </div>
+          <div class="px-2.5 space-y-1">
+            <div data-app-set-tab="ports" class="sb-row ${isPortsTab ? "active" : ""}">
+              <span class="text-[12.5px] ${isPortsTab ? "font-semibold" : ""} truncate">Port Forwards</span>
+            </div>
+            <div data-app-set-tab="plugins" class="sb-row ${!isPortsTab ? "active" : ""}">
+              <span class="text-[12.5px] ${!isPortsTab ? "font-semibold" : ""} truncate">Plugins</span>
+            </div>
+          </div>
         </div>
-        <div class="p-3.5 max-h-[410px] overflow-y-auto space-y-3">
-          <div>
-            <div class="vmm-sec-title">
-              <span>Installed</span>
-              <button id="instDemoPlugBtn" class="row-ibtn" title="Install Plugin…">${IC.plus}</button>
-            </div>
-            <div class="vmm-group">
-              ${custom.length === 0 ? `<div class="vmm-row text-[12px]" style="color: var(--ink-2);">None</div>` : custom.map(p => rowHtml(p, true)).join("")}
-            </div>
+        <div class="flex-1 flex flex-col min-w-0">
+          <div class="h-[44px] px-4 border-b flex items-center justify-between shrink-0" style="border-color: var(--sep);">
+            <span class="font-semibold text-[13.5px]">${isPortsTab ? "Port Forwards" : "Plugins"}</span>
+            <button id="closePlugWinBtn" class="gbtn sm glass">Done</button>
           </div>
-          <div>
-            <div class="vmm-sec-title"><span>Built-In</span></div>
-            <div class="vmm-group">
-              ${bundled.map(p => rowHtml(p, false)).join("")}
+          ${isPortsTab ? `
+            <div class="flex-1 p-3.5 overflow-y-auto space-y-3.5">
+              <div class="flex items-center justify-between gap-2">
+                <div class="glass h-[28px] rounded-full px-3 flex items-center gap-2 flex-1">
+                  <span style="color: var(--ink-2);">${IC.search}</span>
+                  <input id="appPfSearchIn" value="${escapeHtml(state.appPfSearch)}" placeholder="Search" class="bg-transparent outline-none text-[12px] w-full" style="color: var(--ink);" />
+                </div>
+                <div class="seg-rail" style="flex:0 0 auto;">
+                  <button data-app-pf-flt="all" class="seg-btn px-2.5 ${state.appPfFilter === "all" ? "active" : ""}">All</button>
+                  <button data-app-pf-flt="active" class="seg-btn px-2.5 ${state.appPfFilter === "active" ? "active" : ""}">Active</button>
+                  <button data-app-pf-flt="conflicts" class="seg-btn px-2.5 ${state.appPfFilter === "conflicts" ? "active" : ""}">
+                    <span>Conflicts</span>
+                    ${hasAnyConf ? `<span class="dot orange"></span>` : ``}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div class="vmm-sec-title">
+                  <span>Forwards</span>
+                  <button id="appPfTogAddBtn" class="row-ibtn">${state.appPfAdding ? IC.x : IC.plus}</button>
+                </div>
+                <div class="vmm-group">
+                  ${state.appPfAdding ? `
+                    <div class="vmm-row composer-tint gap-1.5">
+                      <span class="gbtn sm glass shrink-0">${escapeHtml(getVm(state.appPfTargetVm).name)} ▾</span>
+                      <input id="appPfMacIn" value="${escapeHtml(state.appPfMacDraft)}" placeholder="Mac Port" class="vmm-field mono num text-center" />
+                      <span style="color: var(--ink-2);">${IC.arrowRight}</span>
+                      <input id="appPfVmIn" value="${escapeHtml(state.appPfVmDraft)}" placeholder="VM Port" class="vmm-field mono num text-center" />
+                      <button id="appPfCommitBtn" class="gbtn sm prominent shrink-0">Add</button>
+                    </div>
+                  ` : ``}
+                  ${visRules.length === 0 && !state.appPfAdding ? `<div class="vmm-row text-[12px]" style="color: var(--ink-2);">None</div>` : visRules.map(({ vm, r }) => {
+                    return `
+                      <div class="vmm-row justify-between">
+                        <div class="min-w-0 flex-1">
+                          <div class="flex items-center gap-1.5 mono num text-[12px] font-medium ${r.enabled ? "" : "opacity-45"}">
+                            <span class="port-chip">${r.mac}</span>
+                            <span style="color: var(--ink-2);">${IC.arrowRight}</span>
+                            <span class="port-chip" style="color: var(--ink-2);">${r.vm}</span>
+                          </div>
+                          <div class="text-[11px] truncate mt-0.5 flex items-center gap-1" style="color: var(--ink-2);">
+                            <span>${escapeHtml(vm.name)}</span>
+                          </div>
+                        </div>
+                        <div class="flex items-center gap-1.5 shrink-0">
+                          <button class="row-ibtn">${IC.ext}</button>
+                          <div data-app-pf-tog="${vm.key}:${r.id}" class="mac-switch ${r.enabled ? "on" : "off"}"><span></span></div>
+                          <button class="row-ibtn danger">${IC.minus}</button>
+                        </div>
+                      </div>
+                    `;
+                  }).join("")}
+                </div>
+              </div>
+              ${state.detectedPorts.length > 0 && state.appPfFilter !== "conflicts" ? `
+                <div>
+                  <div class="vmm-sec-title"><span>Detected</span></div>
+                  <div class="vmm-group">
+                    ${state.detectedPorts.map((port, idx) => `
+                      <div class="vmm-row justify-between">
+                        <div class="min-w-0">
+                          <div class="mono num text-[12px] font-medium">:${port}</div>
+                          <div class="text-[11px] truncate mt-0.5" style="color: var(--ink-2);">Anki</div>
+                        </div>
+                        <button data-pt-fwd="${idx}" class="gbtn sm glass">Forward</button>
+                      </div>
+                    `).join("")}
+                  </div>
+                </div>
+              ` : ``}
             </div>
-          </div>
+          ` : `
+            <div class="flex-1 p-3.5 overflow-y-auto space-y-3">
+              <div>
+                <div class="vmm-sec-title">
+                  <span>Installed</span>
+                  <button id="instDemoPlugBtn" class="row-ibtn" title="Install Plugin…">${IC.plus}</button>
+                </div>
+                <div class="vmm-group">
+                  ${custom.length === 0 ? `<div class="vmm-row text-[12px]" style="color: var(--ink-2);">None</div>` : custom.map(p => rowHtml(p, true)).join("")}
+                </div>
+              </div>
+              <div>
+                <div class="vmm-sec-title"><span>Built-In</span></div>
+                <div class="vmm-group">
+                  ${bundled.map(p => rowHtml(p, false)).join("")}
+                </div>
+              </div>
+            </div>
+          `}
         </div>
       </div>
     </div>
@@ -1817,12 +1938,12 @@ function bindWorkspaceEvents() {
         v.openElsewhere = true;
         state.activeVm = key;
       } else if (act === "stop") {
-        state.confirmAlert = { title: `Stop “${v.name}”?`, body: "The virtual machine will be powered off immediately.", cta: "Stop", act: "stop", key };
+        state.confirmAlert = { title: `Stop “${v.name}”?`, body: "The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.", cta: "Stop", act: "stop", key };
       } else if (act === "rename") {
         state.renameTargetKey = key;
         state.renameDraft = v.name;
       } else if (act === "delete") {
-        state.confirmAlert = { title: `Delete “${v.name}”?`, body: "The virtual machine and its disk will be removed. This can’t be undone.", cta: "Delete", act: "delete", key };
+        state.confirmAlert = { title: `Delete “${v.name}”?`, body: "The virtual machine and its disk will be deleted. This can’t be undone.", cta: "Delete", act: "delete", key };
       }
       renderStage();
     };
@@ -1892,6 +2013,11 @@ function bindWorkspaceEvents() {
       state.bkSnaps.splice(a.idx, 1);
     } else if (a.act === "chkDel") {
       state.checkpoints.splice(a.idx, 1);
+    } else if (a.act === "ptRm") {
+      state.ports = state.ports.filter(x => x.id !== a.id);
+    } else if (a.act === "open-settings") {
+      state.selectedTool = "settings";
+      state.rightOpen = true;
     }
     renderStage();
   };
@@ -1900,6 +2026,49 @@ function bindWorkspaceEvents() {
   if (cpw) cpw.onclick = () => { state.pluginsWindowOpen = false; renderAll(); };
   const cpwd = document.getElementById("closePlugWinDot");
   if (cpwd) cpwd.onclick = () => { state.pluginsWindowOpen = false; renderAll(); };
+  stage.querySelectorAll("[data-app-set-tab]").forEach(el => {
+    el.onclick = () => { state.appSettingsTab = el.dataset.appSetTab; renderAll(); };
+  });
+  stage.querySelectorAll("[data-app-pf-flt]").forEach(el => {
+    el.onclick = () => { state.appPfFilter = el.dataset.appPfFlt; renderAll(); };
+  });
+  const apfs = document.getElementById("appPfSearchIn");
+  if (apfs) apfs.oninput = () => { state.appPfSearch = apfs.value; renderStage(); };
+  const apfa = document.getElementById("appPfTogAddBtn");
+  if (apfa) apfa.onclick = () => { state.appPfAdding = !state.appPfAdding; renderStage(); };
+  stage.querySelectorAll("[data-app-pf-tog]").forEach(el => {
+    el.onclick = () => {
+      const [vmKey, idStr] = el.dataset.appPfTog.split(":");
+      const id = Number(idStr);
+      const list = vmKey === "anki" ? state.ports : (state.extraVmPorts[vmKey] || []);
+      const rule = list.find(x => x.id === id);
+      if (!rule) return;
+      if (rule.enabled) {
+        rule.enabled = false;
+        renderStage();
+        return;
+      }
+      let ownerVm = null;
+      for (const v of state.vms) {
+        if (v.key === vmKey) continue;
+        const otherList = v.key === "anki" ? state.ports : (state.extraVmPorts[v.key] || []);
+        if (otherList.some(x => x.mac === rule.mac && x.enabled)) { ownerVm = v; break; }
+      }
+      if (ownerVm) {
+        const targetVm = getVm(vmKey);
+        state.confirmAlert = {
+          title: `Port ${rule.mac} Is in Use`,
+          body: `Turn off port ${rule.mac} on “${ownerVm.name}” to enable it on “${targetVm.name}”.`,
+          cta: "OK",
+          singleOk: true,
+          act: "noop"
+        };
+      } else {
+        rule.enabled = true;
+      }
+      renderStage();
+    };
+  });
   stage.querySelectorAll("[data-glob-plug]").forEach(el => {
     el.onclick = () => {
       const id = el.dataset.globPlug;
@@ -1974,8 +2143,8 @@ function bindWorkspaceEvents() {
       const s = state.bkSnaps[Number(b.dataset.bkRest)];
       if (!s) return;
       state.confirmAlert = {
-        title: `Restore Backup from ${s.date}?`,
-        body: "Files and SQLite databases in the guest will be restored to this snapshot.",
+        title: "Restore Backup?",
+        body: `Files in this virtual machine will be restored from ${s.date}. A safety backup is saved first.`,
         cta: "Restore",
         act: "bkRest",
         idx: Number(b.dataset.bkRest)
@@ -1988,8 +2157,8 @@ function bindWorkspaceEvents() {
       const s = state.bkSnaps[Number(b.dataset.bkDel)];
       if (!s) return;
       state.confirmAlert = {
-        title: `Delete Backup from ${s.date}?`,
-        body: "This archive will be permanently removed from the backup repository.",
+        title: "Delete Backup?",
+        body: `The backup from ${s.date} will be deleted. This can’t be undone.`,
         cta: "Delete",
         act: "bkDel",
         idx: Number(b.dataset.bkDel)
@@ -2072,7 +2241,7 @@ function bindWorkspaceEvents() {
       if (!c) return;
       state.confirmAlert = {
         title: `Restore “${c.name}”?`,
-        body: "The virtual machine disk will revert to this checkpoint. Changes made since then will be lost.",
+        body: "This virtual machine will roll back to this checkpoint. Changes made since then will be replaced.",
         cta: "Restore",
         act: "chkRest",
         idx: Number(b.dataset.chkRest)
@@ -2086,7 +2255,7 @@ function bindWorkspaceEvents() {
       if (!c) return;
       state.confirmAlert = {
         title: `Delete “${c.name}”?`,
-        body: "This disk checkpoint will be permanently deleted.",
+        body: "This checkpoint will be deleted. This can’t be undone.",
         cta: "Delete",
         act: "chkDel",
         idx: Number(b.dataset.chkDel)
@@ -2104,6 +2273,8 @@ function bindWorkspaceEvents() {
   if (ucp) ucp.onclick = () => { state.updCopied = true; renderStage(); };
 
   // 5. Port Forwards events
+  const pto = document.getElementById("ptOpenAllBtn");
+  if (pto) pto.onclick = () => { state.appSettingsTab = "ports"; state.pluginsWindowOpen = true; renderAll(); };
   const pta = document.getElementById("ptTogAddBtn");
   if (pta) pta.onclick = () => { state.ptAdding = !state.ptAdding; renderStage(); };
   const ptm = document.getElementById("ptMacIn");
@@ -2138,7 +2309,18 @@ function bindWorkspaceEvents() {
     el.onclick = () => { const r = state.ports.find(x => x.id === Number(el.dataset.ptTog)); if (r) r.enabled = !r.enabled; renderStage(); };
   });
   stage.querySelectorAll("[data-pt-rm]").forEach(b => {
-    b.onclick = () => { state.ports = state.ports.filter(x => x.id !== Number(b.dataset.ptRm)); renderStage(); };
+    b.onclick = () => {
+      const r = state.ports.find(x => x.id === Number(b.dataset.ptRm));
+      if (!r) return;
+      state.confirmAlert = {
+        title: `Remove “${r.mac} → ${r.vm}”?`,
+        body: "This port forward will be removed from this virtual machine.",
+        cta: "Remove",
+        act: "ptRm",
+        id: r.id
+      };
+      renderStage();
+    };
   });
   stage.querySelectorAll("[data-pt-fwd]").forEach(b => {
     b.onclick = () => {
@@ -2277,7 +2459,7 @@ function bindWorkspaceEvents() {
     } else {
       state.confirmAlert = {
         title: `Delete “${v.name}”?`,
-        body: "The virtual machine and its disk will be removed. This can’t be undone.",
+        body: "The virtual machine and its disk will be deleted. This can’t be undone.",
         cta: "Delete",
         act: "delete",
         key: v.key

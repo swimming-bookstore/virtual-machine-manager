@@ -307,31 +307,33 @@ struct BrowserWindowContent: View {
         )) {
             NameMachine(library: library)
         }
-        .alert(
+        .vmmConfirmationSheet(
             "Delete “\(deletingName)”?",
             isPresented: Binding(
                 get: { library.deleting && !library.cloning && handlesKeyShortcuts },
                 set: { shown in
                     if !shown && !library.cloning { library.cancelDelete() }
                 }
-            )
-        ) {
-            Button("Cancel", role: .cancel) { library.cancelDelete() }
-            Button("Delete", role: .destructive) { library.confirmDelete() }
-        } message: {
-            Text("The virtual machine and its disk will be removed. This can’t be undone.")
-        }
-        .alert(
+            ),
+            message: "The virtual machine and its disk will be deleted. This can’t be undone.",
+            confirmTitle: "Delete",
+            destructive: true,
+            onCancel: { library.cancelDelete() },
+            onConfirm: { library.confirmDelete() }
+        )
+        .vmmConfirmationSheet(
             "“\(protectedAlertMachine?.name ?? "This Virtual Machine")” Is Protected",
             isPresented: Binding(
                 get: { library.deleteProtectedAlertDisk != nil && handlesKeyShortcuts },
                 set: { shown in
                     if !shown { library.dismissDeleteProtectedAlert() }
                 }
-            )
-        ) {
-            Button("Cancel", role: .cancel) { library.dismissDeleteProtectedAlert() }
-            Button("Open Settings") {
+            ),
+            message: "Turn off Delete Protection in Settings to delete this virtual machine.",
+            confirmTitle: "Open Settings",
+            destructive: false,
+            onCancel: { library.dismissDeleteProtectedAlert() },
+            onConfirm: {
                 if let machine = protectedAlertMachine {
                     library.dismissDeleteProtectedAlert()
                     selectMachine(key: machine.key)
@@ -345,10 +347,7 @@ struct BrowserWindowContent: View {
                     library.dismissDeleteProtectedAlert()
                 }
             }
-            .keyboardShortcut(.defaultAction)
-        } message: {
-            Text("Turn off Delete Protection in Settings to delete this virtual machine.")
-        }
+        )
         .alert(
             "Couldn’t Delete Virtual Machine",
             isPresented: Binding(
