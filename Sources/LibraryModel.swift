@@ -12,6 +12,8 @@ extension Notification.Name {
     static let vmmFocusSearch = Notification.Name("VMMFocusSearch")
     /// Menu bar: select an inspector tool (`MachineSideTool.rawValue`) and show the inspector (⌥⌘1–⌥⌘8).
     static let vmmSelectInspectorTool = Notification.Name("VMMSelectInspectorTool")
+    /// App Settings (`⌘,`): select a specific settings tab (`AppSettingsTab.rawValue`).
+    static let vmmSelectSettingsTab = Notification.Name("VMMSelectSettingsTab")
     /// Menu bar / Top bar: ask the visible guest pane for `object` (disk path) to confirm Stop.
     static let vmmRequestStop = Notification.Name("VMMRequestStop")
     /// Broadcast when global or per-VM plugin enablement or installation changes.
@@ -718,6 +720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @MainActor
     func bind(_ model: LibraryModel) {
+        AppSettingsWindowController.shared.bind(model)
         if library !== model {
             library = model
             controlServer?.stop()
@@ -725,6 +728,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 controlServer = ControlServer(library: model)
             }
         }
+    }
+
+    @MainActor
+    @objc func showSettingsWindow(_ sender: Any?) {
+        _ = AppSettingsWindowController.shared.show(library: library)
+    }
+
+    @MainActor
+    @objc func showPreferencesWindow(_ sender: Any?) {
+        _ = AppSettingsWindowController.shared.show(library: library)
     }
 
     func applicationWillTerminate(_: Notification) {
@@ -786,6 +799,11 @@ enum AppWindow {
         return id == "quick-start"
             || id.hasPrefix("quick-start-")
             || window.title == "Quick Start"
+    }
+
+    static func isSettings(_ window: NSWindow) -> Bool {
+        let id = window.identifier?.rawValue ?? ""
+        return id == "vmm-settings" || window.title == "Settings"
     }
 
     static func lockIconOnlyToolbar(_ window: NSWindow) {
@@ -880,6 +898,83 @@ enum AppWindow {
         }
         lockIconOnlyToolbar(window)
         syncFullSizeContentViewFrame(window)
+    }
+
+    /// Enforces transparent full-size unified titlebar chrome on the 2-column App `Settings` (`⌘,`) window.
+    static func applySettingsChrome(_ window: NSWindow) {
+        guard window.styleMask.contains(.titled) else { return }
+        if window.title != "Settings" {
+            window.title = "Settings"
+        }
+        if !window.styleMask.contains(.resizable) || !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert([.resizable, .fullSizeContentView])
+        }
+        if window.titleVisibility != .hidden {
+            window.titleVisibility = .hidden
+        }
+        if !window.titlebarAppearsTransparent {
+            window.titlebarAppearsTransparent = true
+        }
+        if window.tabbingMode != .disallowed {
+            window.tabbingMode = .disallowed
+        }
+        if window.isRestorable {
+            window.isRestorable = false
+        }
+        if window.toolbarStyle != .unified {
+            window.toolbarStyle = .unified
+        }
+        if window.toolbar == nil {
+            let emptyToolbar = NSToolbar(identifier: "VMMSettingsWindowToolbar")
+            emptyToolbar.showsBaselineSeparator = false
+            emptyToolbar.allowsUserCustomization = false
+            emptyToolbar.autosavesConfiguration = false
+            emptyToolbar.displayMode = .iconOnly
+            if #available(macOS 15.0, *) {
+                emptyToolbar.allowsDisplayModeCustomization = false
+            }
+            window.toolbar = emptyToolbar
+        }
+        if window.toolbar?.showsBaselineSeparator != false {
+            window.toolbar?.showsBaselineSeparator = false
+        }
+        let minSize = NSSize(width: 560, height: 420)
+        if window.contentMinSize != minSize {
+            window.contentMinSize = minSize
+        }
+        let curContent = window.contentRect(forFrameRect: window.frame).size
+        if curContent.width < minSize.width || curContent.height < minSize.height {
+            window.setContentSize(NSSize(
+                width: max(curContent.width, 600),
+                height: max(curContent.height, 468)
+            ))
+        }
+        let unbounded = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        if window.contentMaxSize.width < 10_000 || window.contentMaxSize.height < 10_000 {
+            window.contentMaxSize = unbounded
+        }
+        if window.maxSize.width < 10_000 || window.maxSize.height < 10_000 {
+            window.maxSize = unbounded
+        }
+        if window.collectionBehavior.contains(.fullScreenNone)
+            || window.collectionBehavior.contains(.fullScreenAuxiliary)
+            || !window.collectionBehavior.contains(.fullScreenPrimary) {
+            var behavior = window.collectionBehavior
+            behavior.remove(.fullScreenNone)
+            behavior.remove(.fullScreenAuxiliary)
+            behavior.insert(.fullScreenPrimary)
+            window.collectionBehavior = behavior
+        }
+        lockIconOnlyToolbar(window)
+        syncFullSizeContentViewFrame(window)
+        if let zoom = window.standardWindowButton(.zoomButton) {
+            if zoom.isHidden { zoom.isHidden = false }
+            if zoom.alphaValue < 1.0 { zoom.alphaValue = 1.0 }
+            if !zoom.isEnabled { zoom.isEnabled = true }
+        }
     }
 
     static func syncFullSizeContentViewFrame(_ window: NSWindow) {

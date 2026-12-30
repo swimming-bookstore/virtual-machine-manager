@@ -129,18 +129,14 @@ struct Install: View {
             guard (note.object as? String) == disk, !stopDisabled, isActiveWindow else { return }
             confirmingStop = true
         }
-        .alert(
+        .vmmConfirmationSheet(
             "Stop “\(machineName ?? "this virtual machine")”?",
-            isPresented: $confirmingStop
-        ) {
-            Button("Cancel", role: .cancel) { confirmingStop = false }
-            Button("Stop", role: .destructive) {
-                confirmingStop = false
-                guest.halt()
-            }
-        } message: {
-            Text("The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.")
-        }
+            isPresented: $confirmingStop,
+            message: "The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.",
+            confirmTitle: "Stop",
+            destructive: true,
+            onConfirm: { guest.halt() }
+        )
     }
 
     private var guestStage: some View {

@@ -926,3 +926,213 @@ struct VMMPatternPrefixBadge: View {
     }
 }
 
+// MARK: - E2E Control Hit-Test Anchor (`VMMWindowHitProbe`)
+
+/// Transparent, hit-test-inert `NSView` marker exposing exact `NSWindow` coordinates of SwiftUI controls to E2E tests.
+struct VMMWindowHitProbe: NSViewRepresentable {
+    let id: String
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.identifier = NSUserInterfaceItemIdentifier(id)
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        if nsView.identifier?.rawValue != id {
+            nsView.identifier = NSUserInterfaceItemIdentifier(id)
+        }
+    }
+
+    final class ProbeView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+}
+
+// MARK: - Iconless Native Confirmation Sheet (`VMMConfirmationSheet`)
+
+struct VMMConfirmationSheet: View {
+    let title: String
+    let message: String
+    let confirmTitle: String
+    var destructive: Bool = true
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 13.5, weight: .bold))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 8)
+
+            HStack(spacing: 8) {
+                Button(action: onCancel) {
+                    Text("Cancel")
+                        .frame(maxWidth: .infinity)
+                }
+                .vmmGlassButtonStyle()
+                .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
+                .background(VMMWindowHitProbe(id: "vmm-confirm-cancel"))
+
+                Button(action: onConfirm) {
+                    Text(confirmTitle)
+                        .frame(maxWidth: .infinity)
+                }
+                .vmmGlassProminentButtonStyle()
+                .tint(destructive ? .red : nil)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .background(VMMWindowHitProbe(id: "vmm-confirm-action"))
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 18)
+        .padding(.bottom, 16)
+        .frame(width: 272)
+        .background(VMMWindowHitProbe(id: "vmm-confirm-sheet"))
+    }
+}
+
+extension View {
+    func vmmConfirmationSheet(
+        _ title: String,
+        isPresented: Binding<Bool>,
+        message: String,
+        confirmTitle: String,
+        destructive: Bool = true,
+        onCancel: (() -> Void)? = nil,
+        onConfirm: @escaping () -> Void
+    ) -> some View {
+        self.background(
+            EmptyView()
+                .sheet(isPresented: isPresented) {
+                    VMMConfirmationSheet(
+                        title: title,
+                        message: message,
+                        confirmTitle: confirmTitle,
+                        destructive: destructive,
+                        onCancel: {
+                            isPresented.wrappedValue = false
+                            onCancel?()
+                        },
+                        onConfirm: {
+                            isPresented.wrappedValue = false
+                            onConfirm()
+                        }
+                    )
+                }
+        )
+    }
+
+    func vmmConfirmationSheet<Item>(
+        presenting item: Binding<Item?>,
+        title: @escaping (Item) -> String,
+        message: @escaping (Item) -> String,
+        confirmTitle: String,
+        destructive: Bool = true,
+        onConfirm: @escaping (Item) -> Void
+    ) -> some View {
+        self.background(
+            EmptyView()
+                .sheet(
+                    isPresented: Binding(
+                        get: { item.wrappedValue != nil },
+                        set: { if !$0 { item.wrappedValue = nil } }
+                    )
+                ) {
+                    if let current = item.wrappedValue {
+                        VMMConfirmationSheet(
+                            title: title(current),
+                            message: message(current),
+                            confirmTitle: confirmTitle,
+                            destructive: destructive,
+                            onCancel: {
+                                item.wrappedValue = nil
+                            },
+                            onConfirm: {
+                                let target = current
+                                item.wrappedValue = nil
+                                onConfirm(target)
+                            }
+                        )
+                    }
+                }
+        )
+    }
+
+    func vmmNoticeSheet<Item>(
+        presenting item: Binding<Item?>,
+        title: @escaping (Item) -> String,
+        message: @escaping (Item) -> String,
+        buttonTitle: String = "OK"
+    ) -> some View {
+        self.background(
+            EmptyView()
+                .sheet(
+                    isPresented: Binding(
+                        get: { item.wrappedValue != nil },
+                        set: { if !$0 { item.wrappedValue = nil } }
+                    )
+                ) {
+                    if let current = item.wrappedValue {
+                        VMMNoticeSheet(
+                            title: title(current),
+                            message: message(current),
+                            buttonTitle: buttonTitle,
+                            onDismiss: {
+                                item.wrappedValue = nil
+                            }
+                        )
+                    }
+                }
+        )
+    }
+}
+
+struct VMMNoticeSheet: View {
+    let title: String
+    let message: String
+    var buttonTitle: String = "OK"
+    let onDismiss: () -> Void
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 13.5, weight: .bold))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(message)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 8)
+
+            Button(action: onDismiss) {
+                Text(buttonTitle)
+                    .frame(maxWidth: .infinity)
+            }
+            .vmmGlassProminentButtonStyle()
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+            .background(VMMWindowHitProbe(id: "vmm-notice-ok"))
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 18)
+        .padding(.bottom, 16)
+        .frame(width: 272)
+        .background(VMMWindowHitProbe(id: "vmm-confirm-sheet"))
+    }
+}
+
+

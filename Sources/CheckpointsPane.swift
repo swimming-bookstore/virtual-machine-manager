@@ -117,38 +117,30 @@ struct MachineCheckpointsView: View {
                 reloadCheckpoints()
             }
         }
-        .alert(
-            "Restore Checkpoint?",
-            isPresented: Binding(
-                get: { pendingRestore != nil },
-                set: { if !$0 { pendingRestore = nil } }
-            ),
-            presenting: pendingRestore
-        ) { item in
-            Button("Cancel", role: .cancel) { pendingRestore = nil }
-            Button("Restore", role: .destructive) {
-                pendingRestore = nil
+        .vmmConfirmationSheet(
+            presenting: $pendingRestore,
+            title: { item in "Restore “\(item.name)”?" },
+            message: { _ in
+                "This virtual machine will roll back to this checkpoint. Changes made since then will be replaced."
+            },
+            confirmTitle: "Restore",
+            destructive: true,
+            onConfirm: { item in
                 restoreCheckpoint(item)
             }
-        } message: { item in
-            Text("Roll back this VM to “\(item.name)”? Changes made since this checkpoint will be replaced.")
-        }
-        .alert(
-            "Delete Checkpoint?",
-            isPresented: Binding(
-                get: { pendingDelete != nil },
-                set: { if !$0 { pendingDelete = nil } }
-            ),
-            presenting: pendingDelete
-        ) { item in
-            Button("Cancel", role: .cancel) { pendingDelete = nil }
-            Button("Delete", role: .destructive) {
-                pendingDelete = nil
+        )
+        .vmmConfirmationSheet(
+            presenting: $pendingDelete,
+            title: { item in "Delete “\(item.name)”?" },
+            message: { _ in
+                "This checkpoint will be deleted. This can’t be undone."
+            },
+            confirmTitle: "Delete",
+            destructive: true,
+            onConfirm: { item in
                 deleteCheckpoint(item)
             }
-        } message: { item in
-            Text("Delete the checkpoint “\(item.name)”?")
-        }
+        )
         .alert(
             "Checkpoint Error",
             isPresented: Binding(

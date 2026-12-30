@@ -310,22 +310,18 @@ struct MachineMemoryView: View {
                 reloadExternalChanges()
             }
         }
-        .alert(
-            pendingDeleteSkill.map { "Delete “\($0)”?" } ?? "Delete Skill?",
-            isPresented: Binding(
-                get: { pendingDeleteSkill != nil },
-                set: { if !$0 { pendingDeleteSkill = nil } }
-            ),
-            presenting: pendingDeleteSkill
-        ) { file in
-            Button("Cancel", role: .cancel) { pendingDeleteSkill = nil }
-            Button("Delete", role: .destructive) {
-                pendingDeleteSkill = nil
+        .vmmConfirmationSheet(
+            presenting: $pendingDeleteSkill,
+            title: { file in "Delete “\(file)”?" },
+            message: { _ in
+                "This skill file will be deleted from the virtual machine’s memory. This can’t be undone."
+            },
+            confirmTitle: "Delete",
+            destructive: true,
+            onConfirm: { file in
                 deleteSkillFile(file)
             }
-        } message: { _ in
-            Text("The skill file will be deleted from this virtual machine’s memory.")
-        }
+        )
         .alert(
             "Memory Error",
             isPresented: Binding(

@@ -32,7 +32,7 @@ Virtual Machine Manager is written in **100% native SwiftUI and AppKit** (zero E
 | `⌥⌘6` | Switch Inspector to **Shared Folders** (`vmm-share` zero-reboot live VirtioFS folder sharing) |
 | `⌥⌘7` | Switch Inspector to **Memory** (`vmm-memory` `SOUL.md` / `MEMORY.md` toggle & viewer) |
 | `⌥⌘8` | Switch Inspector to **Settings** (CPU, Memory, Storage, Memory Balloon, Delete Protection) |
-| `⌘,` | Open **Plugins** window (manage global & bundled plugins) |
+| `⌘,` | Open **Settings** window (centralized cross-VM **Port Forwards** & global **Plugins** manager) |
 
 ---
 
@@ -53,7 +53,7 @@ Backed by the bundled **`vmm-checkpoints`** plugin (`machines/<VM>/checkpoints/<
 Checks for pending Debian 13 security and package updates inside the guest (`src/apt.rs`) and applies them non-interactively with live progress feedback.
 
 ### 5. Port Forwards (`⌥⌘5`)
-Backed by the bundled **`vmm-ports`** plugin (`machines/<VM>/ports.json`), lets you save `127.0.0.1:<hostPort> → <guestPort>` tunnels (such as Zola `1111`, Vite `5173`, or Postgres `5432`) that connect automatically whenever the VM boots or resumes, with live listening-port detection and one-click **Open in Browser**.
+Backed by the bundled **`vmm-ports`** plugin (`machines/<VM>/ports.json`), lets you save `<hostPort> → <guestPort>` localhost tunnels on `127.0.0.1` (such as Zola `1111`, Vite `5173`, or Postgres `5432`) that connect automatically whenever the VM boots or resumes, with inline port editing, live listening-port detection, and one-click **Open in Browser**. To audit, filter (`All` / `Active` / `Conflicts`), or edit port forwards across **all** virtual machines in one Mac-port-sorted table, click **All…** in the `Forwards` header or open **Settings… (`⌘,`) ▸ Port Forwards**.
 
 ### 6. Shared Folders (`⌥⌘6`)
 Backed by the bundled **`vmm-share`** plugin and Apple `Virtualization.framework`'s `VZMultipleDirectoryShare`, lets you toggle host folder sharing on or off per virtual machine and add, toggle, or remove Mac directories **live while the VM is running** with zero reboot (read-only by default for safety).

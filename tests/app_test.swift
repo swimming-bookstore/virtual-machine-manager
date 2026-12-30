@@ -1744,6 +1744,356 @@ func testSidePanelStateAndSharedShellSlot() throws {
         "Detected port label renders verbatim without localized thousands comma (:8080, never :8,080)"
     )
 
+    // App Settings (⌘,) tab persistence defaults to Port Forwards and remembers last selected category.
+    let settingsTmp = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("vmm-settings-tab-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: settingsTmp) }
+    try checkEqual(AppSettingsTab.loadPersisted(in: settingsTmp), .ports, "App Settings defaults to Port Forwards when unset")
+    AppSettingsTab.savePersisted(.plugins, in: settingsTmp)
+    try checkEqual(AppSettingsTab.loadPersisted(in: settingsTmp), .plugins, "App Settings remembers Plugins selection")
+    AppSettingsTab.savePersisted(.ports, in: settingsTmp)
+    try checkEqual(AppSettingsTab.loadPersisted(in: settingsTmp), .ports, "App Settings remembers Port Forwards selection")
+
+    // End-to-end App Settings (⌘,) window test: opening via AppSettingsWindowController (and hostile
+    // default-sizingOptions NSHostingController), clicking through All / Active / Conflicts filters,
+    // Add Port Forward (+) composer, and Port Forwards / Plugins sidebar tabs keeps `.resizable` and
+    // the green traffic-light zoom button visible and enabled on every animation & layout frame.
+    do {
+        let machinesRoot = SupportDir.url.appendingPathComponent("machines", isDirectory: true)
+        let ankiName = "e2e-anki-\(UUID().uuidString.prefix(6))"
+        let devName = "e2e-dev-\(UUID().uuidString.prefix(6))"
+        let ankiDir = machinesRoot.appendingPathComponent(ankiName, isDirectory: true)
+        let devDir = machinesRoot.appendingPathComponent(devName, isDirectory: true)
+        try FileManager.default.createDirectory(at: ankiDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: devDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: ankiDir)
+            try? FileManager.default.removeItem(at: devDir)
+        }
+
+        let ankiDisk = ankiDir.appendingPathComponent("disk.img")
+        let devDisk = devDir.appendingPathComponent("disk.img")
+        try writePartitionedDisk(at: ankiDisk, gib: 1)
+        try writePartitionedDisk(at: devDisk, gib: 1)
+
+        let (_, err1) = Worker.savePorts(
+            disk: ankiDisk,
+            items: [
+                PortForwardItem(hostPort: 3000, guestPort: 3000, label: "", enabled: true),
+                PortForwardItem(hostPort: 8080, guestPort: 8080, label: "", enabled: true)
+            ],
+            checkHost: false
+        )
+        try checkEqual(err1, nil, "Seeded anki port forwards for Settings E2E")
+        let (_, err2) = Worker.savePorts(
+            disk: devDisk,
+            items: [
+                PortForwardItem(hostPort: 8080, guestPort: 80, label: "", enabled: false)
+            ],
+            checkHost: false
+        )
+        try checkEqual(err2, nil, "Seeded dev-box conflicting (disabled) port forward for Settings E2E")
+
+        // Verify PortForwardConflict detects anki as active owner of Mac port 8080 when queried from dev-box.
+        let ownerBefore = PortForwardConflict.activeOwner(of: 8080, excludingDisk: devDisk.path)
+        try checkEqual(ownerBefore?.disk, ankiDisk.path, "PortForwardConflict finds anki as active owner of 8080")
+        try checkEqual(ownerBefore?.machineName, ankiName, "PortForwardConflict reports owner VM name")
+        try checkEqual(PortForwardConflict.activeOwner(of: 8080, excludingDisk: ankiDisk.path), nil, "anki sees no external conflict when dev-box 8080 is disabled")
+
+        let e2eLib = LibraryModel()
+        e2eLib.refresh()
+        try check(e2eLib.machines.contains(where: { $0.disk == ankiDisk.path }), "LibraryModel discovered seeded e2e-anki VM")
+        try check(e2eLib.machines.contains(where: { $0.disk == devDisk.path }), "LibraryModel discovered seeded e2e-dev VM")
+
+        func findProbe(_ id: String, in root: NSView) -> NSView? {
+            if root.identifier?.rawValue == id
+                && !root.isHiddenOrHasHiddenAncestor
+                && root.alphaValue > 0.01
+                && root.bounds.width > 0
+                && root.bounds.height > 0 {
+                return root
+            }
+            for sub in root.subviews {
+                if let found = findProbe(id, in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        func hasProbe(_ id: String, in window: NSWindow) -> Bool {
+            guard let contentView = window.contentView else { return false }
+            window.layoutIfNeeded()
+            contentView.layoutSubtreeIfNeeded()
+            return findProbe(id, in: contentView) != nil
+        }
+
+        func clickProbe(_ id: String, in window: NSWindow) throws {
+            guard let contentView = window.contentView else {
+                throw CheckError(description: "Settings window missing contentView")
+            }
+            window.layoutIfNeeded()
+            contentView.layoutSubtreeIfNeeded()
+            guard let probe = findProbe(id, in: contentView) else {
+                throw CheckError(description: "Could not find rendered control probe '\(id)' in Settings window")
+            }
+            let winPt = probe.convert(NSPoint(x: probe.bounds.midX, y: probe.bounds.midY), to: nil)
+            if !window.isKeyWindow {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: winPt,
+                modifierFlags: [],
+                timestamp: now,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 1.0
+            ), let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: winPt,
+                modifierFlags: [],
+                timestamp: now + 0.01,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 1,
+                clickCount: 1,
+                pressure: 0.0
+            ) else {
+                throw CheckError(description: "Failed to synthesize mouse click NSEvent for '\(id)'")
+            }
+            window.sendEvent(down)
+            window.sendEvent(up)
+        }
+
+        func assertGreenZoomIntact(_ win: NSWindow, context: String) throws {
+            try check(win.styleMask.contains(.resizable), "Settings window keeps .resizable (\(context))")
+            try check(win.styleMask.contains(.fullSizeContentView), "Settings window keeps .fullSizeContentView (\(context))")
+            try check(!win.collectionBehavior.contains(.fullScreenNone), "Settings window never gets .fullScreenNone (\(context))")
+            try check(!win.collectionBehavior.contains(.fullScreenAuxiliary), "Settings window never gets .fullScreenAuxiliary (\(context))")
+            try check(win.collectionBehavior.contains(.fullScreenPrimary), "Settings window keeps .fullScreenPrimary (\(context))")
+            try check(win.maxSize.width > 10_000 && win.maxSize.height > 10_000, "Settings window maxSize stays unbounded (\(context))")
+            try check(win.contentMaxSize.width > 10_000 && win.contentMaxSize.height > 10_000, "Settings window contentMaxSize stays unbounded (\(context))")
+            guard let zoom = win.standardWindowButton(.zoomButton) else {
+                throw CheckError(description: "Missing green zoom traffic-light button (\(context))")
+            }
+            try check(!zoom.isHidden, "Green zoom button is not hidden (\(context))")
+            try check(zoom.superview?.isHidden != true, "Green zoom button container is not hidden (\(context))")
+            try check(zoom.alphaValue >= 0.99, "Green zoom button alpha stays 1.0 (\(context))")
+            try check(zoom.isEnabled, "Green zoom button stays enabled (\(context))")
+        }
+
+        func pumpAndAssertEveryFrame(_ win: NSWindow, duration: TimeInterval = 0.30, context: String) throws {
+            win.contentView?.layoutSubtreeIfNeeded()
+            win.update()
+            try assertGreenZoomIntact(win, context: "\(context) [immediate]")
+            let steps = max(1, Int(ceil(duration / 0.02)))
+            for step in 1...steps {
+                pumpMainRunLoop(0.02)
+                win.contentView?.layoutSubtreeIfNeeded()
+                win.update()
+                try assertGreenZoomIntact(win, context: "\(context) [frame \(step)/\(steps)]")
+            }
+        }
+
+        func runFullSettingsInteractionFlow(_ win: NSWindow, labelPrefix: String) throws {
+            try pumpAndAssertEveryFrame(win, duration: 0.12, context: "\(labelPrefix): initial All")
+            try check(hasProbe("settings-ports-row-3000", in: win), "\(labelPrefix): All filter renders port 3000")
+            try check(hasProbe("settings-ports-row-8080", in: win), "\(labelPrefix): All filter renders port 8080")
+
+            // Switch All -> Active via real mouse click (shrinks list to empty "None" state while animating filter pill)
+            let activeProbe = findProbe("settings-ports-filter-active", in: win.contentView!)
+            let activePt = activeProbe.map { $0.convert(NSPoint(x: $0.bounds.midX, y: $0.bounds.midY), to: nil) } ?? .zero
+            let hitView = win.contentView?.superview?.hitTest(activePt)
+            try clickProbe("settings-ports-filter-active", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.40, context: "\(labelPrefix): All -> Active")
+            try check(
+                hasProbe("settings-ports-empty", in: win),
+                "\(labelPrefix): Active filter switches view to None (winFrame=\(win.frame), cvFrame=\(win.contentView?.frame ?? .zero), pt=\(activePt), isKey=\(win.isKeyWindow), hit=\(String(describing: hitView)))"
+            )
+            try check(!hasProbe("settings-ports-row-3000", in: win), "\(labelPrefix): Active filter hides stopped VM port 3000")
+
+            // Switch Active -> Conflicts via real mouse click (grows list to 2 conflicting 8080 rows)
+            try clickProbe("settings-ports-filter-conflicts", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.40, context: "\(labelPrefix): Active -> Conflicts")
+            try check(hasProbe("settings-ports-row-8080", in: win), "\(labelPrefix): Conflicts filter shows conflicting port 8080")
+            try check(!hasProbe("settings-ports-row-3000", in: win), "\(labelPrefix): Conflicts filter hides non-conflicting port 3000")
+
+            // Switch Conflicts -> All via real mouse click (grows list back to 3 rows)
+            try clickProbe("settings-ports-filter-all", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.40, context: "\(labelPrefix): Conflicts -> All")
+            try check(hasProbe("settings-ports-row-3000", in: win), "\(labelPrefix): All filter restores port 3000")
+
+            // Toggle Add Port Forward (+) composer open & closed via real mouse click
+            try clickProbe("settings-ports-add", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.20, context: "\(labelPrefix): open + composer")
+            try check(hasProbe("settings-ports-composer", in: win), "\(labelPrefix): clicking + opens embedded composer")
+            try clickProbe("settings-ports-add", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.20, context: "\(labelPrefix): close + composer")
+            try check(!hasProbe("settings-ports-composer", in: win), "\(labelPrefix): clicking x closes embedded composer")
+
+            // Switch sidebar Port Forwards -> Plugins -> Port Forwards via real mouse clicks
+            try clickProbe("settings-tab-plugins", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.24, context: "\(labelPrefix): Port Forwards -> Plugins")
+            try check(hasProbe("settings-plugins-pane", in: win), "\(labelPrefix): Plugins tab mounts PluginsSettingsView")
+
+            try clickProbe("settings-tab-ports", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.24, context: "\(labelPrefix): Plugins -> Port Forwards")
+            try check(hasProbe("settings-ports-row-3000", in: win), "\(labelPrefix): Port Forwards tab remounts port rows")
+
+            // Switch All -> Conflicts -> Active -> All again after returning from Plugins
+            try clickProbe("settings-ports-filter-conflicts", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.26, context: "\(labelPrefix): post-Plugins All -> Conflicts")
+            try clickProbe("settings-ports-filter-active", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.26, context: "\(labelPrefix): post-Plugins Conflicts -> Active")
+            try clickProbe("settings-ports-filter-all", in: win)
+            try pumpAndAssertEveryFrame(win, duration: 0.26, context: "\(labelPrefix): post-Plugins Active -> All")
+        }
+
+        // 1. Production `AppSettingsWindowController` (used by `⌘,` menu bar and Inspector `All…`).
+        let controller = AppSettingsWindowController()
+        guard let prodWin = controller.show(library: e2eLib, tab: .ports, activateApp: false) else {
+            throw CheckError(description: "AppSettingsWindowController failed to create Settings window")
+        }
+        defer { controller.close() }
+        try check(AppWindow.isSettings(prodWin), "AppWindow.isSettings recognizes production Settings window")
+        try check(!AppWindow.isMain(prodWin), "AppWindow.isMain does not mistake Settings window for VM workspace")
+        try runFullSettingsInteractionFlow(prodWin, labelPrefix: "Production SettingsWindow")
+
+        // Conflict enable protection E2E (strict non-mutating OK sheet):
+        // Toggling dev-box's disabled 8080 switch On while anki already has 8080 enabled must NOT enable dev-box
+        // and must NEVER modify anki; it presents the iconless `Port 8080 Is in Use` notice sheet with `OK`.
+        try clickProbe("settings-ports-switch-\(devName)-8080", in: prodWin)
+        pumpMainRunLoop(0.18)
+        guard let noticeSheet = prodWin.attachedSheet else {
+            throw CheckError(description: "Toggling conflicting port 8080 On must present Port 8080 Is in Use OK sheet")
+        }
+        try check(hasProbe("vmm-confirm-sheet", in: noticeSheet), "Conflict notice uses iconless sheet")
+        try check(hasProbe("vmm-notice-ok", in: noticeSheet), "Conflict notice has single OK button")
+        try check(!hasProbe("vmm-confirm-action", in: noticeSheet), "Conflict notice has no mutating Switch button")
+        try checkEqual(
+            Worker.ports(disk: ankiDisk).first(where: { $0.hostPort == 8080 })?.enabled,
+            true,
+            "anki 8080 remains enabled while conflict notice is shown"
+        )
+        try checkEqual(
+            Worker.ports(disk: devDisk).first(where: { $0.hostPort == 8080 })?.enabled,
+            false,
+            "dev-box 8080 remains disabled while conflict notice is shown"
+        )
+
+        // Clicking OK dismisses the sheet without touching anki.
+        try clickProbe("vmm-notice-ok", in: noticeSheet)
+        pumpMainRunLoop(0.18)
+        try check(prodWin.attachedSheet == nil, "OK dismisses Port 8080 Is in Use sheet")
+        try checkEqual(
+            Worker.ports(disk: ankiDisk).first(where: { $0.hostPort == 8080 })?.enabled,
+            true,
+            "OK leaves anki 8080 untouched and enabled"
+        )
+        try checkEqual(
+            Worker.ports(disk: devDisk).first(where: { $0.hostPort == 8080 })?.enabled,
+            false,
+            "OK leaves dev-box 8080 disabled"
+        )
+
+        // Manually turning anki's 8080 switch Off, then turning dev-box's 8080 switch On succeeds with no popup.
+        try clickProbe("settings-ports-switch-\(ankiName)-8080", in: prodWin)
+        pumpMainRunLoop(0.16)
+        try checkEqual(
+            Worker.ports(disk: ankiDisk).first(where: { $0.hostPort == 8080 })?.enabled,
+            false,
+            "Manually toggling anki 8080 switch turns it Off"
+        )
+        try clickProbe("settings-ports-switch-\(devName)-8080", in: prodWin)
+        pumpMainRunLoop(0.16)
+        try check(prodWin.attachedSheet == nil, "Enabling dev-box 8080 after anki 8080 is Off presents no conflict sheet")
+        try checkEqual(
+            Worker.ports(disk: devDisk).first(where: { $0.hostPort == 8080 })?.enabled,
+            true,
+            "dev-box 8080 enables cleanly once anki 8080 is manually turned Off"
+        )
+        try checkEqual(
+            PortForwardConflict.activeOwner(of: 8080, excludingDisk: ankiDisk.path)?.disk,
+            devDisk.path,
+            "dev-box is now the active owner of Mac port 8080"
+        )
+
+        // Re-enabling per-VM Port Forwards plugin pauses any on-disk enabled rules that now conflict with another VM.
+        _ = Worker.savePorts(
+            disk: ankiDisk,
+            items: [
+                PortForwardItem(hostPort: 3000, guestPort: 3000, label: "", enabled: true),
+                PortForwardItem(hostPort: 8080, guestPort: 8080, label: "", enabled: true)
+            ],
+            checkHost: false
+        )
+        PortForwardConflict.pauseConflictingRulesBeforePluginEnable(on: ankiDisk.path)
+        try checkEqual(
+            Worker.ports(disk: ankiDisk).first(where: { $0.hostPort == 8080 })?.enabled,
+            false,
+            "pauseConflictingRulesBeforePluginEnable pauses conflicting 8080 on anki"
+        )
+        try checkEqual(
+            Worker.ports(disk: ankiDisk).first(where: { $0.hostPort == 3000 })?.enabled,
+            true,
+            "pauseConflictingRulesBeforePluginEnable preserves non-conflicting 3000 on anki"
+        )
+
+        // Close and reopen Settings (verifies isReleasedWhenClosed == false and zoom button across reopen).
+        controller.close()
+        pumpMainRunLoop(0.05)
+        guard let reopenedWin = controller.show(library: e2eLib, tab: .ports, activateApp: false) else {
+            throw CheckError(description: "AppSettingsWindowController failed to reopen Settings window")
+        }
+        try check(reopenedWin === prodWin, "Settings window reuses single AppSettingsWindow instance across close/reopen")
+        try clickProbe("settings-ports-filter-active", in: reopenedWin)
+        try pumpAndAssertEveryFrame(reopenedWin, duration: 0.24, context: "Reopened SettingsWindow: All -> Active")
+        try clickProbe("settings-ports-filter-conflicts", in: reopenedWin)
+        try pumpAndAssertEveryFrame(reopenedWin, duration: 0.24, context: "Reopened SettingsWindow: Active -> Conflicts")
+        controller.close()
+        pumpMainRunLoop(0.05)
+
+        // 2. Hostile raw `NSWindow` with default `NSHostingController` sizingOptions ([.minSize, .intrinsicContentSize, .maxSize]),
+        // clamped maxSize/contentMaxSize, stripped .resizable, and .fullScreenNone (simulating SwiftUI PreferencesBridge).
+        final class HostileTestWindow: NSWindow {
+            override var canBecomeKey: Bool { true }
+            override var canBecomeMain: Bool { true }
+        }
+        let hostileHC = NSHostingController(rootView: AppSettingsView(library: e2eLib, initialTab: .ports))
+        try check(!hostileHC.sizingOptions.isEmpty, "Default NSHostingController starts with non-empty sizingOptions")
+        let hostileWin = HostileTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 600, height: 468),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        defer { hostileWin.close() }
+        hostileWin.isReleasedWhenClosed = false
+        hostileWin.collectionBehavior.insert(.fullScreenNone)
+        hostileWin.maxSize = NSSize(width: 600, height: 468)
+        hostileWin.contentMaxSize = NSSize(width: 600, height: 468)
+        hostileWin.contentViewController = hostileHC
+        NSApp.activate(ignoringOtherApps: true)
+        hostileWin.makeKeyAndOrderFront(nil)
+        hostileWin.makeKey()
+        pumpMainRunLoop(0.08)
+        try runFullSettingsInteractionFlow(hostileWin, labelPrefix: "Hostile PreferencesBridge-style NSWindow")
+
+        // Even if external code strips `.resizable`, clamps `maxSize`, or inserts `.fullScreenNone` mid-session:
+        hostileWin.styleMask.remove(.resizable)
+        hostileWin.maxSize = NSSize(width: 600, height: 468)
+        hostileWin.contentMaxSize = NSSize(width: 600, height: 468)
+        hostileWin.collectionBehavior.insert(.fullScreenNone)
+        pumpMainRunLoop(0.05)
+        hostileWin.update()
+        try assertGreenZoomIntact(hostileWin, context: "Hostile NSWindow mid-session recovery")
+    }
+
     // Live VM name validation for + New and Rename sheets.
     lib.machines = [Machine(name: "Anki", disk: "/tmp/anki.img", key: "k-anki")]
     try check(lib.validateCandidateName("anki") != nil, "Case-insensitive duplicate VM name produces inline error")

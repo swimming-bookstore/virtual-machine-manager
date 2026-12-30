@@ -3,7 +3,7 @@
 This document is the **single source of truth** for the macOS app's visual layout, navigation storyboard, interaction states, and HIG rules. AI agents must read this file before modifying any UI in `Sources/` and must not deviate from it without explicit user approval.
 
 **Approved master visual reference:**
-- [`docs/mockups/app-ui.html`](mockups/app-ui.html) — Authoritative interactive specification covering the Full-Width 50pt Stationary Top Bar (`0px` right-control shift), State-Adaptive Collapsible Left Sidebar (`Search`, `Running (n)` and `Paused (n)` `16:10` preview cards, `Stopped (n)` compact rows, `+ New`), Center Guest Canvas, Unified Plugin Architecture (`42pt` `[ Tool ▾ ]` Jump-Bar + stationary per-VM switch), consistent embedded Row 1 `+` composers across `Checkpoints` / `Shared Folders` / `Port Forwards` / `Backups` / `Memory`, built-in `Settings`, `⌘,` `Plugins` window (`Installed` + `Built-In`), `+ New Virtual Machine` & `Rename` sheets, and Single-Window First-Run Debian 13 Setup.
+- [`docs/mockups/app-ui.html`](mockups/app-ui.html) — Authoritative interactive specification covering the Full-Width 50pt Stationary Top Bar (`0px` right-control shift), State-Adaptive Collapsible Left Sidebar (`Search`, `Running (n)` and `Paused (n)` `16:10` preview cards, `Stopped (n)` compact rows, `+ New`), Center Guest Canvas, Unified Plugin Architecture (`42pt` `[ Tool ▾ ]` Jump-Bar + stationary per-VM switch), consistent embedded Row 1 `+` composers across `Checkpoints` / `Shared Folders` / `Port Forwards` / `Backups` / `Memory`, built-in `Settings`, `⌘,` App `Settings` window (iconless 2-column `Port Forwards` + `Plugins`), `+ New Virtual Machine` & `Rename` sheets, and Single-Window First-Run Debian 13 Setup.
 - Supporting Liquid Glass component catalogs: [`docs/mockups/liquid-glass-components.html`](mockups/liquid-glass-components.html) and [`docs/mockups/liquid-glass-forms.html`](mockups/liquid-glass-forms.html).
 
 Where this document and any mockup disagree, this document wins; update the mockup to match.
@@ -80,7 +80,7 @@ flowchart TD
     Inspector --> Shares["⌥⌘6 Shared Folders (Plugin)<br/>Headerless card + Row 1 '+' (Sources/SidePanel.swift)"]
     Inspector --> Memory["⌥⌘7 Memory (Plugin)<br/>MEMORY.md | SOUL.md | skills/ | daily/"]
     Inspector --> Settings["⌥⌘8 Settings (Built-In)<br/>Headerless CPU / Memory / Storage card"]
-    Workspace --> PluginsWin["⌘, Plugins Window<br/>Installed (+) + Built-In (7 bundled plugins)"]
+    Workspace --> AppSettingsWin["⌘, App Settings Window<br/>2-Column Sidebar: Port Forwards | Plugins"]
 ```
 
 ---
@@ -232,14 +232,14 @@ flowchart TD
   3. **`Activity Log (<n>)` Disclosure:**
      - Auto-opens while updating and auto-collapses when finished; header shows trailing `Copy Log` (`doc.on.doc` → `checkmark`) while expanded; bounded monospaced log box (`minHeight: 140`, `maxHeight: 240`).
 
-### 3.10 Port Forwards (`MachinePortsView` in `Sources/SidePanel.swift`)
+### 3.10 Port Forwards (`MachinePortsView` in `Sources/PortsPane.swift`)
 - **No hero card** (per-VM switch lives on the `42pt` bar). Two concise sections:
-  1. **`Forwards` Section** (with trailing `+` / `×` on the section header):
-     - Embedded Row 1 composer: centered monospaced `[ Mac Port ] → [ VM Port ]` (`VM Port` defaults to `Mac Port` if left blank) + `.glassProminent` `Add`.
-     - Single-line numeric rows (zero rule names or process subtitles): `127.0.0.1:[<hostPort>] → [<guestPort>]` (`.monospacedDigit()`), where clicking either `<hostPort>` or `<guestPort>` edits that port directly inline (`↩` commits, `Esc` cancels).
-     - Trailing row controls: `Open in Browser` (`arrow.up.right`), per-row temporary pause `.switch` `Toggle`, and `Remove` (`minus`). Empty state: `None`.
+  1. **`Forwards` Section** (with trailing `All…` button opening `Settings → Port Forwards` (`⌘,`) beside `+` / `×` on the section header):
+     - Embedded Row 1 composer: centered monospaced `[ Mac Port ] → [ VM Port ]` (`VM Port` defaults to `Mac Port` if left blank) + `.glassProminent` `Add`. Adding a Mac port that is already enabled on another VM succeeds and saves the new rule as Off (`enabled = false`).
+     - Single-line numeric rows (zero `127.0.0.1:` prefix, rule names, or process subtitles): `[<hostPort>] → [<guestPort>]` (`.monospacedDigit()`), where clicking either `<hostPort>` or `<guestPort>` edits that port directly inline (`↩` commits, `Esc` cancels).
+     - Trailing row controls: `Open in Browser` (`arrow.up.right`), per-row temporary pause `.switch` `Toggle` (toggling On when another VM already has `<hostPort>` enabled keeps the switch Off and presents the iconless `Port <hostPort> Is in Use` `OK` sheet without modifying the other VM), and `Remove` (`minus`, presenting the iconless `Remove “<hostPort> → <guestPort>”?` confirmation sheet). Empty state: `None`.
   2. **`Detected` Section** (shown when the VM is running and listening guest TCP ports other than SSH `:22` and already-forwarded guest ports are detected):
-     - Compact rows showing `:<port>` (`.monospacedDigit()`) on the left and a 1-click `.glass` `Forward` button on the right (creates `127.0.0.1:<port> → <port>`).
+     - Compact rows showing `:<port>` (`.monospacedDigit()`) on the left and a 1-click `.glass` `Forward` button on the right (creates `[<port>] → [<port>]`).
 
 ### 3.11 Shared Folders (`MachineSharesView` in `Sources/SidePanel.swift`)
 - **Single Headerless `VMMGroup` Card** (no `"Folders"` header, no hero card, and **no `+ Downloads` / `+ Desktop` preset chips**; `+` lives on the `42pt` Inspector header bar):
@@ -276,13 +276,33 @@ flowchart TD
   3. **`Delete Virtual Machine…` Button** (full-width `.glass` capsule button, `.controlSize(.large)`, `.red` label, below the `Delete Protection` card):
      - Always clickable; presents the native `“<name>” Is Protected` alert when `Delete Protection` is enabled, or `Delete “<name>”?` when unlocked (matching the sidebar and menu bar `Delete…` action).
 
-### 3.14 App-Wide `Plugins` Window (`PluginsSettingsView`, `⌘,`, `Sources/SidePanel.swift`)
-- Accessible from `Virtual Machine Manager ▸ Settings…` (`⌘,`).
-- Two clean sections (compact single-line rows, no multi-line marketing blurbs):
-  1. **`Installed`** (with trailing `+` button on the section header opening `NSOpenPanel` to install a custom plugin bundle/folder):
-     - Lists user-installed plugins (icon, name, `.monospacedDigit()` version, `Show in Finder` `folder`, destructive `Uninstall` `trash` with confirmation `.alert`, and global `.switch` `Toggle`), or `None` when no third-party plugins are installed. (No bundled Tailscale plugin.)
-  2. **`Built-In`**:
-     - Lists all 7 bundled plugins (`Terminal`, `Backups`, `Checkpoints`, `Updates`, `Port Forwards`, `Shared Folders`, `Memory`) with icon, name, `Show in Finder` (`folder`), and global `.switch` `Toggle`.
+### 3.14 App-Wide `Settings` Window (`AppSettingsView`, `⌘,`, `Sources/AppSettingsView.swift` + `Sources/SidePanel.swift`)
+- Accessible from `Virtual Machine Manager ▸ Settings…` (`⌘,`) and from `All…` in the per-VM `Port Forwards` inspector. Zero extra toolbar/sidebar buttons in the workspace window.
+- Full-height 2-column split window (`~600×468pt`):
+  - **Left Category Sidebar (`152pt`, iconless text rows):**
+    - Dedicated `44pt` top bar housing the macOS window traffic lights.
+    - Two plain-text category rows (no icons or count badges): `Port Forwards` and `Plugins`.
+    - Remembers the last selected category in `settings-ui.json` inside `SupportDir` (defaulting to `Port Forwards`).
+  - **Right Detail Column:**
+    - `44pt` header bar displaying the active category title (`Port Forwards` or `Plugins`) above the scrollable content pane.
+- **Category 1 — `Port Forwards` (centralized cross-VM port forwards):**
+  - When `Port Forwards` is turned off globally in `Plugins`: centered `Port Forwards Off` + `.glass` `Enable in Plugins` button.
+  - **Filter Bar:** Concentric Liquid Glass `Search` capsule (matches port numbers and VM names) + `All | Active | Conflicts` segmented control (`Conflicts` displays a `7pt` orange dot whenever 2+ rules across VMs share the same `Mac Port`).
+  - **`Forwards` Section** (unified table sorted numerically by `Mac Port`, then VM name; trailing `+` / `×` on the section header):
+    - Embedded Row 1 composer: `[ Machine ▾ ]` (Liquid Glass pop-up menu) + monospaced `[ Mac Port ] → [ VM Port ]` + `.glassProminent` `Add` (adding a Mac port already enabled on another VM saves the new rule as Off so at most one VM has a given Mac port enabled at once).
+    - 2-line stack rows (zero `127.0.0.1:` prefix, zero machine pills):
+      - Line 1: `[<hostPort>] → [<guestPort>]` (`.monospacedDigit()`; clicking either port chip edits inline, `↩`/blur commits, `Esc` cancels).
+      - Line 2 (`.secondary`): plain `<VM Name>` text.
+      - Trailing controls: `Open in Browser` (`arrow.up.right`), per-row temporary pause `.switch` `Toggle` (toggling On when another VM already has `<hostPort>` enabled keeps the switch Off and presents `Port <hostPort> Is in Use` with `OK`, never modifying the other VM), and `Remove` (`minus`, presenting the iconless `Remove “<hostPort> → <guestPort>”?` confirmation sheet), mirrored in row context menu (`Open in Browser`, `Copy Local URL`, `Enable`/`Start`/`Resume “<VM>”`, `Remove…`).
+      - Empty state: `None`.
+  - **`Detected` Section** (shown when running VMs have unforwarded listening guest TCP ports other than SSH `:22`):
+    - 2-line rows sorted by port: `:<port>` (`.monospacedDigit()`) on line 1, plain `.secondary` `<VM Name>` on line 2, and `.glass` `Forward` button on the right.
+- **Category 2 — `Plugins` (`PluginsSettingsPane`):**
+  - Two clean sections (compact single-line rows, no multi-line marketing blurbs):
+    1. **`Installed`** (with trailing `+` button on the section header opening `NSOpenPanel` to install a custom plugin bundle/folder):
+       - Lists user-installed plugins (icon, name, `.monospacedDigit()` version, `Show in Finder` `folder`, destructive `Uninstall` `trash` with iconless confirmation sheet, and global `.switch` `Toggle`), or `None` when no third-party plugins are installed.
+    2. **`Built-In`**:
+       - Lists all 7 bundled plugins (`Terminal`, `Backups`, `Checkpoints`, `Updates`, `Port Forwards`, `Shared Folders`, `Memory`) with icon, name, `Show in Finder` (`folder`), and global `.switch` `Toggle`.
 
 ### 3.15 Modal Sheets & Native Alerts
 - **`New Virtual Machine` Sheet (`~388pt` wide, `Sources/Welcome.swift`):**
@@ -297,19 +317,23 @@ flowchart TD
   - **Footer:** `Cancel` (`.glass`, `.cancelAction`) + `Create` (`.glassProminent`, `.defaultAction`, disabled when name is empty/invalid or while cloning).
 - **`Rename Virtual Machine` Sheet (`NameMachine`, `~340pt` wide):**
   - Title `Rename Virtual Machine`, `.secondary` `Choose a new name for “<name>”.`, `Name` `TextField`, inline `.red` validation error when invalid/duplicate, `Cancel` (`.cancelAction`) + `Rename` (`.defaultAction`).
-- **Native `.alert` Confirmations & Errors:**
+- **Confirmation Sheets (`VMMConfirmationSheet`, iconless modal sheets) & Native Error `.alert`s:**
+  - Confirmation popups use `VMMConfirmationSheet` (`~272pt` centered modal sheet with **no app icon**, bold `<Verb> “<Target>”?` title, declarative `.secondary` message, and side-by-side `Cancel` `.cancelAction` + prominent action `.defaultAction` capsule buttons). Backend error dialogs remain native `OK` `.alert`s.
 
-  | Alert | Message | Buttons |
+  | Dialog | Message | Buttons |
   | :--- | :--- | :--- |
-  | `Delete “<name>”?` | `The virtual machine and its disk will be removed. This can’t be undone.` | `Cancel` / `Delete` (destructive) |
+  | `Delete “<name>”?` | `The virtual machine and its disk will be deleted. This can’t be undone.` | `Cancel` / `Delete` (destructive) |
   | `“<name>” Is Protected` | `Turn off Delete Protection in Settings to delete this virtual machine.` | `Cancel` / `Open Settings` (default) |
   | `Stop “<name>”?` | `The virtual machine will be powered off immediately. Unsaved work in the guest may be lost.` | `Cancel` / `Stop` (destructive) |
-  | `Restore Backup?` | `Restore files from <date> into this VM? A safety backup is saved first.` | `Cancel` / `Restore` (destructive) |
-  | `Delete Backup?` | `Delete the backup from <date>?` | `Cancel` / `Delete` (destructive) |
-  | `Restore Checkpoint?` | `Roll back this VM to “<name>”? Changes made since this checkpoint will be replaced.` | `Cancel` / `Restore` (destructive) |
-  | `Delete Checkpoint?` | `Delete the checkpoint “<name>”?` | `Cancel` / `Delete` (destructive) |
-  | `Uninstall “<plugin>”?` | `Remove this plugin from Virtual Machine Manager?` | `Cancel` / `Uninstall` (destructive) |
-  | `Backup Error`, `Update Failed`, `Couldn’t Update Settings`, `Couldn’t Update Shared Folders`, `Couldn’t Update Port Forwards`, `Checkpoint Error`, `Plugin Error` | message | `OK` |
+  | `Restore Backup?` | `Files in this virtual machine will be restored from <date>. A safety backup is saved first.` | `Cancel` / `Restore` (destructive) |
+  | `Delete Backup?` | `The backup from <date> will be deleted. This can’t be undone.` | `Cancel` / `Delete` (destructive) |
+  | `Restore “<name>”?` | `This virtual machine will roll back to this checkpoint. Changes made since then will be replaced.` | `Cancel` / `Restore` (destructive) |
+  | `Delete “<name>”?` (checkpoint) | `This checkpoint will be deleted. This can’t be undone.` | `Cancel` / `Delete` (destructive) |
+  | `Delete “<file>”?` (skill) | `This skill file will be deleted from the virtual machine’s memory. This can’t be undone.` | `Cancel` / `Delete` (destructive) |
+  | `Remove “<hostPort> → <guestPort>”?` | `This port forward will be removed from this virtual machine.` (or `… from “<name>”.` in `Settings`) | `Cancel` / `Remove` (destructive) |
+  | `Port <hostPort> Is in Use` | `Turn off port <hostPort> on “<owner>” to enable it on this virtual machine.` (or `… on “<target>”.` in `Settings`) | `OK` (default) |
+  | `Uninstall “<plugin>”?` | `This plugin will be removed from Virtual Machine Manager.` | `Cancel` / `Uninstall` (destructive) |
+  | `Backup Error`, `Update Failed`, `Couldn’t Update Settings`, `Couldn’t Update Shared Folders`, `Couldn’t Update Port Forwards`, `Checkpoint Error`, `Memory Error`, `Plugin Error` | message | `OK` |
 
 ### 3.16 Menu Bar Shortcuts (`.commands` in `Sources/App.swift`)
 - **File:** `New Virtual Machine…` `⇧⌘N`, `New Window` `⌘N`, divider, `Close Window` `⌘W`, divider, `Rebuild Golden Image…`.
